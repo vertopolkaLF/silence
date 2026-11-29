@@ -24,6 +24,9 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_KEYBOARD_HOOK_MILLIS: AtomicU64 = AtomicU64::new(0);
 static LAST_MOUSE_HOOK_MILLIS: AtomicU64 = AtomicU64::new(0);
 static HOOK_CLOCK: Lazy<Instant> = Lazy::new(Instant::now);
+/// Timestamp (`HOOK_CLOCK` millis) of the latest non-media keyboard press or
+/// mouse button press/release (ignores mouse movement and scroll wheel).
+static LAST_DIRECT_INPUT_MILLIS: AtomicU64 = AtomicU64::new(0);
 /// Latest `WheelTargets::icon_hidden_in_overflow` from the tray UI thread.
 ///
 /// TODO: the settings process cannot see this yet. Share it over IPC when the
@@ -374,6 +377,28 @@ fn observe_media_transport_key(vk: u32, is_down: bool, is_up: bool) {
 
 fn is_volume_media_vk(vk: u32) -> bool {
     matches!(vk, VK_VOLUME_MUTE | VK_VOLUME_DOWN | VK_VOLUME_UP)
+}
+
+fn is_media_transport_vk(vk: u32) -> bool {
+    matches!(vk, 0xB0 | 0xB1 | 0xB2 | 0xB3)
+}
+
+fn note_direct_input() {
+    let millis = HOOK_CLOCK.elapsed().as_millis().max(1);
+    LAST_DIRECT_INPUT_MILLIS.store(millis.min(u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn direct_input_was_recent(window: Duration) -> bool {
+    if !TRAY_VOLUME_HOOKS.load(Ordering::Relaxed) {
+        return false;
+    }
+    let last = LAST_DIRECT_INPUT_MILLIS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = HOOK_CLOCK.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let limit = window.as_millis().min(u128::from(u64::MAX)) as u64;
+    now.saturating_sub(last) <= limit
 }
 
 fn should_suppress_native_osd() -> bool {

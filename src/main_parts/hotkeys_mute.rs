@@ -23,6 +23,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let is_down = event == WM_KEYDOWN || event == 0x0104;
     let is_up = event == WM_KEYUP || event == 0x0105;
     note_lock_key(kb.vkCode, is_down, is_up);
+    if (is_down || is_up) && !is_volume_media_vk(vk) && !is_media_transport_vk(vk) {
+        note_direct_input();
+    }
 
     // The settings recorder pauses hotkeys (`hotkeys_paused`) and the welcome
     // flow has not finished yet. Both must still receive volume keys, so do
@@ -234,6 +237,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let Some(button) = mouse_button_from_event(event, mouse.mouseData) else {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     };
+    note_direct_input();
     let down = mouse_button_event_is_down(event);
 
     if SETTINGS_HOTKEY_RECORDING.load(Ordering::Relaxed) {
