@@ -162,6 +162,7 @@ pub(crate) fn numeric_field(
                     .rounded(px(12.))
                     .border_1()
                     .border_color(lerp(TRANSPARENT, p.focus, focus).hsla())
+                    .shadow(vec![controls::focus_halo(p, focus)])
                     .bg(lerp(p.surface_2, p.surface_3, hover).hsla())
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))

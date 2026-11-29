@@ -4,9 +4,10 @@ use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
-    color::{TRANSPARENT, lerp, mix_pct},
+    color::lerp,
     controls::{self, ButtonKind},
     live, style,
+    theme::Tint,
 };
 use gpui::{
     AnyElement, BoxShadow, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -223,7 +224,7 @@ pub(crate) fn render(
                 .flex_shrink_0()
                 .rounded(px(22.))
                 .shadow(vec![shadow(
-                    mix_pct(palette.shadow_medium, 60., TRANSPARENT).hsla(),
+                    palette.shadow_soft.hsla(),
                     10.,
                     28.,
                 )])
@@ -615,7 +616,7 @@ fn status_row(
                             .bottom_0()
                             .left_0()
                             .w(relative(fill / 100.))
-                            .bg(mix_pct(p.accent, 35., p.surface_3).hsla()),
+                            .bg(p.tint(p.accent, Tint::Strong, p.surface_3).hsla()),
                     )
                     .child(
                         div()

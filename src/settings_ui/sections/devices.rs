@@ -9,13 +9,13 @@ use crate::settings_ui::{
     SettingsApp, SettingsSnapshot,
     anim::{self, Easing, Transition, UI},
     assets::icon,
-    color::{TRANSPARENT, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     controls::{
         self, SegmentedToggleOption, SelectOption, SelectOptions, TextInput, TextInputEvent,
         TextInputOptions,
     },
     style::palette,
-    theme::Palette,
+    theme::{Palette, Tint},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -678,7 +678,7 @@ fn render_list_view(
             .gap(px(6.))
             .cursor_pointer()
             .bg(lerp(
-                lerp(mix_pct(p.text, 5.5, TRANSPARENT), p.surface_3, win_hover),
+                lerp(p.tint(p.text, Tint::Wash, TRANSPARENT), p.surface_3, win_hover),
                 p.surface_2,
                 win_press,
             )
@@ -783,7 +783,7 @@ fn device_list(
             .border_1()
             .border_dashed()
             .border_color(p.border_strong.hsla())
-            .bg(mix_pct(p.surface_2, 76., TRANSPARENT).hsla())
+            .bg(p.surface_2.opacity(0.76).hsla())
             .text_color(p.muted.hsla())
             .child(empty)
     } else {
@@ -1069,7 +1069,7 @@ fn device_row(
                         .min_w_0()
                         .text_size(px(12.))
                         .line_height(px(15.))
-                        .text_color(p.muted.opacity(0.85).hsla())
+                        .text_color(p.muted.hsla())
                         .text_ellipsis()
                         .child(sub),
                 )
@@ -1121,7 +1121,7 @@ fn device_row(
                         .opacity(1. - active_t)
                         .cursor_pointer()
                         .bg(lerp(
-                            mix_pct(p.text, 6.5, TRANSPARENT),
+                            p.tint(p.text, Tint::Wash, TRANSPARENT),
                             p.surface_3,
                             default_hover,
                         )
@@ -1225,7 +1225,7 @@ fn device_row(
                 svg()
                     .path(icon("alt-arrow-right-linear"))
                     .size(px(15.))
-                    .text_color(lerp(p.muted.opacity(0.65), p.text, row_hover).hsla()),
+                    .text_color(lerp(p.faint, p.text, row_hover).hsla()),
             );
 
         div()
@@ -1274,7 +1274,7 @@ fn device_row(
                 svg()
                     .path(icon("alt-arrow-right-linear"))
                     .size(px(15.))
-                    .text_color(lerp(p.muted.opacity(0.5), p.text, row_hover).hsla()),
+                    .text_color(lerp(p.faint, p.text, row_hover).hsla()),
             );
 
         div()
@@ -1295,7 +1295,7 @@ fn device_row(
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
-                    .text_color(p.muted.opacity(0.75).hsla())
+                    .text_color(p.muted.hsla())
                     .child("Disconnected"),
             )
     };
@@ -1309,7 +1309,7 @@ fn device_row(
     let row_bg = if editing {
         TRANSPARENT
     } else {
-        lerp(TRANSPARENT, mix_pct(p.text, 4.0, TRANSPARENT), row_hover)
+        lerp(TRANSPARENT, p.tint(p.text, Tint::Faint, TRANSPARENT), row_hover)
     };
 
     let icon_color = if entry.is_default {
@@ -1317,7 +1317,7 @@ fn device_row(
     } else if is_active {
         p.muted
     } else {
-        p.muted.opacity(0.55)
+        p.faint
     };
 
     controls::track_pointer(
@@ -1336,22 +1336,7 @@ fn device_row(
             .when(is_first, |this| this.rounded_tl(px(14.)).rounded_tr(px(14.)))
             .when(is_last, |this| this.rounded_bl(px(14.)).rounded_br(px(14.)))
             .when(edit_t > 0., |this| {
-                this.shadow(vec![
-                    BoxShadow {
-                        color: p.focus.opacity(edit_t).hsla(),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.),
-                        inset: true,
-                    },
-                    BoxShadow {
-                        color: mix_pct(p.focus, 18. * edit_t, TRANSPARENT).hsla(),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(2.),
-                        inset: false,
-                    },
-                ])
+                this.shadow(controls::focus_ring(p, edit_t))
             })
             .child(
                 div()
@@ -1477,8 +1462,8 @@ fn render_context_menu(
     }?;
 
     let p = app.palette;
-    // The same lifted, warm material as the card-row select popover.
-    let menu_bg = p.accent.relative(if p.mica { 26. } else { 25. }, 0.1);
+    // The same lifted, warm material as the select popover.
+    let menu_bg = p.select_menu_bg;
     let active = entry.state.is_active();
     let disabled = entry.state.is_disabled();
 
@@ -1634,7 +1619,7 @@ fn render_context_menu(
     const ITEM_H: f32 = 32.;
     const SEP_H: f32 = 9.;
     const HEADER_H: f32 = 48.;
-    let divider = mix_pct(p.text, 8., menu_bg);
+    let divider = p.tint(p.text, Tint::Line, menu_bg);
     let separator = || {
         div()
             .flex_shrink_0()
@@ -1674,9 +1659,9 @@ fn render_context_menu(
                 .justify_center()
                 .rounded(px(9.))
                 .bg(if lit {
-                    mix_pct(p.accent, 18., menu_bg)
+                    p.tint(p.accent, Tint::Selected, menu_bg)
                 } else {
-                    mix_pct(p.text, 6., menu_bg)
+                    p.tint(p.text, Tint::Wash, menu_bg)
                 }
                 .hsla())
                 .child(
@@ -1741,38 +1726,8 @@ fn render_context_menu(
         .rounded(px(14.))
         .bg(menu_bg.hsla())
         .opacity(reveal)
-        // No border: a hairline inset ring and a lit top edge define the
-        // shape and two drop shadows lift it, as on the select popover.
-        .shadow(vec![
-            BoxShadow {
-                color: hsla(0., 0., 1., 0.055),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(1.),
-                inset: true,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 1., 0.05),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(0.),
-                spread_radius: px(0.),
-                inset: true,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.28 * reveal),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(6.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.42 * reveal),
-                offset: point(px(0.), px(16.)),
-                blur_radius: px(40.),
-                spread_radius: px(-4.),
-                inset: false,
-            },
-        ])
+        // Same elevation as the select popover.
+        .shadow(controls::popover_shadows(reveal))
         .flex()
         .flex_col()
         .gap(px(1.))
@@ -1841,16 +1796,20 @@ fn ctx_item(
         CtxTone::Danger => (
             lerp(p.danger, p.danger_hover, hover),
             lerp(p.danger, p.danger_hover, hover),
-            mix_pct(p.danger, 16., menu_bg),
+            p.tint(p.danger, Tint::Selected, menu_bg),
         ),
-        CtxTone::Accent => (p.accent_text, p.accent_text, mix_pct(p.accent, 16., menu_bg)),
+        CtxTone::Accent => (
+            p.accent_text,
+            p.accent_text,
+            p.tint(p.accent, Tint::Selected, menu_bg),
+        ),
         CtxTone::Normal => (
             p.text,
             lerp(p.muted, p.text, hover),
-            mix_pct(p.text, 7., menu_bg),
+            p.tint(p.text, Tint::Wash, menu_bg),
         ),
     };
-    let bg = lerp(lerp(menu_bg, wash, hover), mix_pct(p.text, 4., wash), press);
+    let bg = lerp(lerp(menu_bg, wash, hover), p.tint(p.text, Tint::Faint, wash), press);
     controls::track_pointer(
         div()
             .id(el_id)
@@ -1959,7 +1918,7 @@ fn action(
         ActionKind::Cancel => lerp(p.danger, p.danger_hover, hover),
     };
     let bg = match kind {
-        ActionKind::Comm(true) => lerp(p.accent_soft, mix_pct(p.accent, 22., TRANSPARENT), hover),
+        ActionKind::Comm(true) => lerp(p.accent_soft, p.accent_soft_hover, hover),
         _ => lerp(
             lerp(TRANSPARENT, p.surface_3, hover),
             p.surface_2,

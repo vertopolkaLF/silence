@@ -20,8 +20,9 @@ use super::{
     SettingsApp,
     anim::{self, UI},
     assets::icon,
-    color::{TRANSPARENT, lerp},
+    color::{TRANSPARENT, gray, lerp},
     style::palette,
+    theme::Palette,
 };
 use gpui::{
     BoxShadow, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -50,6 +51,71 @@ pub(crate) fn focus_outline(
             inset: false,
         },
     ])
+}
+
+/// Soft 2px halo outside a focused field, faded in by `t`. Pairs with a 1px
+/// focus border, or with [`focus_ring`]'s inset line on borderless fields.
+pub(crate) fn focus_halo(p: Palette, t: f32) -> BoxShadow {
+    BoxShadow {
+        color: p.focus.opacity(0.2 * t).hsla(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }
+}
+
+/// Focus ring for a borderless field being edited: a 1px inset line in
+/// `--focus` plus [`focus_halo`], both faded in by `t`.
+pub(crate) fn focus_ring(p: Palette, t: f32) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: p.focus.opacity(t).hsla(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: true,
+        },
+        focus_halo(p, t),
+    ]
+}
+
+/// Elevation for floating menus (select popover, context menu): no border, a
+/// hairline inset ring and lit top edge define the shape, and two drop
+/// shadows (faded in by `reveal`) lift it off the card.
+pub(crate) fn popover_shadows(reveal: f32) -> Vec<BoxShadow> {
+    let light = |alpha: f32| gray(100., alpha).hsla();
+    let dark = |alpha: f32| gray(0., alpha * reveal).hsla();
+    vec![
+        BoxShadow {
+            color: light(5.5),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: true,
+        },
+        BoxShadow {
+            color: light(5.),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: true,
+        },
+        BoxShadow {
+            color: dark(28.),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+        BoxShadow {
+            color: dark(42.),
+            offset: point(px(0.), px(16.)),
+            blur_radius: px(40.),
+            spread_radius: px(-4.),
+            inset: false,
+        },
+    ]
 }
 
 /// Hover state plus a 0..1 hover tween for an element keyed by `id`.
@@ -476,23 +542,7 @@ pub(crate) fn stepper(
         .flex_shrink_0()
         .rounded(px(9.))
         .bg(p.surface_3.hsla())
-        .shadow(vec![
-            BoxShadow {
-                color: p.focus.opacity(focus).hsla(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(1.),
-                inset: true,
-            },
-            BoxShadow {
-                color: crate::settings_ui::color::mix_pct(p.focus, 22. * focus, TRANSPARENT)
-                    .hsla(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(2.),
-                inset: false,
-            },
-        ])
+        .shadow(focus_ring(p, focus))
         .child(minus)
         .child(field)
         .child(plus)

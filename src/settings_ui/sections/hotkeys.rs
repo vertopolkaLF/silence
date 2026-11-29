@@ -3,12 +3,13 @@ use crate::settings_ui::{
     HotkeyModalRequest, SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
-    color::{TRANSPARENT, gray, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     controls::{
         self, ButtonKind, RangeOptions, SegmentedToggleOption, SelectOption, SelectOptions,
         TextInputEvent, TextInputOptions,
     },
     live, style,
+    theme::Tint,
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -1328,7 +1329,7 @@ fn key_display(
                     .justify_center()
                     .rounded(px(6.))
                     .bg(if recording {
-                        mix_pct(p.accent, 28., p.surface_3)
+                        p.tint(p.accent, Tint::Strong, p.surface_3)
                     } else {
                         p.surface_3
                     }
@@ -1385,7 +1386,7 @@ fn key_display(
                 .border_1()
                 .border_color(
                     if recording {
-                        mix_pct(p.accent, 46., TRANSPARENT)
+                        p.focus.opacity(0.5)
                     } else {
                         TRANSPARENT
                     }
@@ -1393,7 +1394,7 @@ fn key_display(
                 )
                 .rounded(px(8.))
                 .bg(if recording {
-                    mix_pct(p.surface_2, 86., p.accent)
+                    p.tint(p.accent, Tint::Selected, p.surface_2)
                 } else {
                     p.surface_2
                 }
@@ -1719,7 +1720,11 @@ fn action_picker(
                 .rounded(px(10.))
                 .cursor_pointer()
                 .bg(if selected {
-                    mix_pct(p.accent, 16. + 6. * hover, TRANSPARENT)
+                    lerp(
+                        p.tint(p.accent, Tint::Selected, TRANSPARENT),
+                        p.tint(p.accent, Tint::SelectedHover, TRANSPARENT),
+                        hover,
+                    )
                 } else {
                     lerp(TRANSPARENT, p.surface_3, hover)
                 }
@@ -1733,7 +1738,7 @@ fn action_picker(
                         .items_center()
                         .justify_center()
                         .rounded(px(9.))
-                        .bg(mix_pct(p.accent, 14., p.surface_3).hsla())
+                        .bg(p.tint(p.accent, Tint::Selected, p.surface_3).hsla())
                         .child(
                             svg()
                                 .path(icon(action_icon(row_action)))
@@ -2267,7 +2272,7 @@ pub(crate) fn modal_host(
         .relative()
         .w(viewport.width)
         .h(viewport.height)
-        .bg(gray(0., 60. * scrim_t).hsla())
+        .bg(p.scrim.opacity(scrim_t).hsla())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|app, _, _, cx| {
             if app.sections.hotkeys.picker {

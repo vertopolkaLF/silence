@@ -3,9 +3,10 @@ use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
-    color::{TRANSPARENT, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     controls::{self, SelectOption, SelectOptions},
     style,
+    theme::Tint,
 };
 use super::form;
 use gpui::{prelude::*, *};
@@ -390,7 +391,7 @@ fn app_row(
         .pl(px(form::ROW_PAD))
         .pr(px(8.))
         .rounded(px(12.))
-        .bg(lerp(p.surface_2, mix_pct(p.accent, 10., p.surface_2), active).hsla())
+        .bg(lerp(p.surface_2, p.tint(p.accent, Tint::Hint, p.surface_2), active).hsla())
         .relative()
         .top(px(8. * (1. - entrance)))
         .opacity(entrance)
@@ -531,14 +532,14 @@ fn app_group(
                             .text_size(px(13.5))
                             .font_weight(FontWeight(620.))
                             .line_height(px(18.))
-                            .text_color(p.text.opacity(0.8).hsla())
+                            .text_color(p.text.hsla())
                             .child(empty.title),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .line_height(px(15.))
-                            .text_color(p.muted.opacity(0.75).hsla())
+                            .text_color(p.muted.hsla())
                             .child(empty.hint),
                     ),
             )

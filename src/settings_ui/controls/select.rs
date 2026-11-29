@@ -6,8 +6,9 @@ use super::{
 };
 use crate::settings_ui::{
     assets::icon,
-    color::{TRANSPARENT, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     style::palette,
+    theme::Tint,
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -892,22 +893,14 @@ fn menu(
     // Options with a detail line get an icon tile and a taller row.
     let rich = row && options.options.iter().any(|o| o.detail.is_some());
     let max_height = if rich { ROW_MENU_MAX_HEIGHT } else { 280. };
-    // The row popover borrows only a trace of the accent hue, so it reads as
+    // Every popover borrows only a trace of the accent hue, so it reads as
     // the same warm material as the window, one step lifted. Colour is left
     // for the chosen option. It stays opaque: it floats over other rows.
-    let menu_bg = if row {
-        p.accent.relative(if p.mica { 26. } else { 25. }, 0.1)
-    } else {
-        p.select_menu_bg
-    };
-    let highlight_bg = if row {
-        mix_pct(p.text, 6., menu_bg)
-    } else {
-        p.surface_3
-    };
-    let tile_bg = mix_pct(p.text, 6., menu_bg);
-    let tile_selected_bg = mix_pct(p.accent, 18., menu_bg);
-    let divider = mix_pct(p.text, 8., menu_bg);
+    let menu_bg = p.select_menu_bg;
+    let highlight_bg = p.tint(p.text, Tint::Wash, menu_bg);
+    let tile_bg = p.tint(p.text, Tint::Wash, menu_bg);
+    let tile_selected_bg = p.tint(p.accent, Tint::Selected, menu_bg);
+    let divider = p.tint(p.text, Tint::Line, menu_bg);
     let row_height = if rich {
         44.
     } else if row {
@@ -1235,48 +1228,7 @@ fn menu(
     let content_state = state.clone();
     let content_scroll = scroll.clone();
     let radius = 14.;
-    let shadows = if row {
-        // No border: a hairline inset ring and a lit top edge define the
-        // shape, and two drop shadows lift it off the card.
-        vec![
-            BoxShadow {
-                color: hsla(0., 0., 1., 0.055),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(1.),
-                inset: true,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 1., 0.05),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(0.),
-                spread_radius: px(0.),
-                inset: true,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.28),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(6.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.42),
-                offset: point(px(0.), px(16.)),
-                blur_radius: px(40.),
-                spread_radius: px(-4.),
-                inset: false,
-            },
-        ]
-    } else {
-        vec![BoxShadow {
-            color: p.shadow_medium.hsla(),
-            offset: point(px(0.), px(18.)),
-            blur_radius: px(36.),
-            spread_radius: px(0.),
-            inset: false,
-        }]
-    };
+    let shadows = super::popover_shadows(1.);
     let menu = div()
         .id((ElementId::from(id.clone()), "menu"))
         .relative()

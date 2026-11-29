@@ -2,9 +2,10 @@
 use crate::settings_ui::{
     SettingsApp, anim,
     assets::icon,
-    color::{lerp, mix_pct},
+    color::{gray, lerp},
     controls::{self, RangeOptions},
     style,
+    theme::Tint,
 };
 use gpui::{prelude::*, *};
 
@@ -479,7 +480,11 @@ pub(crate) fn choice_card(
             // tile takes a warm tint and lifts off the card.
             .bg(lerp(
                 lerp(p.surface_3, p.surface_hover, hover),
-                lerp(mix_pct(p.accent, 16., p.surface_3), mix_pct(p.accent, 22., p.surface_3), hover),
+                lerp(
+                    p.tint(p.accent, Tint::Selected, p.surface_3),
+                    p.tint(p.accent, Tint::SelectedHover, p.surface_3),
+                    hover,
+                ),
                 active,
             )
             .hsla())
@@ -523,7 +528,7 @@ pub(crate) fn choice_card(
 fn selected_lift(active: f32, p: crate::settings_ui::theme::Palette) -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: hsla(0., 0., 1., 0.06 * active),
+            color: gray(100., 6.).opacity(active).hsla(),
             offset: point(px(0.), px(1.)),
             blur_radius: px(0.),
             spread_radius: px(0.),
@@ -583,7 +588,11 @@ fn icon_tile(
             // tile takes a warm tint and lifts off the card.
             .bg(lerp(
                 lerp(p.surface_3, p.surface_hover, hover),
-                lerp(mix_pct(p.accent, 16., p.surface_3), mix_pct(p.accent, 22., p.surface_3), hover),
+                lerp(
+                    p.tint(p.accent, Tint::Selected, p.surface_3),
+                    p.tint(p.accent, Tint::SelectedHover, p.surface_3),
+                    hover,
+                ),
                 active,
             )
             .hsla())

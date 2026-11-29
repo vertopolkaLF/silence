@@ -2,7 +2,7 @@
 use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
-    color::{gray, lerp},
+    color::lerp,
     controls::{self, ButtonKind},
     style::{self, palette},
 };
@@ -623,7 +623,7 @@ fn admin_dialog(
         .items_center()
         .justify_center()
         .p(px(24.))
-        .bg(gray(0., 58.).hsla())
+        .bg(palette.scrim.hsla())
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|app, _, _, cx| {
             app.sections.general.admin_prompt = None;
@@ -776,7 +776,7 @@ fn confirm_dialog(
         .items_center()
         .justify_center()
         .p(px(24.))
-        .bg(gray(0., 58. * backdrop).hsla())
+        .bg(palette.scrim.opacity(backdrop).hsla())
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|app, _, _, cx| close_confirm(app, cx)))
         .child(

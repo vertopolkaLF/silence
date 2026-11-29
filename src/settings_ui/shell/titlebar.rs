@@ -113,7 +113,7 @@ fn update_pill(window: &mut Window, cx: &mut Context<SettingsApp>) -> impl IntoE
         UI,
     );
     let rest_bg = palette.accent_soft;
-    let hover_bg = crate::settings_ui::color::mix_pct(palette.accent, 18., palette.surface_2);
+    let hover_bg = palette.accent_soft_hover;
     let shadow_color = lerp(palette.shadow_faint, palette.shadow_soft, hover);
     div()
         .id("titlebar-update-pill")

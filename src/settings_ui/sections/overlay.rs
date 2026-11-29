@@ -3,12 +3,13 @@ use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
-    color::{TRANSPARENT, gray, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     controls::{
         self, ButtonKind, RangeOptions, SelectOption, SelectOptions, TextInputEvent,
         TextInputOptions,
     },
     style,
+    theme::Tint,
 };
 use super::form::{self, SECTION_GAP, TILE_GAP, card_field, collapse_in_gap, field, percent_slider};
 use gpui::{prelude::*, *};
@@ -372,13 +373,7 @@ pub(crate) fn render(
                 .rounded(px(12.))
                 .border_1()
                 .border_color(lerp(TRANSPARENT, p.focus, focus).hsla())
-                .shadow(vec![BoxShadow {
-                    color: mix_pct(p.accent, 18., TRANSPARENT).opacity(focus).hsla(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                }])
+                .shadow(vec![controls::focus_halo(p, focus)])
                 .bg(lerp(p.surface_3, p.surface_hover, hover).hsla())
                 // The input sits in a `<label>` (global.css: 14px / 600).
                 .text_size(px(14.))
@@ -1605,7 +1600,7 @@ fn editor(
         .h(viewport.height)
         .flex()
         .justify_end()
-        .bg(gray(0., 60. * scrim).hsla())
+        .bg(p.scrim.opacity(scrim).hsla())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|app, _, _, cx| close_editor(app, cx)))
         .child(panel);
@@ -1709,10 +1704,14 @@ fn picker(
                             .rounded(px(12.))
                             .border_1()
                             .border_color(TRANSPARENT.hsla())
-                            .bg(mix_pct(
-                                p.accent,
-                                6. + 14. * h + (24. - 14. * h) * active,
-                                p.surface_2,
+                            .bg(lerp(
+                                lerp(p.surface_2, p.surface_hover, h),
+                                lerp(
+                                    p.tint(p.accent, Tint::Selected, p.surface_2),
+                                    p.tint(p.accent, Tint::SelectedHover, p.surface_2),
+                                    h,
+                                ),
+                                active,
                             )
                             .hsla())
                             .relative()
@@ -1792,7 +1791,8 @@ fn picker(
             .h(viewport.height)
             .flex()
             .justify_end()
-            .bg(gray(0., 34. * t).hsla())
+            // Second layer over the editor's scrim, so it only dims a little.
+            .bg(p.scrim.opacity(0.56 * t).hsla())
             .on_click(cx.listener(|app, _, _, cx| close_picker(app, cx)))
             .child(
                 div()

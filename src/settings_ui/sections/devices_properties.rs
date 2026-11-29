@@ -7,12 +7,12 @@ use crate::audio_devices::{self, DeviceEntry, DeviceProperties, ListenError};
 use crate::settings_ui::{
     SettingsApp,
     assets::icon,
-    color::{TRANSPARENT, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     controls::{
         self, RangeOptions, SelectOption, SelectOptions, TextInputEvent, TextInputOptions,
     },
     sections::form,
-    theme::Palette,
+    theme::{Palette, Tint},
 };
 use gpui::{prelude::*, *};
 
@@ -92,7 +92,7 @@ pub(crate) fn render(
             .gap(px(6.))
             .cursor_pointer()
             .bg(lerp(
-                lerp(mix_pct(p.text, 5.5, TRANSPARENT), p.surface_3, win_hover),
+                lerp(p.tint(p.text, Tint::Wash, TRANSPARENT), p.surface_3, win_hover),
                 p.surface_2,
                 win_press,
             )
@@ -421,9 +421,14 @@ pub(crate) fn render(
                 .justify_center()
                 .cursor_pointer()
                 .bg(if props.muted {
-                    lerp(mix_pct(p.danger, 18., TRANSPARENT), mix_pct(p.danger, 28., TRANSPARENT), mute_hover).hsla()
+                    lerp(
+                        p.tint(p.danger, Tint::Selected, TRANSPARENT),
+                        p.tint(p.danger, Tint::SelectedHover, TRANSPARENT),
+                        mute_hover,
+                    )
+                    .hsla()
                 } else {
-                    lerp(lerp(p.surface_3, p.surface_color[4], mute_hover), p.surface_2, mute_press).hsla()
+                    lerp(lerp(p.surface_3, p.surface_hover, mute_hover), p.surface_2, mute_press).hsla()
                 })
                 .child(
                     svg()
@@ -549,7 +554,7 @@ pub(crate) fn render(
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .bg(lerp(p.surface_3, p.surface_color[4], r_hover).hsla())
+                            .bg(lerp(p.surface_3, p.surface_hover, r_hover).hsla())
                             .text_size(px(12.))
                             .font_weight(FontWeight(600.))
                             .text_color(p.text.hsla())
@@ -585,7 +590,7 @@ pub(crate) fn render(
                     .gap(px(7.))
                     .cursor_pointer()
                     .bg(lerp(
-                        lerp(p.accent_soft, mix_pct(p.accent, 24., TRANSPARENT), t_hover),
+                        lerp(p.accent_soft, p.accent_soft_hover, t_hover),
                         p.accent_soft,
                         t_press,
                     )
@@ -721,7 +726,7 @@ pub(crate) fn render(
                 .gap(px(12.))
                 .px(px(form::ROW_PAD))
                 .py(px(12.))
-                .bg(mix_pct(p.danger, 10., TRANSPARENT).hsla())
+                .bg(p.tint(p.danger, Tint::Hint, TRANSPARENT).hsla())
                 .when(props.mic_boost.is_none() && props.mic_agc.is_none(), |this| {
                     this.rounded_bl(px(14.)).rounded_br(px(14.))
                 })
@@ -744,7 +749,7 @@ pub(crate) fn render(
                             .flex_shrink_0()
                             .cursor_pointer()
                             .bg(lerp(
-                                lerp(p.surface_3, p.surface_color[4], b_hover),
+                                lerp(p.surface_3, p.surface_hover, b_hover),
                                 p.surface_2,
                                 b_press,
                             )
@@ -905,7 +910,7 @@ pub(crate) fn render(
                     .py(px(12.))
                     .rounded_bl(px(14.))
                     .rounded_br(px(14.))
-                    .bg(mix_pct(p.danger, 10., TRANSPARENT).hsla())
+                    .bg(p.tint(p.danger, Tint::Hint, TRANSPARENT).hsla())
                     .child(
                         div()
                             .flex_1()
@@ -925,7 +930,7 @@ pub(crate) fn render(
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .bg(lerp(
-                                    lerp(p.surface_3, p.surface_color[4], b_hover),
+                                    lerp(p.surface_3, p.surface_hover, b_hover),
                                     p.surface_2,
                                     b_press,
                                 )
