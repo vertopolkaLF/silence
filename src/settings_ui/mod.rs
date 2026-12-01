@@ -152,6 +152,9 @@ impl SettingsApp {
         } else {
             app._tasks.push(check_for_update(cx));
         }
+        if crate::updater::is_prerelease_build() {
+            app._tasks.push(check_for_stable_rollback(cx));
+        }
         app.focus_handle.focus(window, cx);
         app
     }
@@ -346,20 +349,40 @@ impl Render for SettingsApp {
     }
 }
 
-fn check_for_update(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+fn spawn_background_check<T: Send + 'static>(
+    cx: &mut Context<SettingsApp>,
+    task: impl std::future::Future<Output = T> + Send + 'static,
+    apply: impl FnOnce(&mut SettingsApp, T) + 'static,
+) -> gpui::Task<()> {
     let (sender, receiver) = flume::bounded(1);
     live::runtime().spawn(async move {
-        let _ = sender.send(crate::check_for_update().await);
+        let _ = sender.send(task.await);
     });
     cx.spawn(async move |this, cx| {
         let Ok(result) = receiver.recv_async().await else {
             return;
         };
         let _ = this.update(cx, |app, cx| {
-            sections::about::background_check_completed(app, result);
+            apply(app, result);
             cx.notify();
         });
     })
+}
+
+fn check_for_update(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+    spawn_background_check(
+        cx,
+        crate::check_for_update(),
+        sections::about::background_check_completed,
+    )
+}
+
+fn check_for_stable_rollback(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+    spawn_background_check(
+        cx,
+        crate::check_for_stable_rollback(),
+        sections::about::background_rollback_check_completed,
+    )
 }
 
 pub(crate) fn settings_should_open_about() -> bool {
@@ -409,6 +432,7 @@ pub(crate) fn run() -> Result<()> {
             assets::register_fonts(cx);
             // No hotkey editor is open yet, so a set pause flag is left over
             // from a settings process that died mid-edit.
+            crate::ensure_v2_config_backup();
             if let Err(err) = crate::clear_stale_hotkey_pause() {
                 eprintln!("failed to clear stale hotkey pause: {err:?}");
             }

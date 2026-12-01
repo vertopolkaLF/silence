@@ -7,7 +7,7 @@ use crate::settings_ui::{
     color::lerp,
     controls::{self, ButtonKind},
     live, style,
-    theme::Tint,
+    theme::{Palette, Tint},
 };
 use gpui::{
     AnyElement, BoxShadow, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -39,10 +39,25 @@ enum UpdateState {
     Failed(String),
 }
 
+#[derive(Clone, Default)]
+enum RollbackState {
+    #[default]
+    Idle,
+    Checking,
+    Ready(crate::updater::UpdateInfo),
+    Unavailable,
+    Downloading(f32),
+    Installing,
+    Failed(String),
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     update: UpdateState,
     checking_started: Option<Instant>,
+    rollback: RollbackState,
+    rollback_checking_started: Option<Instant>,
+    has_v2_backup: Option<bool>,
 }
 
 impl State {
@@ -50,6 +65,9 @@ impl State {
         matches!(
             self.update,
             UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installing
+        ) || matches!(
+            self.rollback,
+            RollbackState::Checking | RollbackState::Downloading(_) | RollbackState::Installing
         )
     }
 }
@@ -69,6 +87,21 @@ pub(crate) fn background_check_completed(
         }
         Ok(crate::updater::UpdateCheck::UpToDate) => app.available_update = None,
         Err(error) => eprintln!("settings update check failed: {error:?}"),
+    }
+}
+
+pub(crate) fn background_rollback_check_completed(
+    app: &mut SettingsApp,
+    result: anyhow::Result<Option<crate::updater::UpdateInfo>>,
+) {
+    app.sections.about.has_v2_backup = Some(crate::has_v2_config_backup());
+    if !matches!(app.sections.about.rollback, RollbackState::Idle) {
+        return;
+    }
+    match result {
+        Ok(Some(info)) => app.sections.about.rollback = RollbackState::Ready(info),
+        Ok(None) => app.sections.about.rollback = RollbackState::Unavailable,
+        Err(error) => eprintln!("stable rollback check failed: {error:?}"),
     }
 }
 
@@ -118,25 +151,116 @@ fn download(
     update: crate::updater::UpdateInfo,
     cx: &mut Context<SettingsApp>,
 ) {
-    set_update(app, UpdateState::Downloading(0.));
+    if app.sections.about.busy() {
+        return;
+    }
+    start_package_install(
+        app,
+        cx,
+        update,
+        false,
+        UpdateState::Downloading(0.),
+        UpdateState::Downloading,
+        UpdateState::Installing,
+        UpdateState::Failed,
+        set_update,
+    );
+}
+
+fn check_rollback(app: &mut SettingsApp, auto_install: bool, cx: &mut Context<SettingsApp>) {
+    if app.sections.about.busy() {
+        return;
+    }
+    app.sections.about.rollback = RollbackState::Checking;
+    app.sections.about.rollback_checking_started = Some(Instant::now());
+    let (sender, receiver) = flume::bounded(1);
+    live::runtime().spawn(async move {
+        let _ = sender
+            .send_async(crate::check_for_stable_rollback().await)
+            .await;
+    });
+    cx.spawn(async move |this, cx| {
+        let Ok(result) = receiver.recv_async().await else {
+            return;
+        };
+        let _ = this.update(cx, |app, cx| {
+            app.sections.about.rollback_checking_started = None;
+            app.sections.about.has_v2_backup = Some(crate::has_v2_config_backup());
+            match result {
+                Ok(Some(stable)) if auto_install => download_rollback(app, stable, cx),
+                Ok(Some(stable)) => app.sections.about.rollback = RollbackState::Ready(stable),
+                Ok(None) => app.sections.about.rollback = RollbackState::Unavailable,
+                Err(error) => {
+                    app.sections.about.rollback = RollbackState::Failed(failure_text(&error));
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    cx.notify();
+}
+
+fn download_rollback(
+    app: &mut SettingsApp,
+    stable: crate::updater::UpdateInfo,
+    cx: &mut Context<SettingsApp>,
+) {
+    if app.sections.about.busy() {
+        return;
+    }
+    start_package_install(
+        app,
+        cx,
+        stable,
+        true,
+        RollbackState::Downloading(0.),
+        RollbackState::Downloading,
+        RollbackState::Installing,
+        RollbackState::Failed,
+        |app, state| app.sections.about.rollback = state,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_package_install<S: Clone + Send + 'static>(
+    app: &mut SettingsApp,
+    cx: &mut Context<SettingsApp>,
+    update: crate::updater::UpdateInfo,
+    rollback_to_stable: bool,
+    initial: S,
+    downloading: fn(f32) -> S,
+    installing: S,
+    failed: fn(String) -> S,
+    apply: impl Fn(&mut SettingsApp, S) + 'static,
+) {
+    apply(app, initial);
     let (sender, receiver) = flume::unbounded();
     live::runtime().spawn(async move {
         let progress_sender = sender.clone();
         // The shared helper stages the update and requests a graceful shutdown.
         let install_sender = sender.clone();
-        let result = crate::download_and_install_update_with_status(
-            update,
-            move |progress| {
-                let _ = progress_sender.send(UpdateState::Downloading(progress));
-            },
-            move || {
-                let _ = install_sender.send(UpdateState::Installing);
-            },
-        )
-        .await;
+        let installing_callback = installing.clone();
+        let on_progress = move |progress| {
+            let _ = progress_sender.send(downloading(progress));
+        };
+        let on_installing = move || {
+            let _ = install_sender.send(installing_callback);
+        };
+        let result = if rollback_to_stable {
+            crate::download_and_install_stable_rollback_with_status(
+                update,
+                on_progress,
+                on_installing,
+            )
+            .await
+        } else {
+            crate::download_and_install_update_with_status(update, on_progress, on_installing)
+                .await
+        };
         let state = match result {
-            Ok(()) => UpdateState::Installing,
-            Err(error) => UpdateState::Failed(failure_text(&error)),
+            Ok(()) => installing,
+            Err(error) => failed(failure_text(&error)),
         };
         let _ = sender.send(state);
     });
@@ -146,7 +270,7 @@ fn download(
             let state = receiver.try_iter().last().unwrap_or(first);
             if this
                 .update(cx, |app, cx| {
-                    set_update(app, state);
+                    apply(app, state);
                     cx.notify();
                 })
                 .is_err()
@@ -261,23 +385,43 @@ pub(crate) fn render(
         );
 
     let state = app.sections.about.update.clone();
+    let is_prerelease = crate::updater::is_prerelease_build();
+    let has_v2_backup = if is_prerelease {
+        *app.sections
+            .about
+            .has_v2_backup
+            .get_or_insert_with(crate::has_v2_config_backup)
+    } else {
+        false
+    };
     let notify = !app.snapshot.config.advanced.disable_auto_updates;
     let notify_toggle =
         controls::toggle("about-notify", notify, window, cx, |app, checked, _, cx| {
             app.update_config(cx, |config| config.advanced.disable_auto_updates = !checked)
         });
+    let updates_card = form::card(cx)
+        .row(status_row(app, &state, window, cx))
+        .row(form::setting_row(
+            "Notify when a new version is found",
+            Some("Update checks still run when this is off"),
+            notify_toggle,
+            cx,
+        ));
+    let updates_card = if is_prerelease {
+        let show_rollback = !matches!(app.sections.about.rollback, RollbackState::Unavailable);
+        updates_card.reveal(
+            "about-beta-rollback",
+            show_rollback,
+            rollback_row(app, has_v2_backup, window, cx),
+            window,
+            cx,
+        )
+    } else {
+        updates_card
+    };
     let updates = form::block()
         .child(form::section_heading("Updates", cx))
-        .child(
-            form::card(cx)
-                .row(status_row(app, &state, window, cx))
-                .row(form::setting_row(
-                    "Notify when a new version is found",
-                    Some("Update checks still run when this is off"),
-                    notify_toggle,
-                    cx,
-                )),
-        );
+        .child(updates_card);
 
     let grid_row =
         |a: Stateful<Div>, b: Stateful<Div>| div().flex().gap(px(form::TILE_GAP)).child(a).child(b);
@@ -423,6 +567,8 @@ const CHECK_W: f32 = 168.;
 const RELEASE_W: f32 = 124.;
 const INSTALL_W: f32 = 104.;
 const PROGRESS_W: f32 = 180.;
+const ROLLBACK_W: f32 = 156.;
+const RETRY_W: f32 = 116.;
 
 /// Status icon and text on the left, the action for the current state on the
 /// right. Actions swap by sliding and fading; the slot's width follows them.
@@ -433,6 +579,7 @@ fn status_row(
     cx: &mut Context<SettingsApp>,
 ) -> Div {
     let p = app.palette;
+    let busy = app.sections.about.busy();
     let checking = matches!(state, UpdateState::Checking);
     let available = matches!(state, UpdateState::Available(_));
     let downloading = matches!(state, UpdateState::Downloading(_) | UpdateState::Installing);
@@ -466,23 +613,6 @@ fn status_row(
         }
         UpdateState::Failed(_) => ("solar-danger-triangle-linear", 0., 0., 1.),
     };
-    let ok = anim::tween(window, cx, "about-status-ok", ok, anim::UI);
-    let highlight = anim::tween(window, cx, "about-status-highlight", highlight, anim::UI);
-    let error = anim::tween(window, cx, "about-status-error", error, anim::UI);
-    let tone = lerp(
-        lerp(lerp(p.muted, p.success, ok), p.accent_text, highlight),
-        p.danger,
-        error,
-    );
-    let angle = app
-        .sections
-        .about
-        .checking_started
-        .map(|start| start.elapsed().as_secs_f32() % 1. * std::f32::consts::TAU)
-        .unwrap_or(0.);
-    if checking {
-        window.request_animation_frame();
-    }
 
     let (check_layer, check_opacity) = layer(
         "about-check-layer",
@@ -534,7 +664,7 @@ fn status_row(
             ButtonKind::Primary,
             None,
             Some("Check for updates".into()),
-            checking,
+            busy,
             window,
             cx,
             |app, _, _, cx| {
@@ -573,10 +703,13 @@ fn status_row(
             ButtonKind::Primary,
             None,
             Some(if failed { "Check for updates" } else { "Update" }.into()),
-            false,
+            busy,
             window,
             cx,
             |app, _, _, cx| {
+                if app.sections.about.busy() {
+                    return;
+                }
                 match app.sections.about.update.clone() {
                     UpdateState::Available(update) => download(app, update, cx),
                     UpdateState::Failed(_) => check(app, cx),
@@ -592,45 +725,294 @@ fn status_row(
         UpdateState::Installing => 100.,
         _ => 0.,
     };
-    let fill = anim::tween(
+    if progress_opacity > 0. {
+        slot = slot.child(progress_layer.child(progress_bar(
+            "about-progress-width",
+            progress,
+            p,
+            window,
+            cx,
+        )));
+    }
+
+    update_card_row(
+        "about-status",
+        icon_name,
+        ok,
+        highlight,
+        error,
+        app.sections.about.checking_started,
+        checking,
+        title,
+        detail,
+        slot,
+        p,
         window,
         cx,
-        "about-progress-width",
-        progress,
-        Transition::new(240, Easing::Ease),
+    )
+}
+
+fn rollback_row(
+    app: &SettingsApp,
+    has_v2_backup: bool,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let p = app.palette;
+    let state = &app.sections.about.rollback;
+    let busy = app.sections.about.busy();
+    let checking = matches!(state, RollbackState::Checking);
+    let downloading = matches!(
+        state,
+        RollbackState::Downloading(_) | RollbackState::Installing
     );
-    if progress_opacity > 0. {
-        slot = slot.child(
-            progress_layer.child(
-                div()
-                    .relative()
-                    .w(px(PROGRESS_W))
-                    .h(px(38.))
-                    .rounded(px(8.))
-                    .overflow_hidden()
-                    .bg(p.surface_3.hsla())
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(relative(fill / 100.))
-                            .bg(p.tint(p.accent, Tint::Strong, p.surface_3).hsla()),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(600.))
-                            .child(format!("{}%", progress.round() as u32)),
-                    ),
+    let failed = matches!(state, RollbackState::Failed(_));
+    let initial = !downloading && !failed;
+
+    let (title, detail): (String, Option<String>) = match state {
+        RollbackState::Idle => (
+            "Beta channel".into(),
+            Some("Switch back to the latest stable release".into()),
+        ),
+        RollbackState::Checking => ("Finding stable release…".into(), None),
+        RollbackState::Ready(stable) => (
+            format!("Return to stable ({})", stable.version),
+            Some(
+                if has_v2_backup {
+                    "Restores your v2 settings backup and switches to stable"
+                } else {
+                    "Switches back to the latest stable release"
+                }
+                .into(),
             ),
-        );
+        ),
+        RollbackState::Downloading(progress) => (
+            "Downloading stable release…".into(),
+            Some(format!("{}%", progress.round() as u32)),
+        ),
+        RollbackState::Installing => ("Switching to stable…".into(), None),
+        RollbackState::Failed(error) => ("Rollback failed".into(), Some(error.clone())),
+        RollbackState::Unavailable => ("Beta channel".into(), None),
+    };
+    let (icon_name, highlight, error) = match state {
+        RollbackState::Idle | RollbackState::Ready(_) | RollbackState::Unavailable => {
+            ("restart-linear", 0., 0.)
+        }
+        RollbackState::Checking => ("refresh-linear", 0., 0.),
+        RollbackState::Downloading(_) | RollbackState::Installing => {
+            ("download-minimalistic-bold", 1., 0.)
+        }
+        RollbackState::Failed(_) => ("solar-danger-triangle-linear", 0., 1.),
+    };
+
+    let (action_layer, action_opacity) = layer(
+        "about-rollback-action-layer",
+        initial,
+        if initial { 0. } else { -10. },
+        window,
+        cx,
+    );
+    let (failed_layer, failed_opacity) = layer(
+        "about-rollback-failed-layer",
+        failed,
+        if failed {
+            0.
+        } else if downloading {
+            -10.
+        } else {
+            10.
+        },
+        window,
+        cx,
+    );
+    let (progress_layer, progress_opacity) = layer(
+        "about-rollback-progress-layer",
+        downloading,
+        if downloading { 0. } else { 10. },
+        window,
+        cx,
+    );
+    let slot_w = anim::tween(
+        window,
+        cx,
+        "about-rollback-actions-width",
+        if failed {
+            RELEASE_W + 8. + RETRY_W
+        } else if downloading {
+            PROGRESS_W
+        } else {
+            ROLLBACK_W
+        },
+        LAYER,
+    );
+
+    let mut slot = div().relative().flex_shrink_0().h(px(38.)).w(px(slot_w));
+    if action_opacity > 0. {
+        let button = controls::button(
+            "about-rollback-switch",
+            ButtonKind::Tonal,
+            None,
+            Some("Switch to stable".into()),
+            busy,
+            window,
+            cx,
+            |app, _, _, cx| {
+                if app.sections.about.busy() {
+                    return;
+                }
+                match app.sections.about.rollback.clone() {
+                    RollbackState::Ready(stable) => download_rollback(app, stable, cx),
+                    RollbackState::Idle => check_rollback(app, true, cx),
+                    _ => {}
+                }
+            },
+        )
+        .w(px(ROLLBACK_W));
+        slot = slot.child(action_layer.child(button));
+    }
+    if failed_opacity > 0. {
+        let release = controls::button(
+            "about-rollback-release",
+            ButtonKind::Tonal,
+            None,
+            Some("View release".into()),
+            false,
+            window,
+            cx,
+            |_, _, _, _| {
+                let _ = crate::open_external(RELEASES);
+            },
+        )
+        .w(px(RELEASE_W));
+        let retry = controls::button(
+            "about-rollback-retry",
+            ButtonKind::Tonal,
+            None,
+            Some("Try again".into()),
+            busy,
+            window,
+            cx,
+            |app, _, _, cx| {
+                if !app.sections.about.busy()
+                    && matches!(app.sections.about.rollback, RollbackState::Failed(_))
+                {
+                    check_rollback(app, true, cx);
+                }
+            },
+        )
+        .w(px(RETRY_W));
+        slot = slot.child(failed_layer.child(release).child(retry));
+    }
+    let progress = match state {
+        RollbackState::Downloading(progress) => *progress,
+        RollbackState::Installing => 100.,
+        _ => 0.,
+    };
+    if progress_opacity > 0. {
+        slot = slot.child(progress_layer.child(progress_bar(
+            "about-rollback-progress-width",
+            progress,
+            p,
+            window,
+            cx,
+        )));
+    }
+
+    update_card_row(
+        "about-rollback",
+        icon_name,
+        0.,
+        highlight,
+        error,
+        app.sections.about.rollback_checking_started,
+        checking,
+        title,
+        detail,
+        slot,
+        p,
+        window,
+        cx,
+    )
+}
+
+fn progress_bar(
+    id: &'static str,
+    progress: f32,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let fill = anim::tween(window, cx, id, progress, Transition::new(240, Easing::Ease));
+    div()
+        .relative()
+        .w(px(PROGRESS_W))
+        .h(px(38.))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(p.surface_3.hsla())
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(relative(fill / 100.))
+                .bg(p.tint(p.accent, Tint::Strong, p.surface_3).hsla()),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight(600.))
+                .child(format!("{}%", progress.round() as u32)),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_card_row(
+    id_prefix: &'static str,
+    icon_name: &'static str,
+    ok: f32,
+    highlight: f32,
+    error: f32,
+    checking_started: Option<Instant>,
+    checking: bool,
+    title: String,
+    detail: Option<String>,
+    slot: Div,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let ok = anim::tween(window, cx, (gpui::ElementId::from(id_prefix), "ok"), ok, anim::UI);
+    let highlight = anim::tween(
+        window,
+        cx,
+        (gpui::ElementId::from(id_prefix), "highlight"),
+        highlight,
+        anim::UI,
+    );
+    let error = anim::tween(
+        window,
+        cx,
+        (gpui::ElementId::from(id_prefix), "error"),
+        error,
+        anim::UI,
+    );
+    let tone = lerp(
+        lerp(lerp(p.muted, p.success, ok), p.accent_text, highlight),
+        p.danger,
+        error,
+    );
+    let angle = checking_started
+        .map(|start| start.elapsed().as_secs_f32() % 1. * std::f32::consts::TAU)
+        .unwrap_or(0.);
+    if checking {
+        window.request_animation_frame();
     }
 
     div()

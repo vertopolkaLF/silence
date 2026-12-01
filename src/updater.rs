@@ -110,6 +110,29 @@ impl UpdateConfig {
             self.owner, self.repo
         )
     }
+
+    fn releases_list_url(&self) -> String {
+        format!(
+            "{GITHUB_API_ROOT}/{}/{}/releases?per_page=20",
+            self.owner, self.repo
+        )
+    }
+}
+
+fn build_http_client(label: &str) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .https_only(true)
+        .build()
+        .with_context(|| format!("create {label} http client"))
+}
+
+pub fn is_prerelease_build() -> bool {
+    is_prerelease_version(env!("CARGO_PKG_VERSION"))
+}
+
+fn is_prerelease_version(value: &str) -> bool {
+    parse_version(value).is_ok_and(|version| !version.pre.is_empty())
 }
 
 pub async fn check_for_update() -> Result<UpdateCheck> {
@@ -117,11 +140,21 @@ pub async fn check_for_update() -> Result<UpdateCheck> {
 }
 
 pub async fn check_for_update_with_config(config: UpdateConfig) -> Result<UpdateCheck> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .https_only(true)
-        .build()
-        .context("create update http client")?;
+    let client = build_http_client("update")?;
+    if is_prerelease_build() {
+        let releases = client
+            .get(config.releases_list_url())
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .context("request GitHub releases")?
+            .error_for_status()
+            .context("GitHub releases response")?
+            .json::<Vec<GitHubRelease>>()
+            .await
+            .context("parse GitHub releases")?;
+        return update_from_releases(releases, current_arch(), env!("CARGO_PKG_VERSION"), true);
+    }
     let release = client
         .get(config.latest_release_url())
         .header("Accept", "application/vnd.github+json")
@@ -137,6 +170,32 @@ pub async fn check_for_update_with_config(config: UpdateConfig) -> Result<Update
     update_from_release(release, current_arch())
 }
 
+pub async fn check_for_stable_rollback() -> Result<Option<UpdateInfo>> {
+    check_for_stable_rollback_with_config(UpdateConfig::from_env()).await
+}
+
+pub async fn check_for_stable_rollback_with_config(
+    config: UpdateConfig,
+) -> Result<Option<UpdateInfo>> {
+    if !is_prerelease_build() {
+        return Ok(None);
+    }
+    let client = build_http_client("rollback")?;
+    let release = client
+        .get(config.latest_release_url())
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("request latest stable GitHub release")?
+        .error_for_status()
+        .context("latest stable GitHub release response")?
+        .json::<GitHubRelease>()
+        .await
+        .context("parse latest stable GitHub release")?;
+
+    stable_rollback_from_release(release, current_arch(), env!("CARGO_PKG_VERSION"))
+}
+
 pub async fn download_update(
     update: &UpdateInfo,
     mut on_progress: impl FnMut(f32),
@@ -149,11 +208,7 @@ pub async fn download_update(
     let run = DownloadedUpdate::new()?;
     let part_path = run.directory.join("package.zip");
 
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .https_only(true)
-        .build()
-        .context("create download http client")?;
+    let client = build_http_client("download")?;
     let response = client
         .get(&update.download_url)
         .send()
@@ -234,12 +289,26 @@ fn require_standard_update() -> Result<()> {
 /// Unpacks the downloaded package and hands it to a hidden helper that
 /// replaces the install folder once silence! has exited. The caller must exit
 /// all silence! processes right after this returns.
-pub fn install_update(update: &UpdateInfo, mut package: DownloadedUpdate) -> Result<()> {
+pub fn install_update(update: &UpdateInfo, package: DownloadedUpdate) -> Result<()> {
+    run_install(update, package, false)
+}
+
+/// Installs a stable release over a beta build, restoring any saved v2 config
+/// backup and suppressing the one-time beta prompt on the target build.
+pub fn install_rollback(update: &UpdateInfo, package: DownloadedUpdate) -> Result<()> {
+    run_install(update, package, true)
+}
+
+fn run_install(
+    update: &UpdateInfo,
+    mut package: DownloadedUpdate,
+    rollback_to_stable: bool,
+) -> Result<()> {
     require_standard_update()?;
     if INSTALLING.swap(true, Ordering::Relaxed) {
         anyhow::bail!("update installation is already running");
     }
-    let result = stage_update(update, &package);
+    let result = stage_update(update, &package, rollback_to_stable);
     if result.is_ok() {
         package.handed_off = true;
     } else {
@@ -248,7 +317,11 @@ pub fn install_update(update: &UpdateInfo, mut package: DownloadedUpdate) -> Res
     result
 }
 
-fn stage_update(update: &UpdateInfo, package: &DownloadedUpdate) -> Result<()> {
+fn stage_update(
+    update: &UpdateInfo,
+    package: &DownloadedUpdate,
+    rollback_to_stable: bool,
+) -> Result<()> {
     let install_dir = install_dir()?;
     let expected = update
         .sha256
@@ -281,9 +354,19 @@ fn stage_update(update: &UpdateInfo, package: &DownloadedUpdate) -> Result<()> {
         &update.version,
         &marker,
         &executable_hash,
+        rollback_to_stable,
     );
     spawn_hidden_helper(&script)
 }
+
+const ROLLBACK_SCRIPT_BLOCK: &str = r#"
+    [IO.File]::WriteAllText((Join-Path $stateDir 'beta_notice.json'), '{"shown":true}')
+    $backupConfig = Join-Path $stateDir 'config.v2.backup.json'
+    $liveConfig = Join-Path $stateDir 'config.json'
+    if (Test-Path -LiteralPath $backupConfig) {
+        [IO.File]::Copy($backupConfig, $liveConfig, $true)
+        Remove-Item -LiteralPath $backupConfig -Force -ErrorAction SilentlyContinue
+    }"#;
 
 fn helper_script(
     install_dir: &Path,
@@ -291,7 +374,13 @@ fn helper_script(
     version: &str,
     marker: &str,
     executable_hash: &str,
+    rollback_to_stable: bool,
 ) -> String {
+    let rollback_block = if rollback_to_stable {
+        ROLLBACK_SCRIPT_BLOCK
+    } else {
+        ""
+    };
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $install = '{install}'
@@ -334,7 +423,7 @@ try {{
 
     $stateDir = Join-Path $env:APPDATA 'SilenceV2'
     [IO.Directory]::CreateDirectory($stateDir) | Out-Null
-    [IO.File]::WriteAllText((Join-Path $stateDir 'last_update.json'), $markerJson)
+    [IO.File]::WriteAllText((Join-Path $stateDir 'last_update.json'), $markerJson){rollback_block}
 
     $key = '{UNINSTALL_KEY}'
     $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
@@ -480,6 +569,18 @@ pub fn current_version_text() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
+fn build_update_info(release: GitHubRelease, version: Version, asset: GitHubAsset) -> UpdateInfo {
+    UpdateInfo {
+        version: format!("v{version}"),
+        tag_name: release.tag_name,
+        release_url: release.html_url,
+        asset_name: asset.name,
+        download_url: asset.browser_download_url,
+        asset_size: asset.size,
+        sha256: asset.digest.as_deref().and_then(parse_sha256_digest),
+    }
+}
+
 fn update_from_release(release: GitHubRelease, arch: &str) -> Result<UpdateCheck> {
     anyhow::ensure!(!release.draft, "latest release is a draft");
     let latest = parse_version(&release.tag_name)
@@ -490,15 +591,57 @@ fn update_from_release(release: GitHubRelease, arch: &str) -> Result<UpdateCheck
     }
     let asset = select_portable_asset(&release.assets, arch)
         .with_context(|| format!("find windows {arch} portable zip asset"))?;
-    Ok(UpdateCheck::Available(UpdateInfo {
-        version: format!("v{latest}"),
-        tag_name: release.tag_name,
-        release_url: release.html_url,
-        asset_name: asset.name,
-        download_url: asset.browser_download_url,
-        asset_size: asset.size,
-        sha256: asset.digest.as_deref().and_then(parse_sha256_digest),
-    }))
+    Ok(UpdateCheck::Available(build_update_info(
+        release, latest, asset,
+    )))
+}
+
+fn update_from_releases(
+    releases: Vec<GitHubRelease>,
+    arch: &str,
+    current_version: &str,
+    include_prereleases: bool,
+) -> Result<UpdateCheck> {
+    let current = parse_version(current_version).context("parse current app version")?;
+    let best = releases
+        .into_iter()
+        .filter(|release| !release.draft && (include_prereleases || !release.prerelease))
+        .filter_map(|release| {
+            let version = parse_version(&release.tag_name).ok()?;
+            (version > current).then_some((version, release))
+        })
+        .filter_map(|(version, release)| {
+            let asset = select_portable_asset(&release.assets, arch)?;
+            Some((version, release, asset))
+        })
+        .max_by(|(a, _, _), (b, _, _)| a.cmp(b));
+
+    Ok(match best {
+        Some((version, release, asset)) => {
+            UpdateCheck::Available(build_update_info(release, version, asset))
+        }
+        None => UpdateCheck::UpToDate,
+    })
+}
+
+fn stable_rollback_from_release(
+    release: GitHubRelease,
+    arch: &str,
+    current_version: &str,
+) -> Result<Option<UpdateInfo>> {
+    anyhow::ensure!(!release.draft, "latest release is a draft");
+    if release.prerelease {
+        return Ok(None);
+    }
+    let stable = parse_version(&release.tag_name)
+        .with_context(|| format!("parse release version {}", release.tag_name))?;
+    let current = parse_version(current_version).context("parse current app version")?;
+    if stable >= current {
+        return Ok(None);
+    }
+    let asset = select_portable_asset(&release.assets, arch)
+        .with_context(|| format!("find windows {arch} portable zip asset"))?;
+    Ok(Some(build_update_info(release, stable, asset)))
 }
 
 fn parse_version(value: &str) -> Result<Version> {
@@ -590,9 +733,100 @@ mod tests {
             "v2.5.0",
             "{}",
             "digest",
+            false,
         );
         assert!(script.contains(r"$install = 'C:\Users\O''Neil\silence'"));
         assert!(script.contains("$version = '2.5.0'"));
+        assert!(!script.contains("beta_notice.json"));
+        assert!(!script.contains("config.v2.backup.json"));
+    }
+
+    #[test]
+    fn helper_script_rollback_restores_v2_backup_and_silences_beta_notice() {
+        let script = helper_script(
+            Path::new(r"C:\Program Files\silence"),
+            Path::new(r"C:\Temp\payload"),
+            "v2.5.1",
+            "{}",
+            "digest",
+            true,
+        );
+        assert!(script.contains("beta_notice.json"));
+        assert!(script.contains("config.v2.backup.json"));
+        assert!(script.contains("[IO.File]::Copy($backupConfig, $liveConfig, $true)"));
+    }
+
+    #[test]
+    fn detects_prerelease_versions() {
+        assert!(is_prerelease_version("3.0.0-beta.1"));
+        assert!(!is_prerelease_version("3.0.0"));
+        assert!(!is_prerelease_version("2.5.1"));
+    }
+
+    fn release(tag: &str, prerelease: bool, draft: bool, asset_names: &[&str]) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.to_string(),
+            html_url: format!("https://github.com/example/releases/tag/{tag}"),
+            prerelease,
+            draft,
+            assets: asset_names.iter().map(|name| asset(name)).collect(),
+        }
+    }
+
+    #[test]
+    fn beta_update_picks_newer_prerelease_and_graduates_to_stable() {
+        let releases = vec![
+            release("v3.0.0-beta.3", true, true, &["silence-3.0.0-beta.3-windows-x64-portable.zip"]),
+            release("non-semver", true, false, &["silence-x64-portable.zip"]),
+            release("v3.0.0-beta.2", true, false, &["silence-3.0.0-beta.2-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.1", true, false, &["silence-3.0.0-beta.1-windows-x64-portable.zip"]),
+            release("v2.5.1", false, false, &["silence-2.5.1-windows-x64-portable.zip"]),
+        ];
+        match update_from_releases(releases, "x64", "3.0.0-beta.1", true).unwrap() {
+            UpdateCheck::Available(info) => assert_eq!(info.tag_name, "v3.0.0-beta.2"),
+            UpdateCheck::UpToDate => panic!("expected beta.2 update"),
+        }
+
+        let graduate = vec![
+            release("v3.0.0", false, false, &["silence-3.0.0-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.2", true, false, &["silence-3.0.0-beta.2-windows-x64-portable.zip"]),
+        ];
+        match update_from_releases(graduate, "x64", "3.0.0-beta.2", true).unwrap() {
+            UpdateCheck::Available(info) => assert_eq!(info.tag_name, "v3.0.0"),
+            UpdateCheck::UpToDate => panic!("expected stable 3.0.0 update"),
+        }
+
+        let none_newer = vec![
+            release("v3.0.0-beta.2", true, false, &["silence-3.0.0-beta.2-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.3", true, false, &["silence-3.0.0-beta.3-windows-x86-portable.zip"]),
+        ];
+        assert_eq!(
+            update_from_releases(none_newer, "x64", "3.0.0-beta.2", true).unwrap(),
+            UpdateCheck::UpToDate
+        );
+    }
+
+    #[test]
+    fn stable_rollback_finds_lower_stable_release_only() {
+        let stable_251 = release("v2.5.1", false, false, &["silence-2.5.1-windows-x64-portable.zip"]);
+        let info = stable_rollback_from_release(stable_251, "x64", "3.0.0-beta.1")
+            .unwrap()
+            .expect("expected rollback target");
+        assert_eq!(info.version, "v2.5.1");
+
+        let pre = release("v3.0.0-beta.2", true, false, &["silence-3.0.0-beta.2-windows-x64-portable.zip"]);
+        assert!(
+            stable_rollback_from_release(pre, "x64", "3.0.0-beta.1")
+                .unwrap()
+                .is_none()
+        );
+
+        let stable_300 = release("v3.0.0", false, false, &["silence-3.0.0-windows-x64-portable.zip"]);
+        assert!(
+            stable_rollback_from_release(stable_300, "x64", "3.0.0-beta.1")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

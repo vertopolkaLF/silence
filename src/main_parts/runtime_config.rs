@@ -427,6 +427,7 @@ fn write_config_transaction(
             Err(err) => return Err(err).context("lock settings for writing"),
         }
     };
+    ensure_v2_config_backup();
     let config = build()?;
     write_json_atomically(&path, &config)?;
     let modified = config_modified_time();
@@ -795,8 +796,69 @@ fn normalize_hotkeys(hotkeys: &mut [HotkeyBinding]) {
     }
 }
 
+const V2_CONFIG_BACKUP_FILE: &str = "config.v2.backup.json";
+
 fn config_path() -> Result<PathBuf> {
     Ok(app_config_dir()?.join("config.json"))
+}
+
+fn v2_config_backup_path() -> Result<PathBuf> {
+    Ok(app_config_dir()?.join(V2_CONFIG_BACKUP_FILE))
+}
+
+pub(crate) fn has_v2_config_backup() -> bool {
+    v2_config_backup_path().is_ok_and(|path| path.is_file())
+}
+
+fn is_v2_config_json(content: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    value.as_object().is_some_and(|object| {
+        !object.contains_key("modules") && !object.contains_key("volume")
+    })
+}
+
+fn backup_v2_config_if_needed(config_path: &Path, backup_path: &Path) -> Result<bool> {
+    use std::io::{ErrorKind, Write};
+
+    if backup_path.exists() || !config_path.exists() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(config_path).context("read v2 config for backup")?;
+    if !is_v2_config_json(&content) {
+        return Ok(false);
+    }
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => return Err(err).context("create v2 config backup"),
+    };
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(backup_path);
+        return Err(err).context("write v2 config backup");
+    }
+    Ok(true)
+}
+
+pub(crate) fn ensure_v2_config_backup() {
+    if !updater::is_prerelease_build() {
+        return;
+    }
+    let (Ok(config), Ok(backup)) = (config_path(), v2_config_backup_path()) else {
+        return;
+    };
+    if let Err(err) = backup_v2_config_if_needed(&config, &backup) {
+        eprintln!("failed to back up v2 config: {err:#}");
+    }
 }
 
 fn app_config_dir() -> Result<PathBuf> {
@@ -806,5 +868,63 @@ fn app_config_dir() -> Result<PathBuf> {
 
 fn config_modified_time() -> Option<SystemTime> {
     config_path().ok()?.metadata().ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod runtime_config_backup_tests {
+    use super::*;
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("silence-v2-backup-test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn backs_up_v2_config_once_without_overwriting() {
+        let dir = TempDir::new();
+        let config = dir.path.join("config.json");
+        let backup = dir.path.join(V2_CONFIG_BACKUP_FILE);
+        let v2_json = r#"{"welcome_completed":true,"hotkeys":[]}"#;
+
+        fs::write(&config, v2_json).unwrap();
+        assert!(backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v2_json);
+
+        fs::write(&config, r#"{"welcome_completed":false,"hotkeys":[]}"#).unwrap();
+        assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v2_json);
+    }
+
+    #[test]
+    fn skips_v3_configs_with_modules_or_volume() {
+        let dir = TempDir::new();
+        let config = dir.path.join("config.json");
+        let backup = dir.path.join(V2_CONFIG_BACKUP_FILE);
+
+        fs::write(&config, r#"{"modules":{"microphone":true}}"#).unwrap();
+        assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert!(!backup.exists());
+
+        fs::write(&config, r#"{"volume":{"osd":{}}}"#).unwrap();
+        assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert!(!backup.exists());
+    }
 }
 

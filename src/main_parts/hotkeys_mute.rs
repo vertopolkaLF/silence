@@ -884,6 +884,10 @@ pub async fn check_for_update() -> Result<updater::UpdateCheck> {
     updater::check_for_update().await
 }
 
+pub async fn check_for_stable_rollback() -> Result<Option<updater::UpdateInfo>> {
+    updater::check_for_stable_rollback().await
+}
+
 pub async fn download_and_install_update(
     update: updater::UpdateInfo,
     on_progress: impl FnMut(f32),
@@ -897,9 +901,31 @@ pub async fn download_and_install_update_with_status(
     on_progress: impl FnMut(f32),
     on_installing: impl FnOnce(),
 ) -> Result<()> {
+    download_and_install_inner(update, on_progress, on_installing, false).await
+}
+
+/// Downloads and installs the latest stable release over a beta build.
+pub async fn download_and_install_stable_rollback_with_status(
+    update: updater::UpdateInfo,
+    on_progress: impl FnMut(f32),
+    on_installing: impl FnOnce(),
+) -> Result<()> {
+    download_and_install_inner(update, on_progress, on_installing, true).await
+}
+
+async fn download_and_install_inner(
+    update: updater::UpdateInfo,
+    on_progress: impl FnMut(f32),
+    on_installing: impl FnOnce(),
+    rollback_to_stable: bool,
+) -> Result<()> {
     let package = updater::download_update(&update, on_progress).await?;
     on_installing();
-    updater::install_update(&update, package)?;
+    if rollback_to_stable {
+        updater::install_rollback(&update, package)?;
+    } else {
+        updater::install_update(&update, package)?;
+    }
     request_exit_all_processes();
     std::process::exit(0);
 }

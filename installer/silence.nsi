@@ -21,6 +21,9 @@ Unicode true
 !ifndef ICON
   !error "ICON is required"
 !endif
+!ifndef VI_VERSION
+  !define VI_VERSION "${VERSION}.0"
+!endif
 
 !define APP_NAME "silence!"
 !define PUBLISHER "vertopolkaLF"
@@ -34,7 +37,7 @@ UninstallIcon "${ICON}"
 InstallDir "$LOCALAPPDATA\Programs\silence!"
 RequestExecutionLevel user
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${VI_VERSION}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"

@@ -215,6 +215,7 @@ fn run_background_app() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
     ensure_startup_registration();
+    ensure_v2_config_backup();
     if !settings_window_exists()
         && let Err(err) = clear_stale_hotkey_pause()
     {
