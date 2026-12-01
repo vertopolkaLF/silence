@@ -862,7 +862,6 @@ fn show_tray_menu(hwnd: HWND) {
         let output_menu = CreatePopupMenu().unwrap_or_default();
         let mic_apps_menu = CreatePopupMenu().unwrap_or_default();
         let (
-            muted,
             ungroup_devices,
             device_name_display,
             update_available,
@@ -871,7 +870,6 @@ fn show_tray_menu(hwnd: HWND) {
         ) = {
             let state = STATE.lock().unwrap();
             (
-                state.muted,
                 state.advanced.ungroup_tray_devices,
                 state.advanced.audio_device_name_display.clone(),
                 state.available_update.is_some(),
@@ -881,10 +879,14 @@ fn show_tray_menu(hwnd: HWND) {
         };
         // Output devices live on the volume icon menu while that icon is shown.
         let show_output_devices = !volume_menu_owns_output();
-        let status = if muted {
-            "Unmute Microphone"
-        } else {
-            "Mute Microphone"
+        // Keep the label and command tied to the same default endpoint while the menu is open.
+        let capture_action = capture_volume_with_id(None)
+            .and_then(|(volume, id)| Ok((id, !volume.GetMute()?.as_bool())))
+            .ok();
+        let status = match &capture_action {
+            Some((_, true)) => "Mute Microphone",
+            Some((_, false)) => "Unmute Microphone",
+            None => "Microphone unavailable",
         };
         let title_w = wide(&format!("silence! - v{}", env!("CARGO_PKG_VERSION")));
         let status_w = wide(status);
@@ -996,7 +998,7 @@ fn show_tray_menu(hwnd: HWND) {
         }
         let _ = AppendMenuW(
             menu,
-            MENU_ITEM_FLAGS(0),
+            MENU_ITEM_FLAGS(if capture_action.is_some() { 0 } else { 0x0000_0001 }),
             ID_MENU_TOGGLE,
             PCWSTR(status_w.as_ptr()),
         );
@@ -1059,7 +1061,7 @@ fn show_tray_menu(hwnd: HWND) {
         }
         if let Some(bitmap) = create_menu_svg_bitmap(
             include_str!("../../assets/icons/microphone-3-bold.svg"),
-            state_accent(muted),
+            capture_action.as_ref().map_or(icon_color, |(_, mute)| state_accent(!mute)),
         ) {
             let _ = SetMenuItemBitmaps(
                 menu,
@@ -1151,8 +1153,14 @@ fn show_tray_menu(hwnd: HWND) {
             hwnd,
             None,
         );
-        if command_id.0 != 0 {
-            handle_tray_menu_command(command_id.0 as usize);
+        match command_id.0 as usize {
+            0 => {}
+            ID_MENU_TOGGLE => {
+                if let Some((id, muted)) = capture_action {
+                    set_mute_target(Some(&id), muted);
+                }
+            }
+            id => handle_tray_menu_command(id),
         }
         let _ = DestroyMenu(menu);
         if ungroup_devices {
@@ -1316,7 +1324,6 @@ fn handle_tray_device_command(command_id: usize) {
 
 fn handle_tray_menu_command(command_id: usize) {
     match command_id {
-        ID_MENU_TOGGLE => toggle_mute(),
         ID_MENU_DEVICES => open_tray_audio_devices(false),
         ID_MENU_SETTINGS => open_settings_window(),
         ID_MENU_INSTALL_UPDATE => run_update_now_action(),

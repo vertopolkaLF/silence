@@ -316,9 +316,11 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
                 None => !current_mute_state()?,
             };
             attempted = Some(next);
-            set_all_capture_devices_mute(next)?;
-            clear_inactivity_auto_mute_flag();
-            STATE.lock().unwrap().pending_hold_remutes.clear();
+            for_each_active_capture_volume(|id, volume| {
+                apply_capture_mute(volume, id, next)?;
+                clear_capture_mute_tracking(id);
+                Ok(())
+            })?;
             return Ok(next);
         }
         let (volume, id) = capture_volume_with_id(device_id.filter(|id| !id.is_empty()))?;
@@ -328,12 +330,7 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
         };
         attempted = Some(next);
         apply_capture_mute(&volume, &id, next)?;
-        let mut state = STATE.lock().unwrap();
-        state.pending_hold_remutes.remove(&id);
-        if state.auto_muted_endpoint.as_deref() == Some(id.as_str()) {
-            state.auto_muted_endpoint = None;
-            state.auto_mute_cursor_position = POINT::default();
-        }
+        clear_capture_mute_tracking(&id);
         Ok(next)
     })();
     match &result {
@@ -345,6 +342,15 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
         Err(err) => report_mute_failure(attempted, err),
     }
     result
+}
+
+fn clear_capture_mute_tracking(id: &str) {
+    let mut state = STATE.lock().unwrap();
+    state.pending_hold_remutes.remove(id);
+    if state.auto_muted_endpoint.as_deref() == Some(id) {
+        state.auto_muted_endpoint = None;
+        state.auto_mute_cursor_position = POINT::default();
+    }
 }
 
 fn set_capture_endpoint_mute(volume: &IAudioEndpointVolume, muted: bool) -> Result<()> {
@@ -374,7 +380,7 @@ fn apply_capture_mute(volume: &IAudioEndpointVolume, device_id: &str, muted: boo
 }
 
 fn enforce_capture_mute_volumes() -> Result<()> {
-    for (id, volume) in active_capture_device_volumes()? {
+    for (id, volume) in active_capture_device_volumes()?.flatten() {
         if let Err(err) = enforce_capture_mute_volume(&id, &volume) {
             eprintln!("failed to enforce capture mute volume: {err:#}");
         }
@@ -411,7 +417,7 @@ fn restore_all_premute_capture_volumes() -> Result<()> {
         return Ok(());
     }
     let mut first_error = None;
-    for (id, volume) in active_capture_device_volumes()? {
+    for (id, volume) in active_capture_device_volumes()?.flatten() {
         if let Err(err) = restore_premute_capture_volume(&id, &volume) {
             first_error.get_or_insert(err);
         }
@@ -940,33 +946,44 @@ unsafe fn capture_device(
         .context("get default capture endpoint")
 }
 
-fn active_capture_device_volumes() -> Result<Vec<(String, IAudioEndpointVolume)>> {
+fn active_capture_device_volumes()
+-> Result<impl Iterator<Item = Result<(String, IAudioEndpointVolume)>>> {
     unsafe {
         let enumerator = audio_device_enumerator()?;
         let collection = enumerator
             .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
             .context("enumerate capture endpoints")?;
         let count = collection.GetCount().context("count capture endpoints")?;
-        let mut volumes = Vec::with_capacity(count as usize);
-
-        for index in 0..count {
-            let Ok(device) = collection.Item(index) else {
-                continue;
-            };
-            if let (Ok(id), Ok(volume)) = (endpoint_device_id(&device), device.Activate(CLSCTX_ALL, None)) {
-                volumes.push((id, volume));
-            }
-        }
-
-        Ok(volumes)
+        Ok((0..count).map(move |index| {
+            let device = collection
+                .Item(index)
+                .with_context(|| format!("read capture endpoint {index}"))?;
+            let id = endpoint_device_id(&device)
+                .with_context(|| format!("read ID of capture endpoint {index}"))?;
+            let volume = device
+                .Activate(CLSCTX_ALL, None)
+                .with_context(|| format!("activate capture endpoint {id}"))?;
+            Ok((id, volume))
+        }))
     }
 }
 
-fn set_all_capture_devices_mute(muted: bool) -> Result<()> {
-    for (id, volume) in active_capture_device_volumes()? {
-        apply_capture_mute(&volume, &id, muted)?;
+fn for_each_active_capture_volume(
+    mut apply: impl FnMut(&str, &IAudioEndpointVolume) -> Result<()>,
+) -> Result<()> {
+    let mut volumes = active_capture_device_volumes()?.peekable();
+    anyhow::ensure!(volumes.peek().is_some(), "no active microphones");
+    let mut first_error = None;
+    for volume in volumes {
+        let result = volume.and_then(|(id, volume)| {
+            apply(&id, &volume)
+                .with_context(|| format!("change mute on capture endpoint {id}"))
+        });
+        if let Err(err) = result {
+            first_error.get_or_insert(err);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 pub fn capture_devices() -> Result<Vec<MicDevice>> {

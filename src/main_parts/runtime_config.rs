@@ -614,6 +614,7 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         state.modifiers = current_modifier_state();
         state.shortcut_down = false;
         state.hotkeys_down.clear();
+        state.keyboard_holds_released.clear();
         state.mouse_buttons_down.clear();
         state.gamepad_inputs_down.clear();
         state.gamepad_hotkeys_down.clear();

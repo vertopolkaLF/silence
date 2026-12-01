@@ -97,45 +97,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     if is_up {
-        let mut actions = Vec::new();
-        let mut suppress_key = false;
-        let mut state = STATE.lock().unwrap();
-        update_modifier_state(&mut state.modifiers, vk, false);
-        let modifiers = state.modifiers;
-        let released: Vec<HotkeyBinding> = state
-            .hotkeys
-            .iter()
-            .filter(|hotkey| hotkey.gamepad.is_none())
-            .filter(|hotkey| {
-                hotkey.shortcut.vk == vk
-                    || (hotkey.shortcut.vk == 0
-                        && is_modifier(vk)
-                        && !hotkey.shortcut.is_pressed(
-                            vk,
-                            hotkey.ignore_modifiers,
-                            &modifiers,
-                            &state.mouse_buttons_down,
-                        ))
-            })
-            .cloned()
-            .collect();
-        // Only a hotkey that actually took this keydown owns the keyup.
-        // A Ctrl+Volume binding must not block intercept of a plain volume key.
-        hotkey_claimed = released.iter().any(|hotkey| {
-            hotkey.shortcut.vk == vk && state.hotkeys_down.contains(&hotkey.id)
-        });
-        for hotkey in released {
-            if state.hotkeys_down.remove(&hotkey.id) {
-                suppress_key |= shortcut_is_alt_space(&hotkey.shortcut);
-                if hotkey.action.is_hold() {
-                    actions.push(HotkeyRequest::ReleaseHold { id: hotkey.id });
-                }
-            }
-        }
-        if state.shortcut.vk == vk {
-            state.shortcut_down = false;
-        }
-        drop(state);
+        let (actions, claimed, suppress_key) = {
+            let mut state = STATE.lock().unwrap();
+            update_modifier_state(&mut state.modifiers, vk, false);
+            keyboard_release_actions(&mut state, vk)
+        };
+        hotkey_claimed = claimed;
 
         for action in actions {
             dispatch_hook_action(action);
@@ -154,6 +121,110 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn keyboard_release_actions(state: &mut AppState, vk: u32) -> (Vec<HotkeyRequest>, bool, bool) {
+    let mut actions = Vec::new();
+    let mut claimed = false;
+    let mut suppress_key = false;
+    let modifier_released = is_modifier(vk);
+    for hotkey in &state.hotkeys {
+        if hotkey.gamepad.is_some() || !state.hotkeys_down.contains(&hotkey.id) {
+            continue;
+        }
+        let shortcut = &hotkey.shortcut;
+        let primary_released = shortcut.vk == vk;
+        if primary_released
+            || (shortcut.vk == 0
+                && modifier_released
+                && !shortcut.is_pressed(
+                    vk,
+                    hotkey.ignore_modifiers,
+                    &state.modifiers,
+                    &state.mouse_buttons_down,
+                ))
+        {
+            claimed |= primary_released;
+            suppress_key |= shortcut_is_alt_space(shortcut);
+            state.hotkeys_down.remove(&hotkey.id);
+            if hotkey.action.is_hold() && !state.keyboard_holds_released.remove(&hotkey.id) {
+                actions.push(HotkeyRequest::ReleaseHold {
+                    id: hotkey.id.clone(),
+                });
+            }
+        } else if shortcut.vk != 0
+            && modifier_released
+            && hotkey.action.is_hold()
+            && !hotkey.ignore_modifiers
+            && ((shortcut.ctrl && !state.modifiers.ctrl)
+                || (shortcut.alt && !state.modifiers.alt)
+                || (shortcut.shift && !state.modifiers.shift)
+                || (shortcut.win && !state.modifiers.win))
+            && state.keyboard_holds_released.insert(hotkey.id.clone())
+        {
+            // Keep the primary key claimed until keyup, including Alt+Space and media keys.
+            actions.push(HotkeyRequest::ReleaseHold {
+                id: hotkey.id.clone(),
+            });
+        }
+    }
+    if state.shortcut.vk == vk {
+        state.shortcut_down = false;
+    }
+    (actions, claimed, suppress_key)
+}
+
+#[cfg(test)]
+mod keyboard_hold_release_tests {
+    use super::*;
+
+    fn held_alt_space(ignore_modifiers: bool) -> AppState {
+        AppState {
+            hotkeys: vec![HotkeyBinding {
+                id: "push-to-talk".into(),
+                shortcut: Shortcut {
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                    win: false,
+                    vk: 0x20,
+                    mouse_buttons: Vec::new(),
+                },
+                action: HotkeyAction::HoldToUnmute,
+                ignore_modifiers,
+                ..HotkeyBinding::default()
+            }],
+            hotkeys_down: HashSet::from(["push-to-talk".into()]),
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn releasing_required_modifier_ends_hold_and_preserves_primary_keyup() {
+        let mut state = held_alt_space(false);
+        let (actions, claimed, suppressed) = keyboard_release_actions(&mut state, VK_MENU);
+        assert!(matches!(actions.as_slice(), [HotkeyRequest::ReleaseHold { id }] if id == "push-to-talk"));
+        assert!(!claimed && !suppressed);
+        assert!(state.keyboard_holds_released.contains("push-to-talk"));
+
+        let (actions, claimed, suppressed) = keyboard_release_actions(&mut state, 0x20);
+        assert!(actions.is_empty());
+        assert!(claimed && suppressed);
+        assert!(state.hotkeys_down.is_empty());
+        assert!(state.keyboard_holds_released.is_empty());
+    }
+
+    #[test]
+    fn holding_either_alt_or_ignoring_modifiers_keeps_hold_until_primary_keyup() {
+        for ignore_modifiers in [false, true] {
+            let mut state = held_alt_space(ignore_modifiers);
+            state.modifiers.alt = !ignore_modifiers;
+            let (actions, _, _) = keyboard_release_actions(&mut state, 0xA4);
+            assert!(actions.is_empty());
+            let (actions, _, _) = keyboard_release_actions(&mut state, 0x20);
+            assert!(matches!(actions.as_slice(), [HotkeyRequest::ReleaseHold { .. }]));
+        }
+    }
 }
 
 /// Lock keys and Shift currently held, so auto-repeat does not re-post.
@@ -671,7 +742,8 @@ fn apply_startup_auto_mute() {
 fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
     {
         let state = STATE.lock().unwrap();
-        let down = state.hotkeys_down.contains(id) || state.gamepad_hotkeys_down.contains(id);
+        let down = (state.hotkeys_down.contains(id) && !state.keyboard_holds_released.contains(id))
+            || state.gamepad_hotkeys_down.contains(id);
         let same_binding = state.hotkeys.iter().any(|binding| {
             binding.id == id
                 && binding.target.as_deref() == target
@@ -691,46 +763,32 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
         }
     }
     let target = target.filter(|id| !id.is_empty());
-    let result = (|| -> Result<_> {
-        if is_all_microphones_target(target) {
-            let muted = match requested {
-                Some(muted) => muted,
-                None => !current_mute_state()?,
-            };
-            return Ok((muted, active_capture_device_volumes()?));
-        }
-        let (volume, endpoint_id) = capture_volume_with_id(target)?;
-        let muted = match requested {
-            Some(muted) => muted,
-            None => !unsafe { volume.GetMute()? }.as_bool(),
-        };
-        Ok((muted, vec![(endpoint_id, volume)]))
-    })();
-    let (muted, volumes) = match result {
-        Ok(targets) => targets,
-        Err(err) => {
-            report_mute_failure(requested, &err);
-            return;
-        }
-    };
-
+    let mut muted = requested;
     let mut changed = false;
     let mut endpoints = Vec::new();
-    for (endpoint_id, volume) in volumes {
-        let result = (|| -> Result<bool> {
-            let previous = unsafe { volume.GetMute()?.as_bool() };
-            // Remember even a no-op so overlapping holds retain their intent.
-            endpoints.push((endpoint_id.clone(), previous));
-            if previous != muted {
-                apply_capture_mute(&volume, &endpoint_id, muted)?;
-            }
-            Ok(previous != muted)
-        })();
-        match result {
-            Ok(did_change) => changed |= did_change,
-            Err(err) => report_mute_failure(Some(muted), &err),
+    let result = (|| -> Result<()> {
+        let all_microphones = is_all_microphones_target(target);
+        if all_microphones && muted.is_none() {
+            muted = Some(!current_mute_state()?);
         }
-    }
+        let mut apply = |endpoint_id: &str, volume: &IAudioEndpointVolume| -> Result<()> {
+            let previous = unsafe { volume.GetMute()?.as_bool() };
+            let next = *muted.get_or_insert(!previous);
+            // Keep the original state even if verification fails after setting mute.
+            endpoints.push((endpoint_id.to_string(), previous));
+            if previous != next {
+                apply_capture_mute(volume, endpoint_id, next)?;
+                changed = true;
+            }
+            Ok(())
+        };
+        if all_microphones {
+            for_each_active_capture_volume(apply)
+        } else {
+            let (volume, endpoint_id) = capture_volume_with_id(target)?;
+            apply(&endpoint_id, &volume)
+        }
+    })();
     if !endpoints.is_empty() {
         STATE
             .lock()
@@ -741,7 +799,17 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
                 endpoints,
             });
     }
-    publish_hold_mute_state(muted, changed);
+    match result {
+        Ok(()) => {
+            if let Some(muted) = muted {
+                publish_hold_mute_state(muted, changed);
+            }
+        }
+        Err(err) => {
+            refresh_mute_state();
+            report_mute_failure(muted, &err);
+        }
+    }
 }
 
 fn release_hold_hotkey(id: &str) {
