@@ -211,7 +211,10 @@ fn run_background_app() -> Result<()> {
     }
     register_notification_integration();
     updater::cleanup_downloads_after_startup();
-    maybe_show_updated_notification();
+    let showed_updated_toast = maybe_show_updated_notification();
+    if !development_tools_enabled() {
+        start_beta_notice_check(showed_updated_toast);
+    }
     if !launched_from_installer() && !development_tools_enabled() {
         start_update_check();
     }

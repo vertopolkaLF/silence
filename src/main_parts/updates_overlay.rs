@@ -18,12 +18,47 @@ fn clear_last_update_notification() {
     }
 }
 
-fn maybe_show_updated_notification() {
+const BETA_NOTICE_FILE: &str = "beta_notice.json";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct BetaNoticeState {
+    #[serde(default)]
+    shown: bool,
+}
+
+fn beta_notice_path() -> Result<PathBuf> {
+    Ok(app_config_dir()?.join(BETA_NOTICE_FILE))
+}
+
+fn is_beta_notice_shown_at(path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<BetaNoticeState>(&content).is_ok_and(|state| state.shown)
+}
+
+fn is_beta_notice_shown() -> bool {
+    beta_notice_path().is_ok_and(|path| is_beta_notice_shown_at(&path))
+}
+
+fn mark_beta_notice_shown_at(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string(&BetaNoticeState { shown: true })?)?;
+    Ok(())
+}
+
+pub(crate) fn mark_beta_notice_shown() -> Result<()> {
+    mark_beta_notice_shown_at(&beta_notice_path()?)
+}
+
+fn maybe_show_updated_notification() -> bool {
     let Ok(Some(mut marker)) = read_last_update_notification() else {
-        return;
+        return false;
     };
     if marker.shown {
-        return;
+        return false;
     }
 
     show_updated_notification(&marker.version);
@@ -33,6 +68,29 @@ fn maybe_show_updated_notification() {
             path,
             serde_json::to_string_pretty(&marker).unwrap_or_else(|_| "{}".to_string()),
         );
+    }
+    true
+}
+
+fn show_toast(
+    toast: &winrt_toast::Toast,
+    label: &str,
+    fallback: Option<NotificationAction>,
+) {
+    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
+    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
+        let action = arguments
+            .ok()
+            .and_then(|arguments| notification_action_from_text(&arguments))
+            .or(fallback);
+        if let Some(action) = action {
+            handle_notification_action(action);
+        }
+    })
+        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
+
+    if let Err(err) = manager.show_with_callbacks(toast, activated, None, None) {
+        eprintln!("failed to show {label}: {err:?}");
     }
 }
 
@@ -50,20 +108,7 @@ fn show_updated_notification(version: &str) {
                 .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
         );
 
-    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
-    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
-        if let Some(action) = arguments
-            .ok()
-            .and_then(|arguments| notification_action_from_text(&arguments))
-        {
-            handle_notification_action(action);
-        }
-    })
-        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
-
-    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
-        eprintln!("failed to show updated notification: {err:?}");
-    }
+    show_toast(&toast, "updated notification", None);
 }
 
 fn open_last_update_release() {
@@ -138,6 +183,60 @@ fn launched_from_installer() -> bool {
     std::env::args().any(|arg| arg == ARG_POST_INSTALL)
 }
 
+fn start_beta_notice_check(after_updated_toast: bool) {
+    if is_beta_notice_shown() || auto_update_notifications_disabled() {
+        return;
+    }
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                eprintln!("failed to create beta check runtime: {err:?}");
+                return;
+            }
+        };
+        let result = runtime.block_on(updater::check_for_beta());
+        match result {
+            Ok(Some(beta)) => {
+                if after_updated_toast {
+                    thread::sleep(Duration::from_millis(2000));
+                }
+                if is_beta_notice_shown() || auto_update_notifications_disabled() {
+                    return;
+                }
+                let _ = mark_beta_notice_shown();
+                show_beta_available_notification(&beta);
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("beta check failed: {err:?}"),
+        }
+    });
+}
+
+fn show_beta_available_notification(beta: &updater::UpdateInfo) {
+    register_notification_integration();
+    let mut toast = winrt_toast::Toast::new();
+    apply_toast_logo(&mut toast);
+    toast
+        .text1(&format!("silence! {} is available", beta.version))
+        .text2("Try the v3 beta in About — you can switch back to stable anytime")
+        .duration(winrt_toast::ToastDuration::Long)
+        .launch("view-update")
+        .action(
+            winrt_toast::Action::new("Open About", "silence://view-update", "button")
+                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
+        );
+
+    show_toast(
+        &toast,
+        "beta notification",
+        Some(NotificationAction::ViewUpdate),
+    );
+}
+
 fn show_update_notification(update: &updater::UpdateInfo) {
     register_notification_integration();
     let mut toast = winrt_toast::Toast::new();
@@ -160,20 +259,7 @@ fn show_update_notification(update: &updater::UpdateInfo) {
                 .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
         );
 
-    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
-    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
-        if let Some(action) = arguments
-            .ok()
-            .and_then(|arguments| notification_action_from_text(&arguments))
-        {
-            handle_notification_action(action);
-        }
-    })
-        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
-
-    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
-        eprintln!("failed to show update notification: {err:?}");
-    }
+    show_toast(&toast, "update notification", None);
 }
 
 fn apply_overlay_visibility() {
@@ -290,4 +376,30 @@ pub(crate) fn save_overlay_position(position_x: f64, position_y: f64) {
     state.overlay.position_x = position_x;
     state.overlay.position_y = position_y;
     state.config_modified = config_modified_time();
+}
+
+#[cfg(test)]
+mod beta_notice_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn beta_notice_marker_round_trip() {
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir()
+            .join(format!("silence-beta-notice-{}-{id}", std::process::id()));
+        let path = dir.join(BETA_NOTICE_FILE);
+
+        assert!(!is_beta_notice_shown_at(&path));
+        mark_beta_notice_shown_at(&path).unwrap();
+        assert!(is_beta_notice_shown_at(&path));
+
+        // Ensure compact JSON written by v3 rollback helper is accepted.
+        fs::write(&path, r#"{"shown":true}"#).unwrap();
+        assert!(is_beta_notice_shown_at(&path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

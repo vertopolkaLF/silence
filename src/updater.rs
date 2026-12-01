@@ -116,6 +116,20 @@ impl UpdateConfig {
             self.owner, self.repo
         )
     }
+
+    fn releases_list_url(&self) -> String {
+        format!(
+            "{GITHUB_API_ROOT}/{}/{}/releases?per_page=20",
+            self.owner, self.repo
+        )
+    }
+}
+
+fn build_http_client(label: &str) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .with_context(|| format!("create {label} http client"))
 }
 
 pub async fn check_for_update() -> Result<UpdateCheck> {
@@ -123,10 +137,7 @@ pub async fn check_for_update() -> Result<UpdateCheck> {
 }
 
 pub async fn check_for_update_with_config(config: UpdateConfig) -> Result<UpdateCheck> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .context("create update http client")?;
+    let client = build_http_client("update")?;
     let release = client
         .get(config.latest_release_url())
         .header("Accept", "application/vnd.github+json")
@@ -140,6 +151,27 @@ pub async fn check_for_update_with_config(config: UpdateConfig) -> Result<Update
         .context("parse latest GitHub release")?;
 
     update_from_release(release, current_arch())
+}
+
+pub async fn check_for_beta() -> Result<Option<UpdateInfo>> {
+    check_for_beta_with_config(UpdateConfig::from_env()).await
+}
+
+pub async fn check_for_beta_with_config(config: UpdateConfig) -> Result<Option<UpdateInfo>> {
+    let client = build_http_client("beta")?;
+    let releases = client
+        .get(config.releases_list_url())
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("request GitHub releases")?
+        .error_for_status()
+        .context("GitHub releases response")?
+        .json::<Vec<GitHubRelease>>()
+        .await
+        .context("parse GitHub releases")?;
+
+    beta_from_releases(releases, current_arch(), env!("CARGO_PKG_VERSION"))
 }
 
 pub async fn download_update(
@@ -156,10 +188,7 @@ pub async fn download_update(
     let final_path = target_dir.join("package.zip");
     let part_path = final_path.with_extension("zip.part");
 
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .context("create download http client")?;
+    let client = build_http_client("download")?;
     let response = client
         .get(&update.download_url)
         .send()
@@ -473,6 +502,18 @@ pub fn current_version_text() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
+fn build_update_info(release: GitHubRelease, version: Version, asset: GitHubAsset) -> UpdateInfo {
+    UpdateInfo {
+        version: format!("v{version}"),
+        tag_name: release.tag_name,
+        release_url: release.html_url,
+        asset_name: asset.name,
+        download_url: asset.browser_download_url,
+        asset_size: asset.size,
+        sha256: asset.digest.as_deref().and_then(parse_sha256_digest),
+    }
+}
+
 fn update_from_release(release: GitHubRelease, arch: &str) -> Result<UpdateCheck> {
     anyhow::ensure!(!release.draft, "latest release is a draft");
     let latest = parse_version(&release.tag_name)
@@ -483,15 +524,40 @@ fn update_from_release(release: GitHubRelease, arch: &str) -> Result<UpdateCheck
     }
     let asset = select_portable_asset(&release.assets, arch)
         .with_context(|| format!("find windows {arch} portable zip asset"))?;
-    Ok(UpdateCheck::Available(UpdateInfo {
-        version: format!("v{latest}"),
-        tag_name: release.tag_name,
-        release_url: release.html_url,
-        asset_name: asset.name,
-        download_url: asset.browser_download_url,
-        asset_size: asset.size,
-        sha256: asset.digest.as_deref().and_then(parse_sha256_digest),
-    }))
+    Ok(UpdateCheck::Available(build_update_info(
+        release, latest, asset,
+    )))
+}
+
+fn beta_from_releases(
+    releases: Vec<GitHubRelease>,
+    arch: &str,
+    current_version: &str,
+) -> Result<Option<UpdateInfo>> {
+    let current = parse_version(current_version).context("parse current app version")?;
+    let max_stable = releases
+        .iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| parse_version(&release.tag_name).ok())
+        .max();
+
+    let best = releases
+        .into_iter()
+        .filter(|release| !release.draft && release.prerelease)
+        .filter_map(|release| {
+            let version = parse_version(&release.tag_name).ok()?;
+            if version <= current {
+                return None;
+            }
+            if max_stable.as_ref().is_some_and(|stable| version <= *stable) {
+                return None;
+            }
+            let asset = select_portable_asset(&release.assets, arch)?;
+            Some((version, release, asset))
+        })
+        .max_by(|(a, _, _), (b, _, _)| a.cmp(b));
+
+    Ok(best.map(|(version, release, asset)| build_update_info(release, version, asset)))
 }
 
 fn parse_version(value: &str) -> Result<Version> {
@@ -623,5 +689,45 @@ mod tests {
         };
         let err = update_from_release(release, "x64").unwrap_err();
         assert!(err.to_string().contains("find windows x64 portable"));
+    }
+
+    fn release(tag: &str, prerelease: bool, draft: bool, asset_names: &[&str]) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.to_string(),
+            html_url: format!("https://github.com/example/releases/tag/{tag}"),
+            prerelease,
+            draft,
+            assets: asset_names.iter().map(|name| asset(name)).collect(),
+        }
+    }
+
+    #[test]
+    fn beta_check_picks_highest_prerelease_for_arch() {
+        let releases = vec![
+            release("v3.0.0-beta.3", true, true, &["silence-3.0.0-beta.3-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.4", true, false, &["silence-3.0.0-beta.4-windows-x86-portable.zip"]),
+            release("not-semver", true, false, &["silence-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.1", true, false, &["silence-3.0.0-beta.1-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.2", true, false, &["silence-3.0.0-beta.2-windows-x64-portable.zip"]),
+            release("v2.5.1", false, false, &["silence-2.5.1-windows-x64-portable.zip"]),
+        ];
+        let beta = beta_from_releases(releases, "x64", "2.5.1")
+            .unwrap()
+            .expect("expected beta release");
+        assert_eq!(beta.tag_name, "v3.0.0-beta.2");
+    }
+
+    #[test]
+    fn beta_check_is_none_without_prereleases_or_when_stable_supersedes() {
+        let only_stable = vec![
+            release("v2.5.1", false, false, &["silence-2.5.1-windows-x64-portable.zip"]),
+        ];
+        assert!(beta_from_releases(only_stable, "x64", "2.5.1").unwrap().is_none());
+
+        let superseded = vec![
+            release("v3.0.0", false, false, &["silence-3.0.0-windows-x64-portable.zip"]),
+            release("v3.0.0-beta.2", true, false, &["silence-3.0.0-beta.2-windows-x64-portable.zip"]),
+        ];
+        assert!(beta_from_releases(superseded, "x64", "2.5.1").unwrap().is_none());
     }
 }

@@ -113,6 +113,7 @@ impl SettingsApp {
         } else {
             app._tasks.push(check_for_update(cx));
         }
+        app._tasks.push(check_for_beta(cx));
         app.focus_handle.focus(window, cx);
         app
     }
@@ -249,20 +250,40 @@ impl Render for SettingsApp {
     }
 }
 
-fn check_for_update(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+fn spawn_background_check<T: Send + 'static>(
+    cx: &mut Context<SettingsApp>,
+    task: impl std::future::Future<Output = T> + Send + 'static,
+    apply: impl FnOnce(&mut SettingsApp, T) + 'static,
+) -> gpui::Task<()> {
     let (sender, receiver) = flume::bounded(1);
     live::runtime().spawn(async move {
-        let _ = sender.send(crate::check_for_update().await);
+        let _ = sender.send(task.await);
     });
     cx.spawn(async move |this, cx| {
         let Ok(result) = receiver.recv_async().await else {
             return;
         };
         let _ = this.update(cx, |app, cx| {
-            sections::about::background_check_completed(app, result);
+            apply(app, result);
             cx.notify();
         });
     })
+}
+
+fn check_for_update(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+    spawn_background_check(
+        cx,
+        crate::check_for_update(),
+        sections::about::background_check_completed,
+    )
+}
+
+fn check_for_beta(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+    spawn_background_check(
+        cx,
+        crate::check_for_beta(),
+        sections::about::background_beta_check_completed,
+    )
 }
 
 pub(crate) fn settings_should_open_about() -> bool {

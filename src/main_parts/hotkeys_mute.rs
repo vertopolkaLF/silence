@@ -642,6 +642,10 @@ pub async fn check_for_update() -> Result<updater::UpdateCheck> {
     updater::check_for_update().await
 }
 
+pub async fn check_for_beta() -> Result<Option<updater::UpdateInfo>> {
+    updater::check_for_beta().await
+}
+
 pub async fn download_and_install_update(
     update: updater::UpdateInfo,
     on_progress: impl FnMut(f32),

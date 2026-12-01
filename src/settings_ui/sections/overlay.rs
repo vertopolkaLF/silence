@@ -130,7 +130,7 @@ fn options(values: &[(&str, &str, &str)]) -> SelectOptions {
     )
 }
 /// Measure the unshrunk child, just as CSS grid's 0fr/1fr transition does.
-fn collapse(
+pub(super) fn collapse(
     id: &'static str,
     open: bool,
     content: Div,

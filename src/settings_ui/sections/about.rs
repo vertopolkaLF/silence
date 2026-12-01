@@ -7,9 +7,9 @@ use crate::settings_ui::{
     controls, live, style,
 };
 use gpui::{
-    AnyElement, App, BoxShadow, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Stateful, Styled, Transformation, Window, div, img, point, prelude::*, px,
-    radians, relative, svg,
+    AnyElement, App, BoxShadow, Context, Div, FontWeight, HighlightStyle, InteractiveElement,
+    IntoElement, ParentElement, Stateful, Styled, StyledText, Transformation, Window, div, img,
+    point, prelude::*, px, radians, relative, svg,
 };
 use std::time::Instant;
 use windows::{
@@ -35,10 +35,24 @@ enum UpdateState {
     Failed(String),
 }
 
+#[derive(Clone, Default)]
+enum BetaState {
+    #[default]
+    Hidden,
+    Available(crate::updater::UpdateInfo),
+    Downloading(f32),
+    Installing,
+    Failed {
+        beta: crate::updater::UpdateInfo,
+        error: String,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     update: UpdateState,
     checking_started: Option<Instant>,
+    beta: BetaState,
 }
 
 impl State {
@@ -46,7 +60,7 @@ impl State {
         matches!(
             self.update,
             UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installing
-        )
+        ) || matches!(self.beta, BetaState::Downloading(_) | BetaState::Installing)
     }
 }
 
@@ -65,6 +79,20 @@ pub(crate) fn background_check_completed(
         }
         Ok(crate::updater::UpdateCheck::UpToDate) => app.available_update = None,
         Err(error) => eprintln!("settings update check failed: {error:?}"),
+    }
+}
+
+pub(crate) fn background_beta_check_completed(
+    app: &mut SettingsApp,
+    result: anyhow::Result<Option<crate::updater::UpdateInfo>>,
+) {
+    if !matches!(app.sections.about.beta, BetaState::Hidden) {
+        return;
+    }
+    match result {
+        Ok(Some(beta)) => app.sections.about.beta = BetaState::Available(beta),
+        Ok(None) => {}
+        Err(error) => eprintln!("settings beta check failed: {error:?}"),
     }
 }
 
@@ -117,26 +145,80 @@ fn download(
     update: crate::updater::UpdateInfo,
     cx: &mut Context<SettingsApp>,
 ) {
-    set_update(app, UpdateState::Downloading(0.));
+    if app.sections.about.busy() {
+        return;
+    }
+    start_package_install(
+        app,
+        cx,
+        update,
+        UpdateState::Downloading(0.),
+        UpdateState::Downloading,
+        UpdateState::Installing,
+        UpdateState::Failed,
+        set_update,
+    );
+}
+
+fn download_beta(
+    app: &mut SettingsApp,
+    beta: crate::updater::UpdateInfo,
+    cx: &mut Context<SettingsApp>,
+) {
+    if app.sections.about.busy() {
+        return;
+    }
+    let _ = crate::mark_beta_notice_shown();
+    let retry_beta = beta.clone();
+    start_package_install(
+        app,
+        cx,
+        beta,
+        BetaState::Downloading(0.),
+        BetaState::Downloading,
+        BetaState::Installing,
+        move |error| BetaState::Failed {
+            beta: retry_beta.clone(),
+            error,
+        },
+        |app, state| app.sections.about.beta = state,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_package_install<S: Send + 'static>(
+    app: &mut SettingsApp,
+    cx: &mut Context<SettingsApp>,
+    update: crate::updater::UpdateInfo,
+    initial: S,
+    downloading: fn(f32) -> S,
+    installing: S,
+    failed: impl Fn(String) -> S + Send + 'static,
+    apply: impl Fn(&mut SettingsApp, S) + 'static,
+) where
+    S: Clone,
+{
+    apply(app, initial);
     let (sender, receiver) = flume::unbounded();
     live::runtime().spawn(async move {
         let progress_sender = sender.clone();
         // The shared helper persists the release notification, launches the
         // installer, exits the other app processes, then exits this process.
         let install_sender = sender.clone();
+        let installing_callback = installing.clone();
         let result = crate::download_and_install_update_with_status(
             update,
             move |progress| {
-                let _ = progress_sender.send(UpdateState::Downloading(progress));
+                let _ = progress_sender.send(downloading(progress));
             },
             move || {
-                let _ = install_sender.send(UpdateState::Installing);
+                let _ = install_sender.send(installing_callback);
             },
         )
         .await;
         let state = match result {
-            Ok(()) => UpdateState::Installing,
-            Err(error) => UpdateState::Failed(error.to_string()),
+            Ok(()) => installing,
+            Err(error) => failed(error.to_string()),
         };
         let _ = sender.send(state);
     });
@@ -146,7 +228,7 @@ fn download(
             let state = receiver.try_iter().last().unwrap_or(first);
             if this
                 .update(cx, |app, cx| {
-                    set_update(app, state);
+                    apply(app, state);
                     cx.notify();
                 })
                 .is_err()
@@ -314,6 +396,19 @@ pub(crate) fn render(
                 .child(status),
         )
         .child(update_controls(app, &state, window, cx));
+    let beta_state = app.sections.about.beta.clone();
+    let beta_card = render_beta_card(app, &beta_state, window, cx);
+    let updates_section = div()
+        .flex()
+        .flex_col()
+        .child(updates)
+        .child(super::overlay::collapse(
+            "about-beta-card",
+            !matches!(beta_state, BetaState::Hidden),
+            div().pt(px(20.)).child(beta_card),
+            window,
+            cx,
+        ));
     let resources = card("Resources", "info-circle-linear", cx).child(
         div()
             .flex()
@@ -375,7 +470,7 @@ pub(crate) fn render(
             .flex_col()
             .gap(px(20.))
             .child(hero)
-            .child(updates)
+            .child(updates_section)
             .child(resources)
             .into_any_element(),
     ]
@@ -565,6 +660,7 @@ fn update_controls(
     cx: &mut Context<SettingsApp>,
 ) -> Div {
     let palette = app.palette;
+    let busy = app.sections.about.busy();
     let checking = matches!(state, UpdateState::Checking);
     let available = matches!(state, UpdateState::Available(_));
     let downloading = matches!(state, UpdateState::Downloading(_) | UpdateState::Installing);
@@ -639,7 +735,8 @@ fn update_controls(
         if checking {
             window.request_animation_frame();
         }
-        let button = update_button("about-check", initial, window, cx)
+        let check_enabled = initial && !busy;
+        let button = update_button("about-check", check_enabled, window, cx)
             .when(checking, |this| this.cursor_default())
             .child(
                 svg()
@@ -680,7 +777,7 @@ fn update_controls(
                             .child("Checking updates..."),
                     ),
             )
-            .when(initial && !checking, |this| {
+            .when(check_enabled && !checking, |this| {
                 this.on_click(cx.listener(|app, _, _, cx| check(app, false, cx)))
             });
         wrapper = wrapper.child(check_layer.child(button));
@@ -690,7 +787,8 @@ fn update_controls(
             UpdateState::Available(update) => update.release_url.clone(),
             _ => RELEASES.into(),
         };
-        let download_button = update_button("about-download", available, window, cx)
+        let download_enabled = available && !busy;
+        let download_button = update_button("about-download", download_enabled, window, cx)
             .child(
                 svg()
                     .path(icon("download-minimalistic-bold"))
@@ -698,7 +796,7 @@ fn update_controls(
                     .text_color(palette.accent_text.hsla()),
             )
             .child("Update silence!")
-            .when(available, |this| {
+            .when(download_enabled, |this| {
                 this.on_click(cx.listener(|app, _, _, cx| {
                     if let UpdateState::Available(update) = app.sections.about.update.clone() {
                         download(app, update, cx);
@@ -725,55 +823,295 @@ fn update_controls(
         UpdateState::Installing => 100.,
         _ => 0.,
     };
+    if progress_opacity > 0. {
+        let label = if matches!(state, UpdateState::Installing) {
+            "Launching installer..."
+        } else {
+            "Downloading update..."
+        };
+        wrapper = wrapper.child(progress_layer.child(progress_bar(
+            "about-progress-width",
+            progress,
+            label,
+            palette,
+            window,
+            cx,
+        )));
+    }
+    wrapper
+}
+
+fn render_beta_card(
+    app: &SettingsApp,
+    state: &BetaState,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let palette = app.palette;
+    let status: String = match state {
+        BetaState::Hidden => "Try the upcoming v3 beta release.".into(),
+        BetaState::Available(beta) => format!(
+            "{} — settings backed up, switch back anytime.",
+            beta.version
+        ),
+        BetaState::Downloading(progress) => {
+            format!("Downloading beta... {}%", progress.round() as u32)
+        }
+        BetaState::Installing => "Launching installer...".into(),
+        BetaState::Failed { error, .. } => format!("Beta switch failed: {error}"),
+    };
+    let highlighted = matches!(
+        state,
+        BetaState::Available(_) | BetaState::Downloading(_) | BetaState::Installing
+    );
+    let failed = matches!(state, BetaState::Failed { .. });
+    let highlight = anim::tween(
+        window,
+        cx,
+        "about-beta-status-highlight",
+        highlighted as u8 as f32,
+        anim::UI,
+    );
+    let error = anim::tween(
+        window,
+        cx,
+        "about-beta-status-error",
+        failed as u8 as f32,
+        anim::UI,
+    );
+    let status_color = lerp(
+        lerp(palette.muted, palette.accent, highlight),
+        Oklch::from_srgb8(0xd9, 0x2d, 0x20),
+        error,
+    );
+    card("v3 Beta", "magic-stick-3-bold", cx)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(relative(1.25))
+                        .font_weight(FontWeight(if highlighted || failed { 600. } else { 500. }))
+                        .text_color(status_color.hsla())
+                        .child(status),
+                )
+                .child(beta_highlights(palette)),
+        )
+        .child(beta_controls(app, state, window, cx))
+}
+
+fn beta_highlights(palette: crate::settings_ui::theme::Palette) -> Div {
+    const HIGHLIGHTS: [(&str, &str, &str); 4] = [
+        (
+            "volume-loud-linear",
+            "Volume module",
+            "taskbar scroll, per-app mixer & tray icon",
+        ),
+        (
+            "monitor-linear",
+            "Volume OSD",
+            "themes, Now Playing & output switcher",
+        ),
+        (
+            "tuning-2-linear",
+            "Audio & BT",
+            "spatial audio, enhancements & no hands-free",
+        ),
+        (
+            "shield-check-linear",
+            "Admin & UI",
+            "hotkeys in elevated apps & refreshed settings",
+        ),
+    ];
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .children(
+            HIGHLIGHTS
+                .into_iter()
+                .map(|(icon_name, title, detail)| beta_highlight(icon_name, title, detail, palette)),
+        )
+}
+
+fn beta_highlight(
+    icon_name: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    palette: crate::settings_ui::theme::Palette,
+) -> Div {
+    let line = format!("{title} — {detail}");
+    let title_style = HighlightStyle {
+        color: Some(palette.text.hsla()),
+        font_weight: Some(FontWeight(600.)),
+        ..Default::default()
+    };
+
+    div()
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .child(
+            svg()
+                .path(icon(icon_name))
+                .size(px(15.))
+                .mt(px(2.))
+                .flex_shrink_0()
+                .text_color(palette.accent_text.hsla()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .line_height(relative(1.35))
+                .text_color(palette.muted.hsla())
+                .child(StyledText::new(line).with_highlights([(0..title.len(), title_style)])),
+        )
+}
+
+fn beta_controls(
+    app: &SettingsApp,
+    state: &BetaState,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let palette = app.palette;
+    let busy = app.sections.about.busy();
+    let downloading = matches!(state, BetaState::Downloading(_) | BetaState::Installing);
+    let action_active = !downloading && !matches!(state, BetaState::Hidden);
+    let (action_layer, action_opacity) = layer(
+        "about-beta-action-layer",
+        action_active,
+        if action_active { 0. } else { -12. },
+        window,
+        cx,
+    );
+    let (progress_layer, progress_opacity) = layer(
+        "about-beta-progress-layer",
+        downloading,
+        if downloading { 0. } else { 12. },
+        window,
+        cx,
+    );
+
+    let mut wrapper = div().relative().w_full().h(px(48.));
+    if action_opacity > 0. {
+        let beta_target = match state {
+            BetaState::Available(beta) | BetaState::Failed { beta, .. } => Some(beta.clone()),
+            _ => None,
+        };
+        let release_url = beta_target
+            .as_ref()
+            .map_or_else(|| RELEASES.into(), |beta| beta.release_url.clone());
+        let switch_enabled = action_active && !busy && beta_target.is_some();
+        let switch_button = update_button("about-beta-switch", switch_enabled, window, cx)
+            .child(
+                svg()
+                    .path(icon("download-minimalistic-bold"))
+                    .size(px(20.))
+                    .text_color(palette.accent_text.hsla()),
+            )
+            .child("Switch to Beta")
+            .when(switch_enabled, |this| {
+                this.on_click(cx.listener(|app, _, _, cx| {
+                    let beta = match app.sections.about.beta.clone() {
+                        BetaState::Available(beta) | BetaState::Failed { beta, .. } => Some(beta),
+                        _ => None,
+                    };
+                    if let Some(beta) = beta {
+                        download_beta(app, beta, cx);
+                    }
+                }))
+            });
+        let release_button = update_button("about-beta-release", action_active, window, cx)
+            .child(
+                svg()
+                    .path(icon("bill-list-bold"))
+                    .size(px(20.))
+                    .text_color(palette.accent_text.hsla()),
+            )
+            .child("View Release")
+            .when(action_active, |this| {
+                this.on_click(move |_, _, _| {
+                    let _ = crate::open_external(&release_url);
+                })
+            });
+        wrapper = wrapper.child(action_layer.child(switch_button).child(release_button));
+    }
+    let progress = match state {
+        BetaState::Downloading(progress) => *progress,
+        BetaState::Installing => 100.,
+        _ => 0.,
+    };
+    if progress_opacity > 0. {
+        let label = if matches!(state, BetaState::Installing) {
+            "Launching installer..."
+        } else {
+            "Downloading beta..."
+        };
+        wrapper = wrapper.child(progress_layer.child(progress_bar(
+            "about-beta-progress-width",
+            progress,
+            label,
+            palette,
+            window,
+            cx,
+        )));
+    }
+    wrapper
+}
+
+fn progress_bar(
+    id: &'static str,
+    progress: f32,
+    label: &'static str,
+    palette: crate::settings_ui::theme::Palette,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
     let fill = anim::tween(
         window,
         cx,
-        "about-progress-width",
+        id,
         progress,
         Transition::new(240, Easing::Ease),
     );
-    if progress_opacity > 0. {
-        wrapper = wrapper.child(
-            progress_layer.child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(48.))
-                    .rounded(px(12.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(relative(fill / 100.))
-                            .bg(mix_pct(palette.accent, 18., palette.surface).hsla()),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(14.))
-                            .line_height(relative(1.25))
-                            .font_weight(FontWeight(600.))
-                            .child(if matches!(state, UpdateState::Installing) {
-                                "Launching installer..."
-                            } else {
-                                "Downloading update..."
-                            })
-                            .child(
-                                div()
-                                    .font_weight(FontWeight(650.))
-                                    .child(format!("{}%", progress.round() as u32)),
-                            ),
-                    ),
-            ),
-        );
-    }
-    wrapper
+    div()
+        .relative()
+        .w_full()
+        .h(px(48.))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(relative(fill / 100.))
+                .bg(mix_pct(palette.accent, 18., palette.surface).hsla()),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(14.))
+                .line_height(relative(1.25))
+                .font_weight(FontWeight(600.))
+                .child(label)
+                .child(
+                    div()
+                        .font_weight(FontWeight(650.))
+                        .child(format!("{}%", progress.round() as u32)),
+                ),
+        )
 }

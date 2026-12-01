@@ -214,15 +214,12 @@ fn load_config() -> Result<Config> {
 }
 
 fn parse_config_content(content: &str) -> Result<Config> {
-    let has_hotkeys = serde_json::from_str::<serde_json::Value>(&content)
-        .ok()
-        .and_then(|value| {
-            value
-                .as_object()
-                .map(|object| object.contains_key("hotkeys"))
-        })
-        .unwrap_or(false);
-    let mut config: Config = serde_json::from_str(&content)?;
+    let mut raw: Value = serde_json::from_str(content)?;
+    let has_hotkeys = raw
+        .as_object()
+        .is_some_and(|object| object.contains_key("hotkeys"));
+    sanitize_unknown_hotkey_actions(&mut raw);
+    let mut config: Config = serde_json::from_value(raw)?;
     if !has_hotkeys {
         config.hotkeys = vec![HotkeyBinding {
             shortcut: config.shortcut.clone(),
@@ -238,6 +235,57 @@ fn parse_config_content(content: &str) -> Result<Config> {
     config.auto_mute.after_inactivity_minutes =
         config.auto_mute.after_inactivity_minutes.clamp(1, 1440);
     Ok(config)
+}
+
+fn is_known_hotkey_action(action: &Value) -> bool {
+    action.is_null() || serde_json::from_value::<HotkeyAction>(action.clone()).is_ok()
+}
+
+fn sanitize_unknown_hotkey_actions(raw: &mut Value) {
+    let Some(root) = raw.as_object_mut() else {
+        return;
+    };
+    if let Some(hotkeys) = root.get_mut("hotkeys").and_then(Value::as_array_mut) {
+        hotkeys.retain(|entry| {
+            entry
+                .as_object()
+                .and_then(|object| object.get("action"))
+                .is_none_or(is_known_hotkey_action)
+        });
+    }
+    if let Some(overlay) = root.get_mut("overlay").and_then(Value::as_object_mut) {
+        for key in [
+            "single_click",
+            "double_click",
+            "middle_click",
+            "right_click",
+            "wheel_up",
+            "wheel_down",
+        ] {
+            if let Some(action) = overlay
+                .get_mut(key)
+                .and_then(Value::as_object_mut)
+                .and_then(|binding| binding.get_mut("action"))
+                && !is_known_hotkey_action(action)
+            {
+                *action = Value::Null;
+            }
+        }
+        for key in [
+            "single_click_action",
+            "double_click_action",
+            "middle_click_action",
+            "right_click_action",
+            "wheel_up_action",
+            "wheel_down_action",
+        ] {
+            if let Some(action) = overlay.get_mut(key)
+                && !is_known_hotkey_action(action)
+            {
+                *action = Value::Null;
+            }
+        }
+    }
 }
 
 pub(crate) fn normalize_tray_icon_config(tray_icon: &mut TrayIconConfig) {
@@ -967,4 +1015,36 @@ pub(crate) fn sync_startup_registration(enabled: bool) -> Result<()> {
         "startup registration removal failed with status {status:?}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_config_compat_tests {
+    use super::*;
+
+    #[test]
+    fn ignores_unknown_v3_hotkey_actions_on_rollback() {
+        let v3_json = r#"{
+            "welcome_completed": true,
+            "modules": { "microphone": true, "volume": true },
+            "volume": { "wheel": { "step_percent": 4 } },
+            "hotkeys": [
+                { "id": "keep", "action": "ToggleMute", "shortcut": { "ctrl": false, "alt": false, "shift": false, "win": false, "vk": 112 } },
+                { "id": "drop", "action": "ToggleOutputMute", "shortcut": { "ctrl": false, "alt": false, "shift": false, "win": false, "vk": 113 } }
+            ],
+            "overlay": {
+                "single_click": { "action": "OpenDevices" },
+                "double_click": { "action": "OpenSettings" }
+            }
+        }"#;
+
+        let config = parse_config_content(v3_json).unwrap();
+        assert_eq!(config.hotkeys.len(), 1);
+        assert_eq!(config.hotkeys[0].id, "keep");
+        assert_eq!(config.hotkeys[0].action, HotkeyAction::ToggleMute);
+        assert_eq!(config.overlay.single_click.action, None);
+        assert_eq!(
+            config.overlay.double_click.action,
+            Some(HotkeyAction::OpenSettings)
+        );
+    }
 }
