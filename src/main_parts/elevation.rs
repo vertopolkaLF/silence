@@ -440,17 +440,18 @@ fn shell_execute(
         if !wait {
             return Ok(0);
         }
-        if info.hProcess.is_invalid() {
+        let process = info.hProcess;
+        if process.is_invalid() {
             anyhow::bail!("schtasks did not return a process handle");
         }
-        let waited = WaitForSingleObject(info.hProcess, SCHTASKS_WAIT_MS);
+        let waited = WaitForSingleObject(process, SCHTASKS_WAIT_MS);
         let mut code = 1u32;
         let read = if waited == WAIT_OBJECT_0 {
-            GetExitCodeProcess(info.hProcess, &mut code).context("read schtasks exit code")
+            GetExitCodeProcess(process, &mut code).context("read schtasks exit code")
         } else {
             Ok::<(), anyhow::Error>(())
         };
-        let _ = CloseHandle(info.hProcess);
+        let _ = CloseHandle(process);
         read?;
         if waited == WAIT_TIMEOUT {
             anyhow::bail!("schtasks timed out");
