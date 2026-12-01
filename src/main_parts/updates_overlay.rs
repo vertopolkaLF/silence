@@ -154,7 +154,11 @@ fn show_update_notification(update: &updater::UpdateInfo) {
 
 fn apply_overlay_visibility() {
     if !microphone_module_enabled() {
-        let hwnd = STATE.lock().unwrap().hwnd;
+        let hwnd = {
+            let mut state = STATE.lock().unwrap();
+            state.overlay_visible_until = None;
+            state.hwnd
+        };
         let _ = native_overlay::set_positioning(false);
         native_overlay::hide();
         if !hwnd.0.is_null() {
@@ -165,14 +169,17 @@ fn apply_overlay_visibility() {
         }
         return;
     }
-    let (hwnd, muted, mic_in_use, overlay, failure) = {
+    let (hwnd, muted, mic_in_use, overlay, failure, hold_visible, toggle_visible) = {
         let state = STATE.lock().unwrap();
+        let now = Instant::now();
         (
             state.hwnd,
             state.muted,
             state.mic_in_use,
             state.overlay.clone(),
-            state.mute_failure.filter(|notice| notice.expires_at > Instant::now()),
+            state.mute_failure.filter(|notice| notice.expires_at > now),
+            state.hold_to_mute.show_overlay && !state.active_hold_hotkeys.is_empty(),
+            state.overlay_visible_until.is_some_and(|until| until > now),
         )
     };
 
@@ -202,7 +209,7 @@ fn apply_overlay_visibility() {
         "WhenMuted" => muted,
         "WhenUnmuted" => !muted,
         "WhenMicInUse" => mic_in_use,
-        "AfterToggle" => false,
+        "AfterToggle" => hold_visible || toggle_visible,
         _ => muted,
     };
 
@@ -216,25 +223,30 @@ fn apply_overlay_visibility() {
 }
 
 fn show_overlay_temporarily(duration_ms: u32) {
-    if !microphone_module_enabled() {
-        native_overlay::hide();
-        return;
-    }
-    if STATE.lock().unwrap().mute_failure.is_some_and(|notice| notice.expires_at > Instant::now()) {
-        apply_overlay_visibility();
-        return;
-    }
-    let (hwnd, muted, overlay) = {
-        let state = STATE.lock().unwrap();
-        (state.hwnd, state.muted, state.overlay.clone())
+    let hwnd = {
+        let mut state = STATE.lock().unwrap();
+        state.overlay_visible_until =
+            Some(Instant::now() + Duration::from_millis(duration_ms.into()));
+        state.hwnd
     };
-    native_overlay::update(muted, &overlay);
-    native_overlay::show();
-    sync_overlay_drag_timer(hwnd, &overlay);
     unsafe {
-        let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
         let _ = SetTimer(hwnd, ID_OVERLAY_HIDE_TIMER, duration_ms, None);
     }
+    apply_overlay_visibility();
+}
+
+fn expire_temporary_overlay(hwnd: HWND) {
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.overlay_visible_until.is_some_and(|until| until > Instant::now()) {
+            return;
+        }
+        state.overlay_visible_until = None;
+    }
+    unsafe {
+        let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
+    }
+    apply_overlay_visibility();
 }
 
 fn sync_overlay_drag_timer(hwnd: HWND, overlay: &OverlayConfig) {

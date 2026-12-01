@@ -433,7 +433,7 @@ pub(crate) fn run() -> Result<()> {
             // No hotkey editor is open yet, so a set pause flag is left over
             // from a settings process that died mid-edit.
             crate::ensure_v2_config_backup();
-            if let Err(err) = crate::clear_stale_hotkey_pause() {
+            if let Err(err) = crate::clear_stale_hotkey_pause(true) {
                 eprintln!("failed to clear stale hotkey pause: {err:?}");
             }
             let snapshot = SettingsSnapshot::load();

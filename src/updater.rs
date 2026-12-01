@@ -322,7 +322,7 @@ fn stage_update(
     package: &DownloadedUpdate,
     rollback_to_stable: bool,
 ) -> Result<()> {
-    let install_dir = install_dir()?;
+    let current_exe = std::env::current_exe().context("resolve current executable")?;
     let expected = update
         .sha256
         .as_deref()
@@ -349,7 +349,7 @@ fn stage_update(
         shown: false,
     })?;
     let script = helper_script(
-        &install_dir,
+        &current_exe,
         &package.directory,
         &update.version,
         &marker,
@@ -369,7 +369,7 @@ const ROLLBACK_SCRIPT_BLOCK: &str = r#"
     }"#;
 
 fn helper_script(
-    install_dir: &Path,
+    current_exe: &Path,
     source_dir: &Path,
     version: &str,
     marker: &str,
@@ -383,9 +383,10 @@ fn helper_script(
     };
     format!(
         r#"$ErrorActionPreference = 'Stop'
-$install = '{install}'
+$exe = '{current_exe}'
+$install = [IO.Path]::GetDirectoryName($exe)
+$processName = [IO.Path]::GetFileNameWithoutExtension($exe)
 $source = '{source}'
-$exe = Join-Path $install '{APP_EXE}'
 $version = '{version}'
 $markerJson = '{marker}'
 $expectedHash = '{executable_hash}'
@@ -399,8 +400,9 @@ try {{
     if (!$owned) {{ return }}
 
     $deadline = (Get-Date).AddSeconds(20)
-    while (@(Get-Process -Name 'silence' -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.Path -and ($_.Path -ieq $exe) }}).Count -gt 0) {{
+    while (@(Get-Process | Where-Object {{
+        $_.ProcessName -ieq $processName -and $_.Path -ieq $exe
+    }}).Count -gt 0) {{
         if ((Get-Date) -gt $deadline) {{ throw 'silence! did not exit before the update timeout' }}
         Start-Sleep -Milliseconds 250
     }}
@@ -449,7 +451,7 @@ try {{
     Remove-Item -LiteralPath $source -Recurse -Force -ErrorAction SilentlyContinue
 }}
 "#,
-        install = ps_quote(&install_dir.display().to_string()),
+        current_exe = ps_quote(&current_exe.display().to_string()),
         source = ps_quote(&source_dir.display().to_string()),
         version = ps_quote(version.trim_start_matches(['v', 'V'])),
         marker = ps_quote(marker),
@@ -536,13 +538,6 @@ fn extract_executable(file: fs::File, target: &Path) -> Result<String> {
     }
     output.sync_all().context("flush update executable")?;
     Ok(hex(&hasher.finalize()))
-}
-
-fn install_dir() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("resolve current executable")?;
-    exe.parent()
-        .map(Path::to_path_buf)
-        .context("executable has no parent directory")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -728,14 +723,17 @@ mod tests {
     #[test]
     fn helper_script_quotes_paths_and_strips_version_prefix() {
         let script = helper_script(
-            Path::new(r"C:\Users\O'Neil\silence"),
+            Path::new(r"C:\Users\O'Neil\silence\quiet [portable].exe"),
             Path::new(r"C:\Temp\payload"),
             "v2.5.0",
             "{}",
             "digest",
             false,
         );
-        assert!(script.contains(r"$install = 'C:\Users\O''Neil\silence'"));
+        assert!(script.contains(r"$exe = 'C:\Users\O''Neil\silence\quiet [portable].exe'"));
+        assert!(script.contains("$_.ProcessName -ieq $processName -and $_.Path -ieq $exe"));
+        assert!(script.contains("[IO.File]::Replace($next, $exe, $backup)"));
+        assert!(script.contains("Start-Process -FilePath $exe -WorkingDirectory $install"));
         assert!(script.contains("$version = '2.5.0'"));
         assert!(!script.contains("beta_notice.json"));
         assert!(!script.contains("config.v2.backup.json"));
@@ -744,7 +742,7 @@ mod tests {
     #[test]
     fn helper_script_rollback_restores_v2_backup_and_silences_beta_notice() {
         let script = helper_script(
-            Path::new(r"C:\Program Files\silence"),
+            Path::new(r"C:\Program Files\silence\silence.exe"),
             Path::new(r"C:\Temp\payload"),
             "v2.5.1",
             "{}",

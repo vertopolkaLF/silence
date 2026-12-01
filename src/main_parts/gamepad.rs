@@ -216,9 +216,7 @@ fn run_background_app() -> Result<()> {
     }
     ensure_startup_registration();
     ensure_v2_config_backup();
-    if !settings_window_exists()
-        && let Err(err) = clear_stale_hotkey_pause()
-    {
+    if let Err(err) = clear_stale_hotkey_pause(false) {
         eprintln!("failed to clear stale hotkey pause: {err:?}");
     }
     let instance = unsafe { GetModuleHandleW(None)? };

@@ -349,7 +349,6 @@ fn clear_capture_mute_tracking(id: &str) {
     state.pending_hold_remutes.remove(id);
     if state.auto_muted_endpoint.as_deref() == Some(id) {
         state.auto_muted_endpoint = None;
-        state.auto_mute_cursor_position = POINT::default();
     }
 }
 
@@ -381,7 +380,14 @@ fn apply_capture_mute(volume: &IAudioEndpointVolume, device_id: &str, muted: boo
 
 fn enforce_capture_mute_volumes() -> Result<()> {
     for (id, volume) in active_capture_device_volumes()?.flatten() {
-        if let Err(err) = enforce_capture_mute_volume(&id, &volume) {
+        let result = enforce_capture_mute_volume(&id, &volume).and_then(|muted| {
+            if muted {
+                Ok(())
+            } else {
+                restore_premute_capture_volume(&id, &volume)
+            }
+        });
+        if let Err(err) = result {
             eprintln!("failed to enforce capture mute volume: {err:#}");
         }
     }
@@ -884,10 +890,10 @@ fn capture_volume_with_id(device_id: Option<&str>) -> Result<(IAudioEndpointVolu
                 endpoint.GetDataFlow()? == eCapture,
                 "device is not a capture endpoint"
             );
-            anyhow::ensure!(
-                device.GetState()? == DEVICE_STATE_ACTIVE,
-                "microphone is inactive"
-            );
+            if device.GetState()? != DEVICE_STATE_ACTIVE {
+                return Err(windows::core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED))
+                    .context("microphone is inactive");
+            }
             device
         } else {
             capture_device(&enumerator, None)?

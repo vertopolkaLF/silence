@@ -685,6 +685,9 @@ fn click_action(section: Option<&BTreeMap<String, String>>, key: &str, unknown: 
     // list is: No, Standard regulator, Audio properties, Mute, Options,
     // Open Volume Control (Tag 7), System regulator (Tag 33). Indices 7-9 only
     // exist on Vista/7/8, so on current Windows they do nothing.
+    if (7..=9).contains(&index) {
+        return None;
+    }
     let Some(&tag) = VOLUME2_CLICK_TAGS.get(index as usize) else {
         unknown.push(format!("unknown {key} index {index}"));
         return None;

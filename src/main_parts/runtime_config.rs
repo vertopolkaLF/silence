@@ -1,6 +1,7 @@
 fn refresh_runtime_state() {
     prune_finished_audio();
     reload_config_if_changed();
+    recover_hotkeys_after_settings_exit();
     evaluate_auto_mute_inactivity();
     refresh_mute_state();
     // "Microphone in use" is polled by the audio worker (`background.rs`).
@@ -32,13 +33,14 @@ fn apply_mic_in_use(mic_in_use: bool) {
 }
 
 fn refresh_mute_state() {
-    if !microphone_module_enabled() {
-        return;
-    }
-    if capture_volume_zero_mute_enabled() {
+    let enabled = microphone_module_enabled();
+    if enabled && capture_volume_zero_mute_enabled() {
         let _ = enforce_capture_mute_volumes();
     } else {
         let _ = restore_all_premute_capture_volumes();
+    }
+    if !enabled {
+        return;
     }
     let muted = match indicator_mute_state() {
         Ok(muted) => muted,
@@ -65,26 +67,39 @@ fn evaluate_auto_mute_inactivity() {
         return;
     }
 
-    let auto_muted = STATE.lock().unwrap().auto_muted_endpoint.clone();
-    if let Some(id) = auto_muted.as_deref()
-        && capture_volume_with_id(Some(id))
-            .and_then(|(volume, _)| Ok(unsafe { volume.GetMute()?.as_bool() }))
-            .is_ok_and(|muted| !muted)
-    {
-        clear_inactivity_auto_mute_flag();
-    }
-
-    if settings.unmute_on_activity && try_auto_unmute_from_mouse_movement() {
-        return;
-    }
-
-    if STATE.lock().unwrap().auto_muted_endpoint.is_some() {
-        return;
-    }
-
     let last_input_tick = get_last_input_tick();
     if last_input_tick == 0 {
         return;
+    }
+    let (auto_muted, new_input) = {
+        let state = STATE.lock().unwrap();
+        let new_input = state
+            .last_auto_mute_attempt
+            .as_ref()
+            .is_some_and(|(_, tick)| *tick != last_input_tick);
+        (state.auto_muted_endpoint.clone(), new_input)
+    };
+    if let Some(id) = auto_muted.as_deref() {
+        if capture_endpoint_has_hold(&STATE.lock().unwrap(), id) {
+            return;
+        }
+        let muted = capture_volume_with_id(Some(id))
+            .and_then(|(volume, _)| Ok(unsafe { volume.GetMute()?.as_bool() }));
+        match muted {
+            Ok(true) => {
+                if settings.unmute_on_activity
+                    && new_input
+                    && let Ok(muted) = set_mute(Some(id), false)
+                {
+                    set_global_mute_state(indicator_mute_state().unwrap_or(muted), true);
+                }
+                return;
+            }
+            Ok(false) => {}
+            Err(err) if error_is_missing_endpoint(&err) => {}
+            Err(_) => return,
+        }
+        STATE.lock().unwrap().auto_muted_endpoint = None;
     }
 
     let threshold = Duration::from_secs(u64::from(settings.after_inactivity_minutes) * 60);
@@ -92,22 +107,31 @@ fn evaluate_auto_mute_inactivity() {
         return;
     }
 
-    {
-        let state = STATE.lock().unwrap();
-        if state.last_auto_mute_input_tick == last_input_tick {
-            return;
-        }
-    }
-
-    STATE.lock().unwrap().last_auto_mute_input_tick = last_input_tick;
-    if let Err(err) = apply_auto_mute(settings.play_sounds, true) {
+    if let Err(err) = apply_auto_mute(settings.play_sounds, Some(last_input_tick)) {
         eprintln!("failed to apply inactivity auto-mute: {err:?}");
     }
 }
 
-fn apply_auto_mute(play_sound: bool, from_inactivity: bool) -> Result<()> {
+fn apply_auto_mute(play_sound: bool, idle_input_tick: Option<u32>) -> Result<()> {
     let result = (|| -> Result<_> {
-        let (volume, id) = capture_volume_with_id(None)?;
+        let (volume, id) = match capture_volume_with_id(None) {
+            Err(err) if idle_input_tick.is_some() && error_is_missing_endpoint(&err) => {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        if let Some(tick) = idle_input_tick {
+            let mut state = STATE.lock().unwrap();
+            if capture_endpoint_has_hold(&state, &id)
+                || state
+                    .last_auto_mute_attempt
+                    .as_ref()
+                    .is_some_and(|(last_id, last_tick)| last_id == &id && *last_tick == tick)
+            {
+                return Ok(None);
+            }
+            state.last_auto_mute_attempt = Some((id.clone(), tick));
+        }
         if unsafe { volume.GetMute()?.as_bool() } {
             return Ok(None);
         }
@@ -117,15 +141,7 @@ fn apply_auto_mute(play_sound: bool, from_inactivity: bool) -> Result<()> {
     let Some(id) = result.inspect_err(|err| report_mute_failure(Some(true), err))? else {
         return Ok(());
     };
-    {
-        let mut state = STATE.lock().unwrap();
-        state.auto_muted_endpoint = from_inactivity.then_some(id);
-        state.auto_mute_cursor_position = if from_inactivity {
-            get_cursor_position_or_default()
-        } else {
-            POINT::default()
-        };
-    }
+    STATE.lock().unwrap().auto_muted_endpoint = idle_input_tick.map(|_| id);
     set_global_mute_state(indicator_mute_state().unwrap_or(true), true);
 
     if play_sound {
@@ -135,67 +151,21 @@ fn apply_auto_mute(play_sound: bool, from_inactivity: bool) -> Result<()> {
     Ok(())
 }
 
-fn try_auto_unmute_from_mouse_movement() -> bool {
-    let current_position = get_cursor_position_or_default();
-    let (endpoint, initial_position) = {
-        let state = STATE.lock().unwrap();
-        let Some(endpoint) = state.auto_muted_endpoint.clone() else {
-            return false;
-        };
-        if state
-            .active_hold_hotkeys
-            .iter()
-            .any(|hold| hold.endpoints.iter().any(|(id, _)| *id == endpoint))
-        {
-            return false;
-        }
-        (endpoint, state.auto_mute_cursor_position)
-    };
-    if current_position.x == initial_position.x && current_position.y == initial_position.y {
-        return false;
-    }
-
-    match set_mute(Some(&endpoint), false) {
-        Ok(target_muted) if !target_muted => {
-            clear_inactivity_auto_mute_flag();
-            set_global_mute_state(indicator_mute_state().unwrap_or(false), true);
-            true
-        }
-        Ok(_) => false,
-        Err(err) => {
-            eprintln!("failed to auto-unmute after activity: {err:?}");
-            false
-        }
-    }
-}
-
-fn clear_inactivity_auto_mute_flag() {
-    let mut state = STATE.lock().unwrap();
-    state.auto_muted_endpoint = None;
-    state.auto_mute_cursor_position = POINT::default();
+fn capture_endpoint_has_hold(state: &AppState, endpoint: &str) -> bool {
+    state
+        .active_hold_hotkeys
+        .iter()
+        .any(|hold| hold.endpoints.iter().any(|(id, _)| id == endpoint))
 }
 
 fn reset_auto_mute_monitoring_state() {
     let mut state = STATE.lock().unwrap();
-    if state.auto_muted_endpoint.is_none() && state.last_auto_mute_input_tick == 0 {
-        return;
-    }
     state.auto_muted_endpoint = None;
-    state.last_auto_mute_input_tick = 0;
-    state.auto_mute_cursor_position = POINT::default();
+    state.last_auto_mute_attempt = None;
 }
 
 fn auto_mute_monitoring_enabled(settings: &AutoMuteSettings) -> bool {
     settings.after_inactivity_enabled && settings.after_inactivity_minutes > 0
-}
-
-fn get_cursor_position_or_default() -> POINT {
-    let mut point = POINT::default();
-    if unsafe { GetCursorPos(&mut point) }.is_ok() {
-        point
-    } else {
-        POINT::default()
-    }
 }
 
 fn get_idle_time(last_input_tick: u32) -> Duration {
@@ -503,16 +473,36 @@ pub fn import_settings(source: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The settings window pauses hotkeys in the config while its hotkey editor is
-/// open. If that process dies mid-edit the flag would stick forever, so clear it
-/// whenever no editor can be open (tray startup without a settings window,
-/// settings startup).
-pub(crate) fn clear_stale_hotkey_pause() -> Result<()> {
-    if !load_config()?.hotkeys_paused {
+fn recover_hotkeys_after_settings_exit() {
+    let paused = STATE.lock().unwrap().hotkeys_paused;
+    if paused && let Err(err) = clear_stale_hotkey_pause(false) {
+        eprintln!("failed to clear stale hotkey pause: {err:?}");
+    }
+}
+
+fn settings_process_has_exited() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, SETTINGS_INSTANCE_MUTEX) } {
+        Ok(mutex) => {
+            let _ = unsafe { CloseHandle(mutex) };
+            false
+        }
+        Err(err) => err.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+    }
+}
+
+/// A recorder can only be open while the settings process is running. At
+/// settings startup the process already owns its mutex but no editor is open.
+pub(crate) fn clear_stale_hotkey_pause(settings_startup: bool) -> Result<()> {
+    let may_clear = || settings_startup || settings_process_has_exited();
+    if !may_clear() || !load_config()?.hotkeys_paused {
         return Ok(());
     }
     let (config, modified) = config_transaction(|config| {
-        config.hotkeys_paused = false;
+        if may_clear() {
+            config.hotkeys_paused = false;
+        }
         Ok(())
     })?;
     apply_live_config(&config, modified);
@@ -603,6 +593,9 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     state.hold_to_mute = config.hold_to_mute.clone();
     state.auto_mute = config.auto_mute.clone();
     state.overlay = config.overlay.clone();
+    if !state.overlay.enabled || state.overlay.visibility != "AfterToggle" {
+        state.overlay_visible_until = None;
+    }
     state.tray_icon = config.tray_icon.clone();
     state.advanced = config.advanced.clone();
     state.modules = config.modules.clone();
@@ -620,9 +613,8 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         state.gamepad_hotkeys_down.clear();
     }
     if !auto_mute_monitoring_enabled(&state.auto_mute) {
-        state.last_auto_mute_input_tick = 0;
+        state.last_auto_mute_attempt = None;
         state.auto_muted_endpoint = None;
-        state.auto_mute_cursor_position = POINT::default();
     }
     let hwnd = state.hwnd;
     drop(state);
@@ -679,6 +671,7 @@ fn sync_microphone_module(was_enabled: bool) {
             }
         }
         reset_auto_mute_monitoring_state();
+        let _ = restore_all_premute_capture_volumes();
     }
 
     let hwnd = STATE.lock().unwrap().hwnd;

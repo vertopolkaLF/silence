@@ -670,8 +670,7 @@ unsafe extern "system" fn main_wnd_proc(
             if wparam.0 == ID_STATE_TIMER {
                 refresh_runtime_state();
             } else if wparam.0 == ID_OVERLAY_HIDE_TIMER {
-                let _ = unsafe { KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER) };
-                apply_overlay_visibility();
+                expire_temporary_overlay(hwnd);
             } else if wparam.0 == ID_MUTE_FAILURE_TIMER {
                 expire_mute_failure_notice();
             } else if wparam.0 == ID_OVERLAY_DRAG_TIMER {
@@ -813,6 +812,7 @@ unsafe extern "system" fn main_wnd_proc(
             }
             unsafe {
                 if active {
+                    STATE.lock().unwrap().overlay_visible_until = None;
                     let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
                     let _ = SetTimer(hwnd, ID_OVERLAY_DRAG_TIMER, 16, None);
                 } else {
@@ -1432,12 +1432,6 @@ fn launch_settings_window(tab_arg: Option<&str>) {
         command.arg(tab_arg);
     }
     let _ = command.spawn();
-}
-
-fn settings_window_exists() -> bool {
-    let title = wide(SETTINGS_WINDOW_TITLE);
-    unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) }
-        .is_ok_and(|hwnd| !hwnd.0.is_null())
 }
 
 fn focus_settings_window() -> bool {

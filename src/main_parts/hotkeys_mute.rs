@@ -734,7 +734,7 @@ fn apply_startup_auto_mute() {
         return;
     }
 
-    if let Err(err) = apply_auto_mute(settings.play_sounds, false) {
+    if let Err(err) = apply_auto_mute(settings.play_sounds, None) {
         eprintln!("failed to apply startup auto-mute: {err:?}");
     }
 }
@@ -806,7 +806,7 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
             }
         }
         Err(err) => {
-            refresh_mute_state();
+            publish_hold_mute_state(muted.unwrap_or_else(|| STATE.lock().unwrap().muted), false);
             report_mute_failure(muted, &err);
         }
     }
@@ -860,6 +860,8 @@ fn release_hold_hotkey(id: &str) {
     }
     if let Some(muted) = changed {
         publish_hold_mute_state(muted, true);
+    } else {
+        apply_overlay_visibility();
     }
 }
 
@@ -885,9 +887,8 @@ fn publish_hold_mute_state(muted: bool, changed: bool) {
     if changed {
         play_hold_to_mute_sound(muted);
     }
-    let show_overlay = STATE.lock().unwrap().hold_to_mute.show_overlay;
     let global_muted = indicator_mute_state().unwrap_or(muted);
-    set_global_mute_state(global_muted, changed && show_overlay);
+    set_global_mute_state(global_muted, false);
 }
 
 fn set_global_mute_state(muted: bool, trigger_overlay: bool) {
@@ -898,11 +899,9 @@ fn set_global_mute_state(muted: bool, trigger_overlay: bool) {
         changed
     };
 
-    if !changed && !trigger_overlay {
-        return;
+    if changed || trigger_overlay {
+        refresh_tray_icon();
     }
-
-    refresh_tray_icon();
     let overlay = STATE.lock().unwrap().overlay.clone();
     if trigger_overlay && overlay.enabled && overlay.visibility == "AfterToggle" {
         let millis = (overlay.duration_secs.clamp(0.1, 10.0) * 1000.0) as u32;

@@ -105,6 +105,7 @@ const ARG_REPLACE: &str = "--replace";
 /// Task Scheduler folder and name for the highest-privileges logon task.
 const ELEVATED_TASK_NAME: &str = r"\silence!\silence-elevated";
 const MAIN_INSTANCE_MUTEX: PCWSTR = w!("SilenceV2BackgroundApp");
+const SETTINGS_INSTANCE_MUTEX: PCWSTR = w!("SilenceV2SettingsWindow");
 const DWMWA_MICA_EFFECT: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(1029);
 const TRAY_DOUBLE_CLICK_DELAY_MS: u32 = 500;
 /// One tick after a burst of own volume changes (a wheel spin is a single tick).

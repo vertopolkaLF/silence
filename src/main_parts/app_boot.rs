@@ -530,7 +530,7 @@ fn main() -> Result<()> {
     }
 
     if std::env::args().any(|arg| arg == "--settings") {
-        let settings_mutex = unsafe { CreateMutexW(None, true, w!("SilenceV2SettingsWindow"))? };
+        let settings_mutex = unsafe { CreateMutexW(None, true, SETTINGS_INSTANCE_MUTEX)? };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             focus_settings_window();
             return Ok(());
