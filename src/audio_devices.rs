@@ -342,7 +342,7 @@ pub fn list_devices(
                 .map(DeviceState::from_raw)
                 .unwrap_or(DeviceState::NotPresent);
             let (name, system_name) =
-                crate::endpoint_device_display_names(&device, &id, fallback_name);
+                crate::endpoint_device_display_names(&device, fallback_name);
             let form_factor = read_form_factor(&device);
             let is_default = state.is_active() && default_id.as_deref() == Some(id.as_str());
             let is_default_comm =

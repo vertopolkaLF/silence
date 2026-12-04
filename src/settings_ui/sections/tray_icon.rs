@@ -48,6 +48,7 @@ pub(crate) fn render(
         Some(false) => p.success,
         None => p.muted,
     };
+    let muted = app.snapshot.muted == Some(true);
     let status_open = config.variant == "StatusMic";
     let expanded = app.sections.tray_icon.icons_expanded;
 
