@@ -1,12 +1,15 @@
 //! Sounds tab (`src/gui/sections/sounds.rs`, `assets/styles/sounds.css`).
+//! Shared by both modules: microphone mute sounds, the volume tick, and one
+//! custom-file library in `sound_settings.custom_sounds` that both pick from.
 use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
-    color::lerp,
+    color::{TRANSPARENT, lerp},
     controls::{self, ButtonKind, RangeOptions, SelectOption, SelectOptions},
     style,
 };
+use super::form;
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
 
@@ -34,11 +37,13 @@ pub(crate) struct State {
     library: Vec<LibraryRow>,
 }
 
-/// The preview sink is shared by both tabs; their UI state lives in Sections.
+/// The preview sink is shared; each page keeps its own playing flag.
 #[derive(Clone, Copy)]
 pub(crate) enum SoundContext {
     Sounds,
     HoldToMute,
+    /// One tick stored in `config.volume.sound.mute_theme`.
+    Volume,
 }
 
 impl SoundContext {
@@ -46,6 +51,7 @@ impl SoundContext {
         match self {
             Self::Sounds => &mut app.sections.sounds.preview,
             Self::HoldToMute => &mut app.sections.hold_to_mute.preview,
+            Self::Volume => &mut app.sections.volume.preview,
         }
     }
 }
@@ -65,7 +71,16 @@ pub(crate) fn render(
             app.update_config(cx, |config| config.sound_settings.enabled = checked);
         },
     );
-    let volume = controls::range(
+    let tick_enabled = controls::toggle(
+        "volume-sounds-enabled",
+        app.snapshot.config.volume.sound.enabled,
+        window,
+        cx,
+        |app, checked, _, cx| {
+            app.update_config(cx, |config| config.volume.sound.enabled = checked);
+        },
+    );
+    let volume = controls::range_row(
         "sounds-volume",
         f64::from(sounds.volume.min(100)),
         volume_options(format!("{}%", sounds.volume.min(100))),
@@ -77,7 +92,7 @@ pub(crate) fn render(
     );
     let mute = sound_picker(
         "sounds-mute",
-        "Mute Sound",
+        "Mute sound",
         true,
         SoundContext::Sounds,
         app,
@@ -86,9 +101,18 @@ pub(crate) fn render(
     );
     let unmute = sound_picker(
         "sounds-unmute",
-        "Unmute Sound",
+        "Unmute sound",
         false,
         SoundContext::Sounds,
+        app,
+        window,
+        cx,
+    );
+    let tick = sound_picker(
+        "volume-sound-tick",
+        "Volume change sound",
+        true,
+        SoundContext::Volume,
         app,
         window,
         cx,
@@ -107,70 +131,64 @@ pub(crate) fn render(
     let files = div()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(12.))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
+                .pl(px(form::ROW_PAD))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .child(style::h2("Files"))
-                        .child(
-                            style::p("Add custom sounds", cx)
-                                .text_size(px(13.))
-                                .line_height(relative(1.4)),
-                        ),
+                        .gap(px(2.))
+                        .child(style::group("Files", cx))
+                        .child(style::desc(
+                            "Custom sounds for both microphone and volume",
+                            cx,
+                        )),
                 )
                 .child(add),
         )
         .child(library);
     vec![
-        panel()
-            .child(header().child(style::h1("Sounds")).child(enabled))
-            .child(card(true, cx).child(volume))
-            .child(card(true, cx).gap(px(22.)).child(mute).child(unmute))
+        form::block()
+            .child(form::page_title("Sounds", None).mb(px(style::TITLE_GAP - form::TILE_GAP)))
+            .child(form::section_heading("Microphone", cx))
+            .child(
+                form::card(cx)
+                    .row(form::setting_row(
+                        "Play mute and unmute sounds",
+                        None,
+                        enabled,
+                        cx,
+                    ))
+                    .row(mute)
+                    .row(unmute)
+                    .row(volume),
+            )
+            .into_any_element(),
+        form::block()
+            .pt(px(form::SECTION_GAP))
+            .child(form::section_heading("Volume", cx))
+            .child(
+                form::card(cx)
+                    .row(form::setting_row(
+                        "Play a sound when the volume changes",
+                        None,
+                        tick_enabled,
+                        cx,
+                    ))
+                    .row(tick),
+            )
+            .into_any_element(),
+        form::block()
+            .pt(px(form::SECTION_GAP))
             .child(files)
             .into_any_element(),
     ]
-}
-
-pub(crate) fn panel() -> Div {
-    div()
-        .w_full()
-        .max_w(px(720.))
-        .flex()
-        .flex_col()
-        .gap(px(18.))
-}
-
-pub(crate) fn header() -> Div {
-    div()
-        .h(px(40.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(14.))
-}
-
-/// `.sound-card`; the last card has no bottom padding or rule.
-pub(crate) fn card(divider: bool, cx: &App) -> Div {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(16.))
-        .when(divider, |this| {
-            this.pb(px(18.))
-                .border_b_1()
-                .border_color(style::palette(cx).border.hsla())
-        })
 }
 
 pub(crate) fn volume_options(label: String) -> RangeOptions {
@@ -184,8 +202,11 @@ pub(crate) fn volume_options(label: String) -> RangeOptions {
     }
 }
 
-pub(crate) fn sound_options(custom_sounds: &[crate::CustomSound]) -> Vec<SelectOption> {
-    custom_sounds
+pub(crate) fn sound_options(
+    custom_sounds: &[crate::CustomSound],
+    volume_tick: bool,
+) -> Vec<SelectOption> {
+    let mut options: Vec<SelectOption> = custom_sounds
         .iter()
         .map(|sound| {
             SelectOption::new(
@@ -195,12 +216,24 @@ pub(crate) fn sound_options(custom_sounds: &[crate::CustomSound]) -> Vec<SelectO
             .group("Custom Sounds")
             .icon("volume-loud-linear")
         })
-        .chain(crate::sound_themes().iter().map(|theme| {
+        .collect();
+    if volume_tick {
+        options.extend(crate::volume_tick_sounds().iter().map(|theme| {
             SelectOption::new(theme.id, theme.label)
-                .group("Built-in Sounds")
+                .group("Ticks")
                 .icon("volume-loud-linear")
-        }))
-        .collect()
+        }));
+    }
+    options.extend(crate::sound_themes().iter().map(|theme| {
+        SelectOption::new(theme.id, theme.label)
+            .group(if volume_tick {
+                "Mute sounds"
+            } else {
+                "Built-in Sounds"
+            })
+            .icon("volume-loud-linear")
+    }));
+    options
 }
 
 /// Shared mute/unmute selector, with optional inherited Hold to Mute value,
@@ -215,50 +248,66 @@ pub(crate) fn sound_picker(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Div {
-    let sounds = &app.snapshot.config.sound_settings;
-    let hold = &app.snapshot.config.hold_to_mute;
-    let base = if muted {
-        &sounds.mute_theme
+    let mic = app.snapshot.config.sound_settings.clone();
+    let hold = app.snapshot.config.hold_to_mute.clone();
+    let volume_sound = app.snapshot.config.volume.sound.clone();
+    let volume_tick = matches!(context, SoundContext::Volume);
+    let inherited = matches!(context, SoundContext::HoldToMute);
+    let mic_base = if muted {
+        mic.mute_theme.clone()
     } else {
-        &sounds.unmute_theme
+        mic.unmute_theme.clone()
     };
     let override_theme = if muted {
-        &hold.mute_theme_override
+        hold.mute_theme_override.clone()
     } else {
-        &hold.unmute_theme_override
+        hold.unmute_theme_override.clone()
     };
-    let inherited = matches!(context, SoundContext::HoldToMute);
+    // Volume has one tick. It lives in `mute_theme`; unmute stays untouched.
+    let base = if volume_tick {
+        volume_sound.mute_theme.clone()
+    } else {
+        mic_base.clone()
+    };
     let value = if inherited {
-        override_theme.as_deref().unwrap_or(DEFAULT_SOUND_OPTION)
+        override_theme
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SOUND_OPTION.to_string())
     } else {
-        base
-    }
-    .to_string();
+        base.clone()
+    };
     let selection = if inherited {
-        override_theme.as_ref().unwrap_or(base)
+        override_theme.clone().unwrap_or(mic_base)
     } else {
-        base
-    }
-    .clone();
-    let volume = if inherited {
-        hold.volume_override.unwrap_or(sounds.volume)
+        base.clone()
+    };
+    // The volume tick always previews at full sample volume, like playback.
+    let playback_volume = if volume_tick {
+        100
+    } else if inherited {
+        hold.volume_override.unwrap_or(mic.volume)
     } else {
-        sounds.volume
+        mic.volume
     }
     .min(100);
-    let has_override = override_theme.is_some();
+    let library = mic.custom_sounds.clone();
+    let mut label_settings = if volume_tick { volume_sound } else { mic };
+    label_settings.custom_sounds = library.clone();
     let preview_title = if inherited {
         format!("Preview {title}")
     } else {
-        format!("Preview {}", crate::sound_selection_label(base, sounds))
+        format!(
+            "Preview {}",
+            crate::sound_selection_label(&base, &label_settings)
+        )
     };
-    let mut options = sound_options(&sounds.custom_sounds);
+    let mut options = sound_options(&library, volume_tick);
     if inherited {
         options.insert(
             0,
             SelectOption::new(
                 DEFAULT_SOUND_OPTION,
-                format!("Default ({})", crate::sound_selection_label(base, sounds)),
+                format!("Default ({})", crate::sound_selection_label(&base, &label_settings)),
             ),
         );
     } else {
@@ -267,11 +316,11 @@ pub(crate) fn sound_picker(
             .map(|option| option.end_icon("play-bold"))
             .collect();
     }
-    let mut options = SelectOptions::new(options);
+    let mut options = SelectOptions::new(options).row(title);
     options.disabled = inherited && !hold.play_sounds;
     if !inherited {
         options = options.on_option_action(move |app, value, _, cx| {
-            toggle_preview(app, context, value.to_string(), muted, volume, cx);
+            toggle_preview(app, context, value.to_string(), muted, playback_volume, cx);
         });
     }
     let select = controls::select(
@@ -283,7 +332,9 @@ pub(crate) fn sound_picker(
         cx,
         move |app, value, _, cx| {
             app.update_config(cx, |config| {
-                if inherited {
+                if volume_tick {
+                    config.volume.sound.mute_theme = value.to_string();
+                } else if inherited {
                     let value = (value.as_ref() != DEFAULT_SOUND_OPTION).then(|| value.to_string());
                     if muted {
                         config.hold_to_mute.mute_theme_override = value;
@@ -303,51 +354,24 @@ pub(crate) fn sound_picker(
         preview_title,
         selection,
         muted,
-        volume,
+        playback_volume,
         context,
-        44.,
+        36.,
         app,
         window,
         cx,
     );
-    let mut row = div()
-        .flex()
-        .items_stretch()
-        .gap(px(6.))
-        .child(div().flex_1().min_w_0().child(select))
-        .child(preview);
-    if inherited {
-        row = row.child(
-            controls::button(
-                format!("{id}-reset"),
-                ButtonKind::Secondary,
-                None,
-                Some("Reset".into()),
-                !has_override,
-                window,
-                cx,
-                move |app, _, _, cx| {
-                    app.update_config(cx, |config| {
-                        if muted {
-                            config.hold_to_mute.mute_theme_override = None;
-                        } else {
-                            config.hold_to_mute.unmute_theme_override = None;
-                        }
-                    });
-                },
-            )
-            .h(px(44.))
-            .px(px(14.)),
-        );
-    }
+    // A card row: the select is the row, the preview button ends it. Hold to
+    // mute goes back to the inherited sound through the "Default" option.
     div()
         .w_full()
         .flex_shrink_0()
         .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(style::label(title))
-        .child(row)
+        .items_center()
+        .gap(px(6.))
+        .pr(px(10.))
+        .child(div().flex_1().min_w_0().child(select))
+        .child(preview)
 }
 
 fn preview_key(selection: &str, muted: bool) -> String {
@@ -369,6 +393,10 @@ fn preview_button(
     let playing =
         context.preview(app).playing.as_deref() == Some(preview_key(&selection, muted).as_str());
     let p = app.palette;
+    // The card-row icon button, as on hotkey rows: transparent until hovered,
+    // a muted line icon. While playing the icon turns to an accent pause.
+    let (_, hover, _) = controls::hover_tween(SharedString::from(id.clone()), window, cx);
+    let fg = if playing { p.accent_text } else { p.muted };
     controls::button(
         id,
         ButtonKind::Icon,
@@ -383,18 +411,26 @@ fn preview_button(
     )
     .w(px(size))
     .h(px(size))
+    .bg(lerp(TRANSPARENT, p.surface_3, hover).hsla())
+    .shadow(Vec::new())
     .tooltip(move |_, cx| controls::tooltip(title.clone(), cx))
     .child(
         svg()
-            .path(icon(if playing { "pause-bold" } else { "play-bold" }))
-            .size(px(if size == 44. { 19. } else { 15. }))
-            .text_color(p.muted.hsla()),
+            .path(icon(if playing { "pause-linear" } else { "play-linear" }))
+            .size(px(18.))
+            .text_color(fg.hsla()),
     )
 }
 
 fn clear_preview(state: &mut PreviewState) {
     state.playing = None;
     state.generation = state.generation.wrapping_add(1);
+}
+
+fn clear_all_previews(app: &mut SettingsApp) {
+    clear_preview(&mut app.sections.sounds.preview);
+    clear_preview(&mut app.sections.hold_to_mute.preview);
+    clear_preview(&mut app.sections.volume.preview);
 }
 
 fn toggle_preview(
@@ -409,15 +445,13 @@ fn toggle_preview(
     let stop = context.preview(app).playing.as_ref() == Some(&key);
     if stop {
         crate::stop_preview_sound();
-        clear_preview(&mut app.sections.sounds.preview);
-        clear_preview(&mut app.sections.hold_to_mute.preview);
+        clear_all_previews(app);
         cx.notify();
         return;
     }
     match crate::preview_sound(&selection, muted, volume) {
         Ok(duration_ms) => {
-            clear_preview(&mut app.sections.sounds.preview);
-            clear_preview(&mut app.sections.hold_to_mute.preview);
+            clear_all_previews(app);
             let state = context.preview(app);
             state.playing = Some(key);
             let generation = state.generation;
@@ -488,6 +522,12 @@ fn remove_sound(app: &mut SettingsApp, id: &str, cx: &mut Context<SettingsApp>) 
         if config.hold_to_mute.unmute_theme_override.as_deref() == Some(&removed) {
             config.hold_to_mute.unmute_theme_override = None;
         }
+        if config.volume.sound.mute_theme == removed {
+            config.volume.sound.mute_theme = "soft".into();
+        }
+        if config.volume.sound.unmute_theme == removed {
+            config.volume.sound.unmute_theme = "soft".into();
+        }
     });
 }
 
@@ -518,7 +558,13 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
     state.library_initialized = true;
     let rows = state.library.clone();
     let count = rows.len();
-    let mut library = div().w_full().flex().flex_col();
+    // One card, like the hotkey list; with no files there is no card at all.
+    let mut library = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(14.))
+        .when(count > 0, |this| this.bg(app.palette.surface_2.hsla()));
     for (index, row) in rows.into_iter().enumerate() {
         let id = format!("sounds-file-{}", row.sound.id);
         let progress = anim::tween_from(
@@ -536,7 +582,7 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
             true,
             app.snapshot.config.sound_settings.volume.min(100),
             SoundContext::Sounds,
-            34.,
+            36.,
             app,
             window,
             cx,
@@ -544,7 +590,7 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         let p = app.palette;
         let (_, hover, _) =
             controls::hover_tween(SharedString::from(format!("{id}-remove")), window, cx);
-        let fg = lerp(p.muted, p.danger_hover, hover).hsla();
+        let fg = lerp(p.muted, p.danger, hover).hsla();
         let remove_title = format!("Remove {}", row.sound.original_file_name);
         let remove = controls::button(
             format!("{id}-remove"),
@@ -556,9 +602,10 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
             cx,
             move |app, _, _, cx| remove_sound(app, &row.sound.id, cx),
         )
-        .w(px(34.))
-        .h(px(34.))
-        .bg(lerp(p.surface_2, p.surface_danger_hover, hover).hsla())
+        .w(px(36.))
+        .h(px(36.))
+        .bg(lerp(TRANSPARENT, p.surface_3, hover).hsla())
+        .shadow(Vec::new())
         .text_color(fg)
         .tooltip(move |_, cx| controls::tooltip(remove_title.clone(), cx))
         .child(
@@ -570,15 +617,17 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         library = library.child(
             div()
                 .w_full()
-                .h(px(72. * progress))
+                .h(px(form::ROW_HEIGHT * progress))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .opacity(progress)
                 .child(
                     div()
                         .w_full()
-                        .h(px(72.))
+                        .h(px(form::ROW_HEIGHT))
                         .py(px(10.))
+                        .pl(px(form::ROW_PAD))
+                        .pr(px(10.))
                         .flex()
                         .items_center()
                         .justify_between()

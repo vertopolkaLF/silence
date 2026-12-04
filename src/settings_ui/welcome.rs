@@ -1,4 +1,6 @@
-//! Three welcome screens from `gui/welcome.rs`, welcome.css and welcome-stars.js.
+//! Welcome flow from `gui/welcome.rs`, welcome.css and welcome-stars.js.
+//! The first step greets and picks Microphone and/or Volume; later steps follow that choice.
+mod flow;
 use super::{
     SettingsApp,
     anim::{self, Easing, Transition},
@@ -14,14 +16,11 @@ use gpui::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    io::ErrorKind,
     time::{Duration, Instant},
 };
 
 pub(crate) struct State {
     step: usize,
-    returning_user: bool,
-    import_error: String,
     captured: Option<crate::Shortcut>,
     modifier_hold: Option<(crate::Shortcut, Instant)>,
     held_keys: HashSet<u32>,
@@ -33,14 +32,23 @@ pub(crate) struct State {
     stars: StarField,
     keycaps: HashMap<String, Keycap>,
     button_focus: HashMap<&'static str, gpui::FocusHandle>,
+    /// Seeded from `config.modules`. A valid choice is written back to it.
+    pick_microphone: bool,
+    pick_volume: bool,
+    volume2_detection: Option<crate::volume2_import::Volume2Detection>,
+    volume2_probe_started: bool,
+    /// Latched when leaving the module step so later indexes stay put.
+    volume2_included: bool,
+    volume2_summary: Vec<String>,
+    /// Result text under the import, autostart and close rows, in that order.
+    volume2_notes: [String; 3],
+    volume2_note_errors: [bool; 3],
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             step: 0,
-            returning_user: false,
-            import_error: String::new(),
             captured: None,
             modifier_hold: None,
             held_keys: HashSet::new(),
@@ -52,6 +60,14 @@ impl Default for State {
             stars: StarField::new(),
             keycaps: HashMap::new(),
             button_focus: HashMap::new(),
+            pick_microphone: false,
+            pick_volume: false,
+            volume2_detection: None,
+            volume2_probe_started: false,
+            volume2_included: false,
+            volume2_summary: Vec::new(),
+            volume2_notes: Default::default(),
+            volume2_note_errors: [false; 3],
         }
     }
 }
@@ -80,7 +96,7 @@ fn set_step(
     app.welcome.held_keys.clear();
     app.welcome.keycaps.clear();
     app.focus_handle.focus(window, cx);
-    if step == 1 {
+    if flow::is_hotkey_step(app) {
         for vk in [
             0xA0,
             0xA1,
@@ -104,7 +120,7 @@ fn set_step(
                     .timer(Duration::from_millis(16))
                     .await;
                 let alive = this.update(cx, |app, cx| {
-                    if app.welcome.step != 1 || app.snapshot.config.welcome_completed {
+                    if !flow::is_hotkey_step(app) || app.snapshot.config.welcome_completed {
                         crate::set_settings_hotkey_recording(false);
                         return false;
                     }
@@ -117,7 +133,17 @@ fn set_step(
             }
         }));
     }
+    sync_hotkey_trial(app, cx);
     cx.notify();
+}
+
+/// Hotkeys stay off during the flow, except on the last screen, where the
+/// user tries the one they just picked.
+fn sync_hotkey_trial(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
+    let wanted = flow::current(app) == flow::StepKind::Done && app.welcome.pick_microphone;
+    if app.snapshot.config.welcome_hotkey_trial != wanted {
+        app.update_config(cx, |config| config.welcome_hotkey_trial = wanted);
+    }
 }
 
 fn capture(app: &mut SettingsApp, shortcut: crate::Shortcut, cx: &mut Context<SettingsApp>) {
@@ -364,95 +390,6 @@ fn heading(
         }))
 }
 
-fn features(app: &SettingsApp) -> Div {
-    let palette = app.palette;
-    let cards = if app.welcome.returning_user {
-        [
-            (
-                "microphone-3-bold",
-                "Managing devices",
-                "Pick exact mics or target every input.",
-            ),
-            (
-                "monitor-bold",
-                "Better overlay",
-                "More styles with live positioning.",
-            ),
-            (
-                "keyboard-bold",
-                "New hotkeys system",
-                "Bind keys, mouse, or controller buttons.",
-            ),
-        ]
-    } else {
-        [
-            (
-                "keyboard-bold",
-                "Global hotkeys",
-                "Mute from games, calls, or whatever fullscreen nonsense is eating your keyboard.",
-            ),
-            (
-                "widget-bold",
-                "Live overlay",
-                "Your mic state updates everywhere immediately, because stale UI is bullshit.",
-            ),
-            (
-                "volume-loud-bold",
-                "Sound feedback",
-                "Hear the mute change before you start talking into the void like a professional idiot.",
-            ),
-        ]
-    };
-    div()
-        .flex()
-        .gap(px(12.))
-        .children(cards.into_iter().map(|(name, title, text)| {
-            block(
-                app,
-                40,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .p(px(16.))
-                    .size_full()
-                    .rounded(px(12.))
-                    .bg(palette.surface_2.hsla())
-                    .shadow(vec![BoxShadow {
-                        color: palette.shadow_soft.hsla(),
-                        offset: point(px(0.), px(12.)),
-                        blur_radius: px(28.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .child(
-                        svg()
-                            .path(icon(name))
-                            .size(px(32.))
-                            .flex_shrink_0()
-                            .text_color(palette.accent.hsla()),
-                    )
-                    .child(
-                        div()
-                            .font_family("Bricolage Grotesque Welcome Card")
-                            .font_weight(FontWeight(600.))
-                            .text_size(px(19.))
-                            .line_height(relative(1.1))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_color(palette.muted.hsla())
-                            .text_size(px(13.))
-                            .line_height(relative(1.45))
-                            .child(text),
-                    ),
-            )
-            .flex_1()
-            .min_w_0()
-        }))
-}
-
 struct Keycap {
     born: Instant,
     moved: Instant,
@@ -470,7 +407,7 @@ impl Keycap {
     }
 }
 
-/// Actual font measurement, then the DOM observer's 220ms FLIP and keycap-rise.
+/// Left-aligned keycaps: actual font measurement, a 220ms FLIP and keycap-rise.
 fn keycaps(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<SettingsApp>) -> Div {
     let shortcut = app
         .welcome
@@ -513,7 +450,7 @@ fn keycaps(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         } else {
             10.
         };
-        if row_width + gap + width > 524. && gap > 0. {
+        if row_width + gap + width > 680. && gap > 0. {
             rows.push(Vec::new());
             row_width = 0.;
         }
@@ -526,13 +463,11 @@ fn keycaps(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
     let mut elements = Vec::new();
     let mut present = HashSet::new();
     for (row, indices) in rows.iter().enumerate() {
-        let total: f32 = indices.iter().map(|i| widths[*i]).sum::<f32>()
-            + indices.len().saturating_sub(1) as f32 * 10.;
-        let mut x = (560. - total) / 2.;
+        let mut x = 0.;
         for i in indices {
             let key = format!("{i}-{}", parts[*i]);
             present.insert(key.clone());
-            let target = (x, 18. + row as f32 * 74.);
+            let target = (x, row as f32 * 74.);
             let cap = app
                 .welcome
                 .keycaps
@@ -583,14 +518,13 @@ fn keycaps(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         window,
         cx,
         "welcome-keycaps-height",
-        36. + rows.len() as f32 * 74. - 10.,
+        rows.len() as f32 * 74. - 10.,
         Transition::new(220, Easing::Bezier(0.22, 1., 0.36, 1.)),
     );
     div()
         .relative()
-        .w(px(560.))
-        .h(px(height.max(96.)))
-        .my(px(20.))
+        .w_full()
+        .h(px(height.max(64.)))
         .children(elements)
 }
 
@@ -610,6 +544,12 @@ pub(crate) fn render(
                 .map(|b| b.shortcut.clone())
                 .unwrap_or_default(),
         );
+        flow::init(app, cx);
+        if let Some(step) = super::debug_arg("--welcome-preview=") {
+            flow::preview(app, &step);
+        }
+        // A trial left on by a crashed settings window must not outlive it.
+        sync_hotkey_trial(app, cx);
     }
     // Only the visible welcome requests star frames. Completion unmounts it.
     if window.is_visible() {
@@ -644,11 +584,12 @@ pub(crate) fn render(
         if app.welcome.completed { 0.02 } else { 0.16 },
         anim::UI,
     );
+    let kind = flow::current(app);
     let viewport = window.viewport_size();
     let stars = app.welcome.stars.frame(
         f32::from(viewport.width),
         f32::from(viewport.height),
-        app.welcome.completed,
+        kind == flow::StepKind::Done,
         window.is_visible(),
     );
     let star_canvas = canvas(
@@ -663,201 +604,99 @@ pub(crate) fn render(
     .left_0()
     .top_0()
     .size_full();
-    let step = app.welcome.step;
-    let kicker = if step == 0 {
-        "\u{a0}"
-    } else if step == 1 {
-        "Step 2 of 3"
-    } else if app.welcome.returning_user {
-        "Oh, it's you!"
-    } else {
-        "All set"
-    };
+    let dots = flow::progress_dots(app, window, cx);
     let mut screen = div()
         .flex()
         .flex_col()
         .gap(px(22.))
-        .when(step == 1, |this| this.items_center().text_center())
-        .child(block(
-            app,
-            80,
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight(800.))
-                .text_color(palette.accent.hsla())
-                .child(kicker),
-        ));
-    if step == 0 {
-        screen = screen
-            .child(block(
+        .child(block(app, 80, dots));
+    match kind {
+        flow::StepKind::Modules => {
+            screen = screen.child(flow::modules_step(app, window, cx));
+        }
+        flow::StepKind::Volume2 => {
+            screen = screen.child(flow::volume2_step(app, window, cx));
+        }
+        flow::StepKind::Wheel => {
+            screen = screen.child(flow::wheel_step(app, window, cx));
+        }
+        flow::StepKind::Look => {
+            screen = screen.child(flow::look_step(app, window, cx));
+        }
+        flow::StepKind::Done => {
+            screen = screen.child(flow::done_step(app, window, cx));
+        }
+        flow::StepKind::MicHotkey => {
+            screen = screen.child(block(
                 app,
                 80,
                 heading(
-                    "Hi! Welcome to silence!",
-                    Some("The best app to mute your mic. Period."),
-                    false,
+                    "Pick your mute hotkey",
+                    Some(
+                        "Press a key combo or a mouse button. Hold a modifier on its own for a second to use just that.",
+                    ),
+                    true,
                     cx,
                 ),
-            ))
-            .child(features(app));
-        if !app.welcome.import_error.is_empty() {
-            let error_in = anim::tween_from(
+            ));
+            let caps = keycaps(app, window, cx);
+            screen = screen.child(block(app, 40, caps));
+            screen = screen.child(block(
+                app,
+                20,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .text_color(palette.muted.hsla())
+                    .child(
+                        svg()
+                            .path(icon("monitor-linear"))
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .text_color(palette.muted.hsla()),
+                    )
+                    .child("Works in games and fullscreen apps. You can add more hotkeys later."),
+            ));
+            let back = action(
+                "welcome-back",
+                "Back",
+                false,
+                false,
+                app,
                 window,
                 cx,
-                "welcome-import-error",
-                0.,
-                1.,
-                Transition::new(200, Easing::Ease),
+                |app, _, window, cx| {
+                    app.welcome.completed = false;
+                    app.welcome.progress = 0.;
+                    flow::retreat(app, window, cx);
+                },
             );
-            screen = screen.child(
-                block(
-                    app,
-                    20,
-                    div()
-                        .py(px(9.))
-                        .px(px(12.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(mix_pct(palette.danger, 42., palette.border).hsla())
-                        .bg(palette.danger.opacity(0.12).hsla())
-                        .text_color(palette.danger.hsla())
-                        .text_size(px(13.))
-                        .font_weight(FontWeight(700.))
-                        .opacity(error_in)
-                        .child(app.welcome.import_error.clone()),
-                )
-                .self_start()
-                .max_w_full(),
+            let next = action(
+                "welcome-looks-good",
+                "Use this hotkey",
+                true,
+                false,
+                app,
+                window,
+                cx,
+                |app, _, window, cx| {
+                    capture(app, app.welcome.captured.clone().unwrap_or_default(), cx);
+                    flow::advance(app, window, cx);
+                },
             );
+            screen = screen.child(block(
+                app,
+                0,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(back)
+                    .child(next),
+            ));
         }
-        let import = action(
-            "welcome-import",
-            "Import settings from v.1.X.X app",
-            false,
-            true,
-            app,
-            window,
-            cx,
-            |app, _, window, cx| match crate::import_v1_settings() {
-                Ok(()) => {
-                    app.welcome.import_error.clear();
-                    app.welcome.returning_user = true;
-                    app.welcome.completed = true;
-                    app.welcome.progress = 1.;
-                    app.reload_config(cx);
-                    app.refresh_devices(cx);
-                    set_step(app, 2, window, cx);
-                }
-                Err(error) => {
-                    let not_found = error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == ErrorKind::NotFound)
-                            || cause.to_string().to_ascii_lowercase().contains("not found")
-                    });
-                    app.welcome.import_error = if not_found {
-                        "not found".into()
-                    } else {
-                        error.to_string()
-                    };
-                    cx.notify();
-                }
-            },
-        );
-        let next = action(
-            "welcome-set-hotkey",
-            "Set hotkey",
-            true,
-            false,
-            app,
-            window,
-            cx,
-            |app, _, window, cx| set_step(app, 1, window, cx),
-        );
-        screen = screen.child(block(
-            app,
-            0,
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.))
-                .child(import)
-                .child(next),
-        ));
-    } else if step == 1 {
-        screen = screen.child(block(
-            app,
-            80,
-            heading("Choose your hotkey", None, false, cx),
-        ));
-        let caps = keycaps(app, window, cx);
-        screen = screen.child(block(app, 40, caps));
-        let back = action(
-            "welcome-back",
-            "Back",
-            false,
-            false,
-            app,
-            window,
-            cx,
-            |app, _, window, cx| {
-                app.welcome.completed = false;
-                app.welcome.progress = 0.;
-                set_step(app, 0, window, cx);
-            },
-        );
-        let next = action(
-            "welcome-looks-good",
-            "Looks good",
-            true,
-            false,
-            app,
-            window,
-            cx,
-            |app, _, window, cx| {
-                capture(app, app.welcome.captured.clone().unwrap_or_default(), cx);
-                set_step(app, 2, window, cx);
-            },
-        );
-        screen = screen.child(block(
-            app,
-            0,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(back)
-                .child(next),
-        ));
-    } else {
-        let returning = app.welcome.returning_user;
-        screen = screen.child(block(app, 80, heading(if returning { "Welcome Back!" } else { "Ready to mute" },
-            Some(if returning { "Have a look at new features" } else {
-                "Explore a bunch of options to customize your experience. Multiple hotkeys, custom sounds, managing your audio devices, gamepad support and more..."
-            }), !returning, cx)));
-        if returning {
-            screen = screen.child(features(app));
-        }
-        let next = action(
-            "welcome-finish",
-            if returning {
-                "Continue muting"
-            } else {
-                "Start muting"
-            },
-            true,
-            false,
-            app,
-            window,
-            cx,
-            |app, _, _, cx| finish(app, cx),
-        );
-        screen = screen.child(block(
-            app,
-            0,
-            div().flex().items_center().mt(px(8.)).child(next),
-        ));
     }
     let background = div()
         .absolute()
@@ -929,16 +768,15 @@ pub(crate) fn render(
         .justify_center()
         .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
             if event.keystroke.key != "tab"
-                || app.welcome.step == 1
+                || flow::is_hotkey_step(app)
                 || app.welcome.closing.is_some()
             {
                 return;
             }
-            let ids: &[&str] = if app.welcome.step == 0 {
-                &["welcome-import", "welcome-set-hotkey"]
-            } else {
-                &["welcome-finish"]
-            };
+            let ids = flow::focus_ids(app);
+            if ids.is_empty() {
+                return;
+            }
             let current = ids.iter().position(|id| {
                 app.welcome
                     .button_focus
@@ -1008,7 +846,7 @@ struct StarField {
     stars: Vec<Star>,
     rng: u64,
     current_ftl: f32,
-    recorded: bool,
+    warp: bool,
     last_frame: Instant,
     dimensions: (f32, f32),
 }
@@ -1023,7 +861,7 @@ impl StarField {
                 .as_nanos() as u64
                 | 1,
             current_ftl: 1.,
-            recorded: false,
+            warp: false,
             last_frame: Instant::now(),
             dimensions: (0., 0.),
         }
@@ -1054,7 +892,7 @@ impl StarField {
             progress_speed: 1. / (duration * 60.),
         }
     }
-    fn frame(&mut self, width: f32, height: f32, recorded: bool, visible: bool) -> Vec<StarPaint> {
+    fn frame(&mut self, width: f32, height: f32, warp: bool, visible: bool) -> Vec<StarPaint> {
         let dt = if visible {
             self.last_frame.elapsed().as_secs_f32().min(0.05) * 60.
         } else {
@@ -1062,13 +900,13 @@ impl StarField {
         };
         self.last_frame = Instant::now();
         self.dimensions = (width, height);
-        if self.stars.is_empty() || (self.recorded && !recorded) {
+        if self.stars.is_empty() || (self.warp && !warp) {
             self.current_ftl = 1.;
             self.stars = (0..55).map(|_| self.star(true)).collect();
         }
-        self.recorded = recorded;
+        self.warp = warp;
         self.current_ftl +=
-            (if recorded { 10. } else { 1. } - self.current_ftl) * (1. - 0.95_f32.powf(dt));
+            (if warp { 10. } else { 1. } - self.current_ftl) * (1. - 0.95_f32.powf(dt));
         let ftl = self.current_ftl;
         for index in 0..self.stars.len() {
             let star = &mut self.stars[index];

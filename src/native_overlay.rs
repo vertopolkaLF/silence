@@ -11,6 +11,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    System::Threading::GetCurrentProcessId,
     Graphics::{
         Dwm::{
             DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED, DWMSBT_NONE,
@@ -76,6 +77,9 @@ struct NativeOverlay {
     suppress_next_click_after_drag: bool,
     acrylic: bool,
     chrome_dark: bool,
+    /// Whole-window alpha. Only the acrylic theme fades this way: DWM's
+    /// backdrop ignores GPUI's opacity.
+    window_alpha: u8,
 }
 // HWND is only operated on its GPUI thread, or through asynchronous Win32 positioning.
 unsafe impl Send for NativeOverlay {}
@@ -143,6 +147,7 @@ pub(super) fn attach(
     native.presented = false;
     native.awaiting_first_paint = true;
     native.acrylic = false;
+    native.window_alpha = 255;
     native.apply_click_through();
     // Apply the measured warm-up position before ShowWindow can expose it.
     native.apply_layout();
@@ -186,6 +191,7 @@ pub(super) fn prepare(
         suppress_next_click_after_drag: false,
         acrylic: false,
         chrome_dark: true,
+        window_alpha: 255,
     };
     *OVERLAY.lock().unwrap() = Some(native);
     Ok(())
@@ -335,6 +341,40 @@ pub(super) fn present(visible: bool) {
         }
     }
 }
+/// The pointer is over the card while "fade on hover" applies: pass-through
+/// mode only, never while positioning. Button mode needs the card visible to
+/// aim at.
+pub(super) fn pointer_over_card() -> bool {
+    let mut cursor = windows::Win32::Foundation::POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return false;
+    }
+    let guard = OVERLAY.lock().unwrap();
+    let Some(overlay) = guard.as_ref() else {
+        return false;
+    };
+    overlay.settings.fade_on_hover
+        && overlay.settings.behaviour != "Button"
+        && !overlay.positioning
+        && overlay.presented
+        && !overlay.hwnd.0.is_null()
+        && overlay.contains(cursor.x, cursor.y - overlay.slide_offset())
+}
+
+/// Whole-window opacity, for the acrylic theme's fade on hover.
+pub(super) fn set_window_alpha(alpha: f32) {
+    let mut guard = OVERLAY.lock().unwrap();
+    let Some(overlay) = guard.as_mut() else {
+        return;
+    };
+    let alpha = (alpha.clamp(0., 1.) * 255.).round() as u8;
+    if overlay.window_alpha == alpha || overlay.hwnd.0.is_null() {
+        return;
+    }
+    overlay.window_alpha = alpha;
+    overlay.apply_window_alpha();
+}
+
 /// Returns false while the HWND is not attached yet.
 pub(super) fn set_chrome(acrylic: bool, dark: bool) -> bool {
     let mut guard = OVERLAY.lock().unwrap();
@@ -384,14 +424,46 @@ unsafe fn forward_window_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     }
 }
 
+/// True when a visible window of another process sits above `hwnd`.
+///
+/// The overlays reassert topmost on a timer. Doing that unconditionally made
+/// the mic overlay and the volume OSD leapfrog each other every second, and
+/// DWM draws stale rectangles where two composition windows swap order over
+/// an acrylic backdrop. Our own windows above us are fine where they are.
+pub(crate) fn covered_by_foreign_window(hwnd: HWND) -> bool {
+    let own = unsafe { GetCurrentProcessId() };
+    let mut above = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    // Bounded: the z-order can change under the walk.
+    for _ in 0..512 {
+        let Ok(window) = above else {
+            return false;
+        };
+        if window.0.is_null() {
+            return false;
+        }
+        let mut process = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+        if process != own && unsafe { IsWindowVisible(window).as_bool() } {
+            return true;
+        }
+        above = unsafe { GetWindow(window, GW_HWNDPREV) };
+    }
+    false
+}
+
+
 fn restore_topmost(hwnd: HWND) {
     // Z-order maintenance must run on the window thread, outside OVERLAY's lock:
     // SetWindowPos synchronously dispatches window messages back into this wndproc.
     // Reassert even when WS_EX_TOPMOST is set: another topmost window can cover us.
+    // Right under the volume OSD while it is up, never above it: DWM leaves
+    // stale rectangles on the OSD's acrylic when this window sits over it or
+    // the two swap places.
+    let after = crate::volume_osd::visible_hwnd().unwrap_or(HWND_TOPMOST);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            after,
             0,
             0,
             0,
@@ -588,13 +660,30 @@ impl NativeOverlay {
             if style != next_style {
                 let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_style);
                 if click_through {
-                    // Keep opacity in GPUI; this alpha only enables Win32 hit testing.
-                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    // Opacity lives in GPUI; this alpha enables Win32 hit testing
+                    // (and carries the acrylic theme's fade on hover).
+                    let _ = SetLayeredWindowAttributes(
+                        self.hwnd,
+                        COLORREF(0),
+                        self.window_alpha,
+                        LWA_ALPHA,
+                    );
                 }
             }
         }
         if self.acrylic {
             self.apply_chrome();
+        }
+    }
+
+    fn apply_window_alpha(&self) {
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            // Only a layered (pass-through) window has a window alpha.
+            if style & WS_EX_LAYERED.0 as i32 != 0 {
+                let _ =
+                    SetLayeredWindowAttributes(self.hwnd, COLORREF(0), self.window_alpha, LWA_ALPHA);
+            }
         }
     }
 
@@ -720,7 +809,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 .and_then(|overlay| overlay.last_surface);
             if let Some((x, y, width, height)) = bounds {
                 unsafe {
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+                    // Position only; stacking belongs to `restore_topmost`.
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                    );
                 }
             }
             LRESULT(0)
@@ -796,7 +894,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TIMER if wparam.0 == ID_TOPMOST_TIMER => {
             // A timer message may already be queued when the surface is hidden.
             // Never show it again or wake the GPUI renderer from this maintenance path.
-            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            if unsafe { IsWindowVisible(hwnd).as_bool() } && covered_by_foreign_window(hwnd) {
                 restore_topmost(hwnd);
             }
             LRESULT(0)

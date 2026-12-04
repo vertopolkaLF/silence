@@ -1,64 +1,9 @@
-fn write_last_update_notification(update: &updater::UpdateInfo) -> Result<()> {
-    let marker = LastUpdateNotification {
-        version: update.version.clone(),
-        release_url: update.release_url.clone(),
-        shown: false,
-    };
-    let path = last_update_notification_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_string_pretty(&marker)?)?;
-    Ok(())
-}
-
-fn clear_last_update_notification() {
-    if let Ok(path) = last_update_notification_path() {
-        let _ = fs::remove_file(path);
-    }
-}
-
-const BETA_NOTICE_FILE: &str = "beta_notice.json";
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct BetaNoticeState {
-    #[serde(default)]
-    shown: bool,
-}
-
-fn beta_notice_path() -> Result<PathBuf> {
-    Ok(app_config_dir()?.join(BETA_NOTICE_FILE))
-}
-
-fn is_beta_notice_shown_at(path: &Path) -> bool {
-    let Ok(content) = fs::read_to_string(path) else {
-        return false;
-    };
-    serde_json::from_str::<BetaNoticeState>(&content).is_ok_and(|state| state.shown)
-}
-
-fn is_beta_notice_shown() -> bool {
-    beta_notice_path().is_ok_and(|path| is_beta_notice_shown_at(&path))
-}
-
-fn mark_beta_notice_shown_at(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_string(&BetaNoticeState { shown: true })?)?;
-    Ok(())
-}
-
-pub(crate) fn mark_beta_notice_shown() -> Result<()> {
-    mark_beta_notice_shown_at(&beta_notice_path()?)
-}
-
-fn maybe_show_updated_notification() -> bool {
+fn maybe_show_updated_notification() {
     let Ok(Some(mut marker)) = read_last_update_notification() else {
-        return false;
+        return;
     };
-    if marker.shown {
-        return false;
+    if marker.shown || marker.version != updater::current_version_text() {
+        return;
     }
 
     show_updated_notification(&marker.version);
@@ -68,29 +13,6 @@ fn maybe_show_updated_notification() -> bool {
             path,
             serde_json::to_string_pretty(&marker).unwrap_or_else(|_| "{}".to_string()),
         );
-    }
-    true
-}
-
-fn show_toast(
-    toast: &winrt_toast::Toast,
-    label: &str,
-    fallback: Option<NotificationAction>,
-) {
-    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
-    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
-        let action = arguments
-            .ok()
-            .and_then(|arguments| notification_action_from_text(&arguments))
-            .or(fallback);
-        if let Some(action) = action {
-            handle_notification_action(action);
-        }
-    })
-        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
-
-    if let Err(err) = manager.show_with_callbacks(toast, activated, None, None) {
-        eprintln!("failed to show {label}: {err:?}");
     }
 }
 
@@ -108,7 +30,20 @@ fn show_updated_notification(version: &str) {
                 .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
         );
 
-    show_toast(&toast, "updated notification", None);
+    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
+    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
+        if let Some(action) = arguments
+            .ok()
+            .and_then(|arguments| notification_action_from_text(&arguments))
+        {
+            handle_notification_action(action);
+        }
+    })
+        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
+
+    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
+        eprintln!("failed to show updated notification: {err:?}");
+    }
 }
 
 fn open_last_update_release() {
@@ -183,60 +118,6 @@ fn launched_from_installer() -> bool {
     std::env::args().any(|arg| arg == ARG_POST_INSTALL)
 }
 
-fn start_beta_notice_check(after_updated_toast: bool) {
-    if is_beta_notice_shown() || auto_update_notifications_disabled() {
-        return;
-    }
-    thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                eprintln!("failed to create beta check runtime: {err:?}");
-                return;
-            }
-        };
-        let result = runtime.block_on(updater::check_for_beta());
-        match result {
-            Ok(Some(beta)) => {
-                if after_updated_toast {
-                    thread::sleep(Duration::from_millis(2000));
-                }
-                if is_beta_notice_shown() || auto_update_notifications_disabled() {
-                    return;
-                }
-                let _ = mark_beta_notice_shown();
-                show_beta_available_notification(&beta);
-            }
-            Ok(None) => {}
-            Err(err) => eprintln!("beta check failed: {err:?}"),
-        }
-    });
-}
-
-fn show_beta_available_notification(beta: &updater::UpdateInfo) {
-    register_notification_integration();
-    let mut toast = winrt_toast::Toast::new();
-    apply_toast_logo(&mut toast);
-    toast
-        .text1(&format!("silence! {} is available", beta.version))
-        .text2("Try the v3 beta in About — you can switch back to stable anytime")
-        .duration(winrt_toast::ToastDuration::Long)
-        .launch("view-update")
-        .action(
-            winrt_toast::Action::new("Open About", "silence://view-update", "button")
-                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
-        );
-
-    show_toast(
-        &toast,
-        "beta notification",
-        Some(NotificationAction::ViewUpdate),
-    );
-}
-
 fn show_update_notification(update: &updater::UpdateInfo) {
     register_notification_integration();
     let mut toast = winrt_toast::Toast::new();
@@ -251,56 +132,84 @@ fn show_update_notification(update: &updater::UpdateInfo) {
         .duration(winrt_toast::ToastDuration::Long)
         .launch("view-update")
         .action(
-            winrt_toast::Action::new("Update now", "silence://update-now", "button")
-                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
-        )
-        .action(
-            winrt_toast::Action::new("View Release", "silence://view-update", "button")
+            winrt_toast::Action::new("View update", "silence://view-update", "button")
                 .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
         );
 
-    show_toast(&toast, "update notification", None);
+    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
+    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
+        if let Some(action) = arguments
+            .ok()
+            .and_then(|arguments| notification_action_from_text(&arguments))
+        {
+            handle_notification_action(action);
+        }
+    })
+        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
+
+    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
+        eprintln!("failed to show update notification: {err:?}");
+    }
 }
 
 fn apply_overlay_visibility() {
-    let (hwnd, muted, mic_in_use, overlay, failure) = {
+    if !microphone_module_enabled() {
+        let hwnd = {
+            let mut state = STATE.lock().unwrap();
+            state.overlay_visible_until = None;
+            state.hwnd
+        };
+        let _ = native_overlay::set_positioning(false);
+        native_overlay::hide();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
+                let _ = KillTimer(hwnd, ID_OVERLAY_DRAG_TIMER);
+            }
+        }
+        return;
+    }
+    let (hwnd, muted, mic_in_use, overlay, failure, hold_visible, toggle_visible) = {
         let state = STATE.lock().unwrap();
+        let now = Instant::now();
         (
             state.hwnd,
             state.muted,
             state.mic_in_use,
             state.overlay.clone(),
-            state.mute_failure.filter(|notice| notice.expires_at > Instant::now()),
+            state.mute_failure.filter(|notice| notice.expires_at > now),
+            state.hold_to_mute.show_overlay && !state.active_hold_hotkeys.is_empty(),
+            state.overlay_visible_until.is_some_and(|until| until > now),
         )
     };
 
     if let Some(failure) = failure {
         let warning = mute_failure_overlay(&overlay, failure.label);
-        native_overlay::update(muted, &warning);
+        native_overlay::update(muted.unwrap_or(true), &warning);
         native_overlay::show();
         sync_overlay_drag_timer(hwnd, &warning);
         return;
     }
 
     if native_overlay::is_positioning() {
-        native_overlay::update(muted, &overlay);
+        native_overlay::update(muted.unwrap_or(true), &overlay);
         native_overlay::show();
         sync_overlay_drag_timer(hwnd, &overlay);
         return;
     }
 
-    if !overlay.enabled {
+    let Some(muted) = muted.filter(|_| overlay.enabled) else {
         native_overlay::hide();
         sync_overlay_drag_timer(hwnd, &overlay);
         return;
-    }
+    };
 
     let should_show = match overlay.visibility.as_str() {
         "Always" => true,
         "WhenMuted" => muted,
         "WhenUnmuted" => !muted,
         "WhenMicInUse" => mic_in_use,
-        "AfterToggle" => false,
+        "AfterToggle" => hold_visible || toggle_visible,
         _ => muted,
     };
 
@@ -314,21 +223,30 @@ fn apply_overlay_visibility() {
 }
 
 fn show_overlay_temporarily(duration_ms: u32) {
-    if STATE.lock().unwrap().mute_failure.is_some_and(|notice| notice.expires_at > Instant::now()) {
-        apply_overlay_visibility();
-        return;
-    }
-    let (hwnd, muted, overlay) = {
-        let state = STATE.lock().unwrap();
-        (state.hwnd, state.muted, state.overlay.clone())
+    let hwnd = {
+        let mut state = STATE.lock().unwrap();
+        state.overlay_visible_until =
+            Some(Instant::now() + Duration::from_millis(duration_ms.into()));
+        state.hwnd
     };
-    native_overlay::update(muted, &overlay);
-    native_overlay::show();
-    sync_overlay_drag_timer(hwnd, &overlay);
     unsafe {
-        let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
         let _ = SetTimer(hwnd, ID_OVERLAY_HIDE_TIMER, duration_ms, None);
     }
+    apply_overlay_visibility();
+}
+
+fn expire_temporary_overlay(hwnd: HWND) {
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.overlay_visible_until.is_some_and(|until| until > Instant::now()) {
+            return;
+        }
+        state.overlay_visible_until = None;
+    }
+    unsafe {
+        let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
+    }
+    apply_overlay_visibility();
 }
 
 fn sync_overlay_drag_timer(hwnd: HWND, overlay: &OverlayConfig) {
@@ -367,39 +285,12 @@ pub fn set_overlay_positioning(active: bool) -> Option<OverlayConfig> {
 }
 
 pub(crate) fn save_overlay_position(position_x: f64, position_y: f64) {
-    let mut config = load_config().unwrap_or_default();
-    config.overlay.position_x = position_x;
-    config.overlay.position_y = position_y;
-    let _ = save_config(&config);
-
-    let mut state = STATE.lock().unwrap();
-    state.overlay.position_x = position_x;
-    state.overlay.position_y = position_y;
-    state.config_modified = config_modified_time();
-}
-
-#[cfg(test)]
-mod beta_notice_tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
-
-    #[test]
-    fn beta_notice_marker_round_trip() {
-        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join(format!("silence-beta-notice-{}-{id}", std::process::id()));
-        let path = dir.join(BETA_NOTICE_FILE);
-
-        assert!(!is_beta_notice_shown_at(&path));
-        mark_beta_notice_shown_at(&path).unwrap();
-        assert!(is_beta_notice_shown_at(&path));
-
-        // Ensure compact JSON written by v3 rollback helper is accepted.
-        fs::write(&path, r#"{"shown":true}"#).unwrap();
-        assert!(is_beta_notice_shown_at(&path));
-
-        let _ = fs::remove_dir_all(&dir);
+    match config_transaction(|config| {
+        config.overlay.position_x = position_x;
+        config.overlay.position_y = position_y;
+        Ok(())
+    }) {
+        Ok((config, modified)) => apply_live_config(&config, modified),
+        Err(err) => eprintln!("failed to save overlay position: {err:#}"),
     }
 }

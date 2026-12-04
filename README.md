@@ -71,7 +71,7 @@
 
 - Start with Windows
 - Mute microphone on app launch
-- Auto-mute after keyboard and mouse inactivity
+- Auto-mute after keyboard, mouse, and gamepad inactivity
 - Optional unmute on activity
 - Optional sounds on auto-mute
 - Double-click tray icon to open Settings, or disable that delay for faster single-click muting

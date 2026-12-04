@@ -3,13 +3,15 @@ use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
-    color::{TRANSPARENT, gray, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     controls::{
         self, ButtonKind, RangeOptions, SelectOption, SelectOptions, TextInputEvent,
         TextInputOptions,
     },
     style,
+    theme::Tint,
 };
+use super::form::{self, SECTION_GAP, TILE_GAP, card_field, collapse_in_gap, field, percent_slider};
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
 
@@ -24,38 +26,6 @@ pub(crate) struct State {
     focus_pending: bool,
 }
 
-fn field(label: &'static str, control: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .min_w_0()
-        .flex_shrink_0()
-        .child(style::label(label))
-        .child(control)
-}
-fn panel(gap: f32, last: bool, cx: &App) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(gap))
-        .max_w(px(720.))
-        .when(!last, |d| {
-            d.pb(px(18.))
-                .border_b_1()
-                .border_color(style::palette(cx).border.hsla())
-        })
-}
-fn heading(label: &'static str) -> Div {
-    div()
-        .h(px(40.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(14.))
-        .child(style::h1(label))
-}
 fn slider(
     id: &'static str,
     label: &'static str,
@@ -67,34 +37,35 @@ fn slider(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
     change: impl Fn(&mut crate::OverlayConfig, f64) + 'static,
-) -> Stateful<Div> {
+) -> AnyElement {
     let value = value.clamp(min, max);
     let text = if step < 1. {
         format!("{value:.1}{suffix}")
     } else {
         format!("{value:.0}{suffix}")
     };
-    controls::range(
-        id,
-        value,
-        RangeOptions {
-            min,
-            max,
-            step,
-            label: label.into(),
-            value_label: text.into(),
-            icon: (id == "overlay-action-volume").then(|| "volume-loud-linear".into()),
-        },
-        window,
-        cx,
-        move |app, value, _, cx| app.update_config(cx, |c| change(&mut c.overlay, value)),
-    )
-    // controls.css sibling selectors tighten the computed range spacing.
-    .mt(px(match id {
-        "overlay-x" | "overlay-weight" => -6.,
-        "overlay-y" | "overlay-opacity" => -10.,
-        _ => 0.,
-    }))
+    // The action editor is a side panel: it keeps the wide bar. Pages get
+    // the card row.
+    let panel = id == "overlay-action-volume";
+    let options = RangeOptions {
+        min,
+        max,
+        step,
+        label: label.into(),
+        value_label: text.into(),
+        icon: panel.then(|| "volume-loud-linear".into()),
+    };
+    let on_change = move |app: &mut SettingsApp,
+                          value: f64,
+                          _: &mut Window,
+                          cx: &mut Context<SettingsApp>| {
+        app.update_config(cx, |c| change(&mut c.overlay, value))
+    };
+    if panel {
+        controls::range(id, value, options, window, cx, on_change).into_any_element()
+    } else {
+        controls::range_row(id, value, options, window, cx, on_change).into_any_element()
+    }
 }
 fn choose(
     id: &'static str,
@@ -105,20 +76,17 @@ fn choose(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
     change: impl Fn(&mut crate::OverlayConfig, String) + 'static,
-) -> Div {
-    field(
-        label,
-        controls::select(
-            id,
-            value,
-            options,
-            app,
-            window,
-            cx,
-            move |app, value, _, cx| {
-                app.update_config(cx, |c| change(&mut c.overlay, value.to_string()))
-            },
-        ),
+) -> Stateful<Div> {
+    controls::select(
+        id,
+        value,
+        options.row(label),
+        app,
+        window,
+        cx,
+        move |app, value, _, cx| {
+            app.update_config(cx, |c| change(&mut c.overlay, value.to_string()))
+        },
     )
 }
 fn options(values: &[(&str, &str, &str)]) -> SelectOptions {
@@ -129,58 +97,17 @@ fn options(values: &[(&str, &str, &str)]) -> SelectOptions {
             .collect(),
     )
 }
-/// Measure the unshrunk child, just as CSS grid's 0fr/1fr transition does.
-pub(super) fn collapse(
-    id: &'static str,
-    open: bool,
-    content: Div,
-    window: &mut Window,
-    cx: &mut Context<SettingsApp>,
-) -> Div {
-    let measured = window.use_keyed_state((ElementId::from(id), "measure"), cx, |_, _| 0f32);
-    let height = *measured.read(cx);
-    let inner = div()
-        .w_full()
-        .child(content.w_full().flex_shrink_0())
-        .on_children_prepainted(move |bounds, _, cx| {
-            if let Some(bounds) = bounds.first() {
-                let height = bounds.size.height.as_f32();
-                measured.update(cx, |old, cx| {
-                    if (*old - height).abs() > 0.5 {
-                        *old = height;
-                        cx.notify();
-                    }
-                });
-            }
-        });
-    if height == 0. {
-        return div()
-            .flex_shrink_0()
-            .when(!open, |d| d.h(px(0.)).overflow_hidden())
-            .child(inner);
-    }
-    let t = anim::tween(
-        window,
-        cx,
-        (ElementId::from(id), "reveal"),
-        open as u8 as f32,
-        anim::UI,
-    );
-    let animated_height = anim::tween(
-        window,
-        cx,
-        (ElementId::from(id), "height"),
-        if open { height } else { 0. },
-        anim::UI,
-    );
-    div()
-        .flex_shrink_0()
-        .h(px(animated_height))
-        .opacity(t)
-        .when(!open || (animated_height - height).abs() > 0.5, |d| {
-            d.overflow_hidden()
+
+/// Monitor options shared with the volume OSD. The OSD prepends "under cursor".
+pub(crate) fn display_options(displays: &[crate::OverlayDisplay]) -> Vec<SelectOption> {
+    displays
+        .iter()
+        .map(|display| {
+            SelectOption::new(display.id.clone(), display.label.clone())
+                .detail(display.detail.clone())
+                .icon("monitor-linear")
         })
-        .child(inner)
+        .collect()
 }
 
 pub(crate) fn render(
@@ -208,17 +135,7 @@ pub(crate) fn render(
         cx,
         |o, v| o.duration_secs = v,
     );
-    let displays = SelectOptions::new(
-        app.snapshot
-            .overlay_displays
-            .iter()
-            .map(|d| {
-                SelectOption::new(d.id.clone(), d.label.clone())
-                    .detail(d.detail.clone())
-                    .icon("monitor-linear")
-            })
-            .collect(),
-    );
+    let displays = SelectOptions::new(display_options(&app.snapshot.overlay_displays));
     let positioning = controls::toggle(
         "overlay-positioning",
         app.sections.overlay.positioning,
@@ -232,105 +149,124 @@ pub(crate) fn render(
             cx.notify();
         },
     );
+    let dim = form::governed_opacity("overlay-governed", o.enabled, window, cx);
+    let fade_on_hover = controls::toggle(
+        "overlay-fade-on-hover",
+        o.fade_on_hover,
+        window,
+        cx,
+        |app, v, _, cx| app.update_config(cx, |c| c.overlay.fade_on_hover = v),
+    );
+    let visibility = choose(
+        "overlay-visibility",
+        "Visibility",
+        o.visibility.clone(),
+        options(&[
+            ("Always", "Always visible", "widget-linear"),
+            ("WhenMuted", "Visible when muted", "mic-off"),
+            ("WhenUnmuted", "Visible when unmuted", "mic"),
+            ("WhenMicInUse", "Visible while mic is used", "record-bold"),
+            ("AfterToggle", "Show after toggle", "clock-circle-linear"),
+        ]),
+        app,
+        window,
+        cx,
+        |o, v| o.visibility = v,
+    );
+    let display = choose(
+        "overlay-display",
+        "Display",
+        o.display.clone(),
+        displays,
+        app,
+        window,
+        cx,
+        |o, v| o.display = v,
+    );
+    let position_x = percent_slider(
+        "overlay-x",
+        "Horizontal position",
+        o.position_x,
+        "%",
+        window,
+        cx,
+        |app, value, _, cx| {
+            app.update_config(cx, |config| config.overlay.position_x = value);
+        },
+    );
+    let position_y = percent_slider(
+        "overlay-y",
+        "Vertical position",
+        o.position_y,
+        "%",
+        window,
+        cx,
+        |app, value, _, cx| {
+            app.update_config(cx, |config| config.overlay.position_y = value);
+        },
+    );
     let overview = div()
         .flex()
         .flex_col()
-        .gap(px(18.))
+        .flex_shrink_0()
         .max_w(px(720.))
-        .child(heading("Overlay").mb(px(4.)).child(enable))
+        .child(form::page_title("Overlay", None))
+        .child(form::master_switch(
+            "overlay-master",
+            "monitor-bold",
+            "Show the microphone overlay",
+            o.enabled,
+            enable,
+            window,
+            cx,
+        ))
         .child(
-            panel(16., false, cx)
-                .child(choose(
-                    "overlay-visibility",
-                    "Visibility",
-                    o.visibility.clone(),
-                    options(&[
-                        ("Always", "Always visible", "widget-linear"),
-                        ("WhenMuted", "Visible when muted", "mic-off"),
-                        ("WhenUnmuted", "Visible when unmuted", "mic"),
-                        ("WhenMicInUse", "Visible while mic is used", "record-bold"),
-                        ("AfterToggle", "Show after toggle", "clock-circle-linear"),
-                    ]),
-                    app,
-                    window,
-                    cx,
-                    |o, v| o.visibility = v,
-                ))
-                .child(collapse(
-                    "overlay-duration-collapse",
-                    o.visibility == "AfterToggle",
-                    div().child(duration),
-                    window,
-                    cx,
-                ))
-                .child(choose(
-                    "overlay-display",
-                    "Display",
-                    o.display.clone(),
-                    displays,
-                    app,
-                    window,
-                    cx,
-                    |o, v| o.display = v,
-                ))
-                .child(slider(
-                    "overlay-x",
-                    "Horizontal position",
-                    o.position_x,
-                    0.,
-                    100.,
-                    1.,
-                    "%",
-                    window,
-                    cx,
-                    |o, v| o.position_x = v,
-                ))
-                .child(slider(
-                    "overlay-y",
-                    "Vertical position",
-                    o.position_y,
-                    0.,
-                    100.,
-                    1.,
-                    "%",
-                    window,
-                    cx,
-                    |o, v| o.position_y = v,
-                ))
-                .child(super::general::card_row(
-                    "Move overlay",
-                    Some("Shows the overlay until this is turned off."),
-                    positioning,
-                    true,
-                    cx,
-                )),
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(SECTION_GAP))
+                .mt(px(SECTION_GAP))
+                .opacity(dim)
+                .child(
+                    form::block()
+                        .child(form::section_heading("When to show", cx))
+                        .child(
+                            form::card(cx)
+                                .row(visibility)
+                                .reveal(
+                                    "overlay-duration-collapse",
+                                    o.visibility == "AfterToggle",
+                                    duration,
+                                    window,
+                                    cx,
+                                )
+                                .row(form::setting_row(
+                                    "Fade out on hover",
+                                    Some("Turns see-through while the pointer is over it. Not in Button mode."),
+                                    fade_on_hover,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    form::block()
+                        .child(form::section_heading("Position", cx))
+                        .child(
+                            form::card(cx)
+                                .row(display)
+                                .row(position_x)
+                                .row(position_y)
+                                .row(form::setting_row(
+                                    "Move overlay",
+                                    Some("Shows the overlay until this is turned off."),
+                                    positioning,
+                                    cx,
+                                )),
+                        ),
+                ),
         );
-    let theme_options = SelectOptions::new(
-        crate::gpui_overlay::theme::THEMES
-            .iter()
-            .map(|(id, label)| {
-                let (i, d) = match *id {
-                    "Windows" => ("microsoft-windows", "Native acrylic flyout"),
-                    "MaterialYou" => ("material-design", "Tonal colors from your accent"),
-                    "Cute" => ("heart-linear", "Pastel sticker"),
-                    "CuteSticker" => ("heart-linear", "Die-cut sticker, stick & peel motion"),
-                    "Neon" => ("bolt-linear", "Glowing tube sign"),
-                    "Brutalism" => ("box-linear", "Flat slab, hard shadow"),
-                    "Terminal" => ("monitor-linear", "Upward scan lines, blinking underscore"),
-                    "Blueprint" => ("tuning-2-linear", "Drafting grid, precise square frame"),
-                    "Cassette" => ("box-linear", "Tape label, bare mic, vintage cream"),
-                    "Arcade" => ("bolt-linear", "Pixel edge, violet cabinet, hard shadow"),
-                    "Paper" => ("box-linear", "Ruled note, red margin, ink lettering"),
-                    "Frosted" => ("sun-2-linear", "Icy translucent surface, glass highlights"),
-                    "Porcelain" => ("pallete-2-linear", "Blue ceramic medallion, double rim"),
-                    "Radar" => ("monitor-linear", "Instrument panel, pulsing signal rings"),
-                    _ => ("tuning-2-linear", "Your own style, icons and labels"),
-                };
-                SelectOption::new(*id, *label).icon(i).detail(d)
-            })
-            .collect(),
-    );
-    let mut variants = div().flex().gap(px(12.));
+    let mut variants = div().w_full().flex().gap(px(8.));
     for (value, label) in [
         ("MicIcon", "Icon"),
         ("IconText", "Icon + Text"),
@@ -340,50 +276,60 @@ pub(crate) fn render(
         if value == "Dot" && !custom {
             continue;
         }
-        let preview = match value {
-            "MicIcon" => svg()
+        // A miniature overlay: a dark chip showing the live state with the
+        // user's own unmuted label, so it reads as a picture, not as text.
+        let sample: SharedString = if o.unmuted_label.trim().is_empty() {
+            "On".into()
+        } else {
+            o.unmuted_label.clone().into()
+        };
+        let mic = || {
+            svg()
                 .path(icon("microphone-3-linear"))
-                .size(px(30.))
+                .size(px(16.))
+                .flex_shrink_0()
                 .text_color(p.success.hsla())
-                .into_any_element(),
-            "IconText" => div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
+        };
+        let text = |label: SharedString| {
+            div()
+                .min_w_0()
                 .text_size(px(12.))
-                .font_weight(FontWeight(750.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(700.))
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(p.success.hsla())
-                .child(
-                    svg()
-                        .path(icon("microphone-3-linear"))
-                        .size(px(20.))
-                        .text_color(p.success.hsla()),
-                )
-                .child("On")
-                .into_any_element(),
-            "Text" => div()
-                .text_size(px(15.))
-                .font_weight(FontWeight(800.))
-                .text_color(p.text.hsla())
-                .child("On")
-                .into_any_element(),
-            _ => div()
-                .size(px(22.))
-                .rounded_full()
-                .bg(p.success.hsla())
+                .child(label)
+        };
+        let chip = div()
+            .max_w_full()
+            .min_w_0()
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(8.))
+            .bg(p.neutral_bg.hsla());
+        let preview = match value {
+            "MicIcon" => chip.child(mic()).into_any_element(),
+            "IconText" => chip.child(mic()).child(text(sample.clone())).into_any_element(),
+            "Text" => chip.child(text(sample.clone())).into_any_element(),
+            _ => chip
+                .child(div().size(px(10.)).rounded_full().bg(p.success.hsla()))
                 .into_any_element(),
         };
-        variants = variants.child(tile(
+        variants = variants.child(form::choice_card(
             format!("overlay-variant-{value}").into(),
             label,
             o.variant == value || (value == "IconText" && !custom && o.variant == "Dot"),
             preview,
             window,
             cx,
-            move |app, _, cx| app.update_config(cx, |c| c.overlay.variant = value.to_string()),
+            move |app, cx| app.update_config(cx, |c| c.overlay.variant = value.to_string()),
         ));
     }
-    let mut labels = div().flex().flex_wrap().gap(px(14.)).mb(px(8.));
+    let mut labels = div().flex().flex_wrap().gap(px(14.));
     for (muted, label, value) in [
         (true, "Muted label", o.muted_label.clone()),
         (false, "Unmuted label", o.unmuted_label.clone()),
@@ -427,14 +373,8 @@ pub(crate) fn render(
                 .rounded(px(12.))
                 .border_1()
                 .border_color(lerp(TRANSPARENT, p.focus, focus).hsla())
-                .shadow(vec![BoxShadow {
-                    color: mix_pct(p.accent, 18., TRANSPARENT).opacity(focus).hsla(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                }])
-                .bg(lerp(p.surface_2, p.surface_3, hover).hsla())
+                .shadow(vec![controls::focus_halo(p, focus)])
+                .bg(lerp(p.surface_3, p.surface_hover, hover).hsla())
                 // The input sits in a `<label>` (global.css: 14px / 600).
                 .text_size(px(14.))
                 .font_weight(FontWeight(600.))
@@ -452,64 +392,25 @@ pub(crate) fn render(
                 .child(controls::track_pointer(shell, pointer)),
         );
     }
-    let expanded = app.sections.overlay.icons_expanded;
-    let extra = anim::tween(
+    let icons = form::mic_icon_picker(
+        "overlay-icon",
+        "overlay-icon-rest",
+        &o.icon_pair,
+        app.snapshot.muted.unwrap_or(true),
+        app.sections.overlay.icons_expanded,
         window,
         cx,
-        "overlay-extra-rotation",
-        expanded as u8 as f32,
-        anim::UI,
-    );
-    let mut primary = div().flex().justify_between();
-    for pair in crate::overlay_icons::featured_overlay_icon_pairs() {
-        primary = primary.child(mic_tile(pair, &o.icon_pair, app.snapshot.muted, window, cx));
-    }
-    primary = primary.child(tile(
-        "overlay-icon-expand".into(),
-        if expanded { "Collapse" } else { "Expand" },
-        false,
-        // `.overlay-icon-preview .solar-icon` (30px) outranks the 16px glyph rule.
-        svg()
-            .path(icon("alt-arrow-down-linear"))
-            .size(px(30.))
-            .text_color(p.muted.hsla())
-            .with_transformation(Transformation::rotate(radians(
-                std::f32::consts::PI * extra,
-            )))
-            .into_any_element(),
-        window,
-        cx,
-        |app, _, cx| {
+        |app, id, cx| app.update_config(cx, |c| c.overlay.icon_pair = id.to_string()),
+        |app, cx| {
             app.sections.overlay.icons_expanded = !app.sections.overlay.icons_expanded;
             cx.notify();
         },
-    ));
-    let mut extras = div().flex().flex_col().gap(px(10.)).pt(px(2.));
-    for pairs in crate::overlay_icons::extra_overlay_icon_pairs().chunks(6) {
-        extras = extras.child(
-            div().flex().justify_between().children(
-                pairs
-                    .iter()
-                    .map(|pair| mic_tile(pair, &o.icon_pair, app.snapshot.muted, window, cx)),
-            ),
-        );
-    }
-    let icons = field(
-        "Mic icons",
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(primary)
-            .child(collapse("overlay-extra-icons", expanded, extras, window, cx).mt(px(-2.))),
     );
     let mut fonts = app
         .snapshot
         .system_fonts
         .iter()
-        .map(|f| {
-            SelectOption::new(f.family.clone(), f.family.clone()).font_family(f.family.clone())
-        })
+        .map(|f| SelectOption::new(f.family.clone(), f.family.clone()))
         .collect::<Vec<_>>();
     if !o.text_font.is_empty()
         && !fonts
@@ -518,145 +419,126 @@ pub(crate) fn render(
     {
         fonts.insert(
             0,
-            SelectOption::new(o.text_font.clone(), o.text_font.clone())
-                .font_family(o.text_font.clone()),
+            SelectOption::new(o.text_font.clone(), o.text_font.clone()),
         );
     }
-    let mut font_options = SelectOptions::new(fonts);
+    // Hovering a font tries it on the live overlay; rendering every row in
+    // its own font froze the window with a few hundred installed families.
+    let mut font_options = SelectOptions::new(fonts).on_preview(|app, value, _, cx| {
+        app.update_config(cx, |c| c.overlay.text_font = value.to_string())
+    });
     font_options.searchable = true;
-    let font_content = div()
-        .flex()
-        .flex_wrap()
-        .items_end()
-        .gap(px(14.))
-        .pb(px(8.))
-        .child(
-            choose(
-                "overlay-font",
-                "Font",
-                o.text_font.clone(),
-                font_options,
-                app,
-                window,
-                cx,
-                |o, v| o.text_font = v,
-            )
-            .flex_basis(px(280.))
-            .flex_grow(1.),
-        )
-        .child(
-            div()
-                .flex_basis(px(220.))
-                .flex_grow(1.)
-                .min_w_0()
-                .child(slider(
-                    "overlay-weight",
-                    "Font weight",
-                    o.text_font_weight as f64,
-                    100.,
-                    900.,
-                    100.,
-                    "",
-                    window,
-                    cx,
-                    |o, v| o.text_font_weight = v as u16,
-                )),
-        );
+    let font = choose(
+        "overlay-font",
+        "Font",
+        o.text_font.clone(),
+        font_options,
+        app,
+        window,
+        cx,
+        |o, v| o.text_font = v,
+    );
+    let weight = slider(
+        "overlay-weight",
+        "Font weight",
+        o.text_font_weight as f64,
+        100.,
+        900.,
+        100.,
+        "",
+        window,
+        cx,
+        |o, v| o.text_font_weight = v as u16,
+    );
     let mut icon_style = options(&[
         ("Colored", "Colored", "pallete-2-linear"),
         ("Monochrome", "Monochrome", "ic-baseline-contrast"),
         ("SystemColor", "System color", "widget-linear"),
     ]);
     icon_style.disabled = !has_icon;
-    let text_reveal = anim::tween(
+    let icon_style = choose(
+        "overlay-icon-style",
+        "Icon style",
+        o.icon_style.clone(),
+        icon_style,
+        app,
         window,
         cx,
-        "overlay-font-margin",
-        has_text as u8 as f32,
-        anim::UI,
+        |o, v| o.icon_style = v,
     );
-    let radius_reveal = anim::tween(
+    let background = choose(
+        "overlay-background",
+        "Background",
+        o.background_style.clone(),
+        options(&[
+            ("Dark", "Dark", "moon-linear"),
+            ("Light", "Light", "sun-2-linear"),
+        ]),
+        app,
         window,
         cx,
-        "overlay-radius-margin",
-        crate::gpui_overlay::theme::supports_corner_radius(&o.theme) as u8 as f32,
-        anim::UI,
+        |o, v| o.background_style = v,
+    );
+    let border = form::setting_row(
+        "Show border",
+        None,
+        controls::toggle("overlay-border", o.show_border, window, cx, |app, v, _, cx| {
+            app.update_config(cx, |c| c.overlay.show_border = v)
+        }),
+        cx,
+    );
+    let background_opacity = slider(
+        "overlay-bg-opacity",
+        "Background opacity",
+        o.background_opacity as f64,
+        0.,
+        100.,
+        5.,
+        "%",
+        window,
+        cx,
+        |o, v| o.background_opacity = v as u8,
+    );
+    let opacity = slider(
+        "overlay-opacity",
+        "Opacity",
+        o.content_opacity as f64,
+        20.,
+        100.,
+        5.,
+        "%",
+        window,
+        cx,
+        |o, v| o.content_opacity = v as u8,
+    );
+    // The Custom theme's knobs open as more rows of the Appearance card. The
+    // font rows exist only while the overlay has text; their rules fold away
+    // with them.
+    let font_rows = form::collapse(
+        "overlay-font-collapse",
+        has_text,
+        div()
+            .child(style::divider(cx))
+            .child(font)
+            .child(style::divider(cx))
+            .child(weight),
+        window,
+        cx,
     );
     let custom_content = div()
         .flex()
         .flex_col()
-        .gap(px(18.))
-        .child(
-            collapse("overlay-font-collapse", has_text, font_content, window, cx)
-                .mt(px(-18. * (1. - text_reveal))),
-        )
-        .child(
-            div()
-                .flex()
-                .gap(px(14.))
-                .child(
-                    choose(
-                        "overlay-icon-style",
-                        "Icon style",
-                        o.icon_style.clone(),
-                        icon_style,
-                        app,
-                        window,
-                        cx,
-                        |o, v| o.icon_style = v,
-                    )
-                    .flex_1(),
-                )
-                .child(
-                    choose(
-                        "overlay-background",
-                        "Background",
-                        o.background_style.clone(),
-                        options(&[
-                            ("Dark", "Dark", "moon-linear"),
-                            ("Light", "Light", "sun-2-linear"),
-                        ]),
-                        app,
-                        window,
-                        cx,
-                        |o, v| o.background_style = v,
-                    )
-                    .flex_1(),
-                ),
-        )
-        .child(slider(
-            "overlay-bg-opacity",
-            "Background opacity",
-            o.background_opacity as f64,
-            0.,
-            100.,
-            5.,
-            "%",
-            window,
-            cx,
-            |o, v| o.background_opacity = v as u8,
-        ))
-        .child(controls::checkbox(
-            "overlay-border",
-            o.show_border,
-            false,
-            "Show border",
-            window,
-            cx,
-            |app, v, _, cx| app.update_config(cx, |c| c.overlay.show_border = v),
-        ))
-        .child(slider(
-            "overlay-opacity",
-            "Opacity",
-            o.content_opacity as f64,
-            20.,
-            100.,
-            5.,
-            "%",
-            window,
-            cx,
-            |o, v| o.content_opacity = v as u8,
-        ));
+        .w_full()
+        .child(icon_style)
+        .child(style::divider(cx))
+        .child(background)
+        .child(font_rows)
+        .child(style::divider(cx))
+        .child(background_opacity)
+        .child(style::divider(cx))
+        .child(border)
+        .child(style::divider(cx))
+        .child(opacity);
     let radius = slider(
         "overlay-radius",
         "Border radius",
@@ -671,62 +553,42 @@ pub(crate) fn render(
             o.corner_radii.insert(o.theme.clone(), v as u8);
         },
     );
-    let appearance = panel(18., false, cx)
-        .mt(px(18.))
-        .child(heading("Appearance"))
-        .child(choose(
-            "overlay-theme",
-            "Theme",
-            o.theme.clone(),
-            theme_options,
-            app,
-            window,
-            cx,
-            |o, v| {
-                o.icon_pair = crate::gpui_overlay::theme::default_icon_pair(&v).to_string();
-                o.theme = v;
-            },
-        ))
-        .child(field("Overlay style", variants))
-        .child(labels)
-        .child(icons)
-        .child(collapse(
-            "overlay-custom-collapse",
-            custom,
-            custom_content,
-            window,
-            cx,
-        ))
+    let appearance = form::block()
+        .mt(px(SECTION_GAP))
+        .opacity(dim)
+        .child(form::section_heading("Appearance", cx))
         .child(
-            collapse(
-                "overlay-radius-collapse",
-                crate::gpui_overlay::theme::supports_corner_radius(&o.theme),
-                div().child(radius),
-                window,
-                cx,
-            )
-            .mt(px(-18. * (1. - radius_reveal))),
-        )
-        .child(
-            slider(
-                "overlay-scale",
-                "Size scale",
-                o.scale as f64,
-                10.,
-                400.,
-                5.,
-                "%",
-                window,
-                cx,
-                |o, v| o.scale = v as u32,
-            )
-            .mt(px(
-                if crate::gpui_overlay::theme::supports_corner_radius(&o.theme) {
-                    -10.
-                } else {
-                    0.
-                },
-            )),
+            form::card(cx)
+                .row(super::themes::theme_link(
+                    "overlay-theme",
+                    super::themes::Target::Microphone,
+                    &o.theme,
+                    window,
+                    cx,
+                ))
+                .row(card_field("Overlay style", variants))
+                .row(form::row_box().child(labels))
+                .row(form::row_box().child(icons))
+                .reveal("overlay-custom-collapse", custom, custom_content, window, cx)
+                .reveal(
+                    "overlay-radius-collapse",
+                    crate::gpui_overlay::theme::supports_corner_radius(&o.theme),
+                    radius,
+                    window,
+                    cx,
+                )
+                .row(slider(
+                    "overlay-scale",
+                    "Size scale",
+                    o.scale as f64,
+                    10.,
+                    400.,
+                    5.,
+                    "%",
+                    window,
+                    cx,
+                    |o, v| o.scale = v as u32,
+                )),
         );
     let behaviour = behaviour(app, window, cx);
     // Exactly one block for each SettingsTab::Overlay section, in sidebar order.
@@ -735,115 +597,6 @@ pub(crate) fn render(
         appearance.into_any_element(),
         behaviour.into_any_element(),
     ]
-}
-
-fn tile(
-    id: SharedString,
-    label: &'static str,
-    selected: bool,
-    preview: AnyElement,
-    window: &mut Window,
-    cx: &mut Context<SettingsApp>,
-    click: impl Fn(&mut SettingsApp, &mut Window, &mut Context<SettingsApp>) + 'static,
-) -> Stateful<Div> {
-    let p = style::palette(cx);
-    let (pointer, hover, _) = controls::hover_tween(id.clone(), window, cx);
-    let active = anim::tween(
-        window,
-        cx,
-        (ElementId::from(id.clone()), "selected"),
-        selected as u8 as f32,
-        anim::UI,
-    );
-    let focus = window
-        .use_keyed_state((ElementId::from(id.clone()), "focus"), cx, |_, cx| {
-            cx.focus_handle()
-        })
-        .read(cx)
-        .clone();
-    let click = std::rc::Rc::new(click);
-    let key_click = click.clone();
-    controls::track_pointer(
-        div()
-            .id(id)
-            .track_focus(&focus)
-            .tab_index(0)
-            .focus_visible(move |s| controls::focus_outline(s, p.focus.hsla()))
-            .w(px(56.))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(5.))
-            .text_size(px(11.))
-            .line_height(relative(1.5))
-            .text_color(lerp(p.muted, p.text, hover.max(active)).hsla())
-            .relative()
-            .top(px(-2. * hover.max(active)))
-            .cursor_pointer()
-            .child(
-                div()
-                    .size(px(56.))
-                    .flex_shrink_0()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(lerp(TRANSPARENT, p.accent, active).hsla())
-                    .bg(p.surface_2.hsla())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .shadow(vec![BoxShadow {
-                        color: p.shadow_faint.opacity(active).hsla(),
-                        offset: point(px(0.), px(10.)),
-                        blur_radius: px(18.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .child(preview),
-            )
-            // Labels wider than the 56px tile overflow centered, as in CSS.
-            .child(div().whitespace_nowrap().child(label)),
-        pointer,
-    )
-    .tooltip(move |_, cx| controls::tooltip(label, cx))
-    .on_key_down(cx.listener(move |app, e: &KeyDownEvent, w, cx| {
-        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-            key_click(app, w, cx);
-            cx.stop_propagation();
-        }
-    }))
-    .on_click(cx.listener(move |app, _, w, cx| click(app, w, cx)))
-}
-fn mic_tile(
-    pair: &crate::overlay_icons::OverlayIconPair,
-    selected: &str,
-    muted: bool,
-    window: &mut Window,
-    cx: &mut Context<SettingsApp>,
-) -> Stateful<Div> {
-    let p = style::palette(cx);
-    let id = pair.id;
-    let asset = if muted {
-        pair.muted_asset
-    } else {
-        pair.unmuted_asset
-    };
-    tile(
-        format!("overlay-icon-{id}").into(),
-        pair.label,
-        selected == id,
-        svg()
-            .path(SharedString::from(
-                asset.trim_start_matches("/assets/").to_string(),
-            ))
-            .size(px(30.))
-            .text_color(if muted { p.danger } else { p.success }.hsla())
-            .into_any_element(),
-        window,
-        cx,
-        move |app, _, cx| app.update_config(cx, |c| c.overlay.icon_pair = id.to_string()),
-    )
 }
 
 // Binding semantics mirror the original Overlay action editor.
@@ -1052,12 +805,16 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
         crate::HotkeyAction::HoldToToggle,
         crate::HotkeyAction::SetDefaultOutputDevice,
         crate::HotkeyAction::ToggleDefaultOutputDevice,
+        crate::HotkeyAction::NextOutputDevice,
+        crate::HotkeyAction::PreviousOutputDevice,
         crate::HotkeyAction::SetDefaultInputDevice,
         crate::HotkeyAction::ToggleDefaultInputDevice,
         crate::HotkeyAction::IncreaseVolume,
         crate::HotkeyAction::DecreaseVolume,
         crate::HotkeyAction::SetVolume,
+        crate::HotkeyAction::ToggleOutputMute,
         crate::HotkeyAction::OpenSettings,
+        crate::HotkeyAction::OpenDevices,
     ];
 
     ORDERED_ACTIONS
@@ -1089,6 +846,12 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
                 crate::HotkeyAction::ToggleDefaultOutputDevice => {
                     option.group("Devices").icon("volume-loud-linear")
                 }
+                crate::HotkeyAction::NextOutputDevice => {
+                    option.group("Devices").icon("volume-loud-linear")
+                }
+                crate::HotkeyAction::PreviousOutputDevice => {
+                    option.group("Devices").icon("volume-loud-linear")
+                }
                 crate::HotkeyAction::SetVolume => option.group("Volume").icon("volume-loud-linear"),
                 crate::HotkeyAction::IncreaseVolume => {
                     option.group("Volume").icon("volume-loud-linear")
@@ -1096,7 +859,13 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
                 crate::HotkeyAction::DecreaseVolume => {
                     option.group("Volume").icon("volume-loud-linear")
                 }
+                crate::HotkeyAction::ToggleOutputMute => {
+                    option.group("Volume").icon("volume-loud-linear")
+                }
                 crate::HotkeyAction::OpenSettings => option.group("System").icon("settings-linear"),
+                crate::HotkeyAction::OpenDevices => {
+                    option.group("System").icon("headphones-round-sound-linear")
+                }
             }
         })
         .collect()
@@ -1308,29 +1077,19 @@ fn close_picker(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
 fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<SettingsApp>) -> Div {
     let o = app.snapshot.config.overlay.clone();
     let p = app.palette;
-    let pass = anim::tween(
-        window,
-        cx,
-        "overlay-pass-through",
-        (o.behaviour == "PassThrough") as u8 as f32,
-        anim::UI,
-    );
-    let mut rows = div().flex().flex_col().gap(px(10.));
+    let pass_through = o.behaviour == "PassThrough";
+    let dim = form::governed_opacity("overlay-governed", o.enabled, window, cx);
+    let mut rows = form::card(cx);
     let entries = overlay_action_entries(&o);
+    let action_count = entries.len();
     if entries.is_empty() {
-        rows = rows.child(
+        rows = rows.row(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(12.))
-                .py(px(32.))
-                .border_1()
-                .border_dashed()
-                .border_color(p.border.hsla())
-                .rounded(px(12.))
-                .bg(lerp(TRANSPARENT, mix_pct(gray(0., 100.), 22., p.surface_2), pass).hsla())
-                .opacity(1. - 0.42 * pass)
+                .py(px(28.))
                 .child(
                     svg()
                         .path(icon("widget-linear"))
@@ -1403,22 +1162,15 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
                 }),
             );
         }
-        rows = rows.child(controls::track_pointer(
+        rows = rows.row(controls::track_pointer(
             div()
                 .id(SharedString::from(format!("overlay-action-{}", slot.id())))
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .px(px(20.))
-                .py(px(16.))
-                .rounded(px(12.))
-                .bg(lerp(
-                    p.surface_2,
-                    mix_pct(gray(0., 100.), 22. - 6. * hover, p.surface_2),
-                    pass,
-                )
-                .hsla())
-                .opacity(1. - 0.42 * pass)
+                .h(px(form::ROW_HEIGHT))
+                .pl(px(form::ROW_PAD))
+                .pr(px(8.))
                 .child(
                     div()
                         .flex_1()
@@ -1426,24 +1178,12 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(
-                            style::h3(action.label())
-                                .text_size(px(15.))
-                                .text_color(
-                                    lerp(p.text, mix_pct(p.muted, 68., gray(0., 100.)), pass)
-                                        .hsla(),
-                                )
-                                .font_weight(FontWeight(600.))
-                                .text_ellipsis(),
-                        )
+                        .child(style::label(action.label()).text_ellipsis())
                         .when(action.needs_target(), |d| {
                             d.child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(
-                                        lerp(p.muted, mix_pct(p.muted, 68., gray(0., 100.)), pass)
-                                            .hsla(),
-                                    )
+                                    .text_color(p.muted.hsla())
                                     .text_ellipsis()
                                     .child(target),
                             )
@@ -1454,24 +1194,15 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
                         .min_w(px(132.))
                         .text_size(px(13.))
                         .font_weight(FontWeight(650.))
-                        .text_color(
-                            lerp(p.muted, mix_pct(p.muted, 68., gray(0., 100.)), pass).hsla(),
-                        )
+                        .text_color(p.muted.hsla())
                         .child(slot.label()),
                 )
                 .child(actions),
             pointer,
         ));
     }
-    let rows = collapse("overlay-action-list", true, rows, window, cx);
-    // `.secondary` button; in pass-through mode `.overlay-behaviour.pass-through
-    // .overlay-add-action-button` darkens the fill, label and icon and fades it.
     let (add_pointer, add_hover, _) = controls::hover_tween("overlay-add-action", window, cx);
-    let add_bg = lerp(
-        lerp(p.surface_2, p.surface_hover, add_hover),
-        mix_pct(gray(0., 100.), 22. - 6. * add_hover, p.surface_2),
-        pass,
-    );
+    let add_bg = lerp(p.surface_2, p.surface_hover, add_hover);
     let add = controls::track_pointer(
         div()
             .id("overlay-add-action")
@@ -1487,22 +1218,19 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
             .bg(add_bg.hsla())
             .text_size(px(14.))
             .font_weight(FontWeight(500.))
-            .text_color(lerp(p.text, mix_pct(p.muted, 72., gray(0., 100.)), pass).hsla())
-            .opacity(1. - 0.42 * pass)
-            .when(pass == 0., |d| {
-                d.shadow(vec![BoxShadow {
-                    color: p.shadow_soft.hsla(),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(1.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-            })
+            .text_color(p.text.hsla())
+            .shadow(vec![BoxShadow {
+                color: p.shadow_soft.hsla(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .child(
                 svg()
                     .path(icon("plus-linear"))
                     .size(px(17.))
-                    .text_color(lerp(p.text, mix_pct(p.muted, 68., gray(0., 100.)), pass).hsla()),
+                    .text_color(p.text.hsla()),
             )
             .child("Add action"),
         add_pointer,
@@ -1511,26 +1239,83 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
         let slot = first_empty_overlay_action_slot(&app.snapshot.config.overlay);
         open_editor(app, slot, cx);
     }));
-    panel(16., true, cx)
-        .mt(px(18.))
-        .child(heading("Behaviour"))
-        .child(field(
-            "Click mode",
-            controls::segmented_toggle(
-                "overlay-click-mode",
-                o.behaviour.clone(),
-                vec![
-                    controls::SegmentedToggleOption::new("PassThrough", "Pass-through")
-                        .icon("widget-linear"),
-                    controls::SegmentedToggleOption::new("Button", "Button").icon("record-bold"),
-                ],
-                window,
-                cx,
-                |app, v, _, cx| app.update_config(cx, |c| c.overlay.behaviour = v.to_string()),
-            ),
-        ))
+    // Click actions do nothing while clicks pass through, so the list folds
+    // away and one line says why. The actions themselves are kept.
+    let hint_text = match action_count {
+        0 => "Clicks go through the overlay to the window underneath.".to_string(),
+        1 => "Clicks go through the overlay to the window underneath. 1 click action is kept and comes back when you switch to Button.".to_string(),
+        count => format!(
+            "Clicks go through the overlay to the window underneath. {count} click actions are kept and come back when you switch to Button."
+        ),
+    };
+    let hint = div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .px(px(form::ROW_PAD))
+        .child(
+            svg()
+                .path(icon("info-circle-linear"))
+                .size(px(16.))
+                .mt(px(1.))
+                .flex_shrink_0()
+                .text_color(p.faint.hsla()),
+        )
+        .child(
+            style::desc(hint_text, cx)
+                .line_height(relative(1.45))
+                .flex_1()
+                .min_w_0(),
+        );
+    let actions = div()
+        .flex()
+        .flex_col()
+        .gap(px(TILE_GAP))
         .child(rows)
-        .child(div().flex().child(add))
+        .child(div().flex().child(add));
+    form::block()
+        .mt(px(SECTION_GAP))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(TILE_GAP))
+                .opacity(dim)
+                .child(form::section_heading("Clicks on the overlay", cx))
+                .child(
+                    form::group()
+                        .child(controls::segmented_toggle(
+                            "overlay-click-mode",
+                            o.behaviour.clone(),
+                            vec![
+                                controls::SegmentedToggleOption::new("PassThrough", "Pass-through"),
+                                controls::SegmentedToggleOption::new("Button", "Button"),
+                            ],
+                            window,
+                            cx,
+                            |app, v, _, cx| {
+                                app.update_config(cx, |c| c.overlay.behaviour = v.to_string())
+                            },
+                        ))
+                        .child(collapse_in_gap(
+                            "overlay-pass-hint",
+                            pass_through,
+                            TILE_GAP + 2.,
+                            hint,
+                            window,
+                            cx,
+                        ))
+                        .child(collapse_in_gap(
+                            "overlay-action-list",
+                            !pass_through,
+                            TILE_GAP,
+                            actions,
+                            window,
+                            cx,
+                        )),
+                ),
+        )
         .children(editor(app, window, cx))
 }
 fn editor(
@@ -1815,7 +1600,7 @@ fn editor(
         .h(viewport.height)
         .flex()
         .justify_end()
-        .bg(gray(0., 60. * scrim).hsla())
+        .bg(p.scrim.opacity(scrim).hsla())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|app, _, _, cx| close_editor(app, cx)))
         .child(panel);
@@ -1919,10 +1704,14 @@ fn picker(
                             .rounded(px(12.))
                             .border_1()
                             .border_color(TRANSPARENT.hsla())
-                            .bg(mix_pct(
-                                p.accent,
-                                6. + 14. * h + (24. - 14. * h) * active,
-                                p.surface_2,
+                            .bg(lerp(
+                                lerp(p.surface_2, p.surface_hover, h),
+                                lerp(
+                                    p.tint(p.accent, Tint::Selected, p.surface_2),
+                                    p.tint(p.accent, Tint::SelectedHover, p.surface_2),
+                                    h,
+                                ),
+                                active,
                             )
                             .hsla())
                             .relative()
@@ -2002,7 +1791,8 @@ fn picker(
             .h(viewport.height)
             .flex()
             .justify_end()
-            .bg(gray(0., 34. * t).hsla())
+            // Second layer over the editor's scrim, so it only dims a little.
+            .bg(p.scrim.opacity(0.56 * t).hsla())
             .on_click(cx.listener(|app, _, _, cx| close_picker(app, cx)))
             .child(
                 div()
