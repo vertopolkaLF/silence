@@ -13,7 +13,8 @@ fn add_tray_icon(hwnd: HWND) -> Result<()> {
         let state = STATE.lock().unwrap();
         (state.tray_icon.clone(), state.muted, state.mic_in_use)
     };
-    let icon = load_tray_icon(&config, muted, mic_in_use)
+    let icon = muted
+        .and_then(|muted| load_tray_icon(&config, muted, mic_in_use))
         .or_else(load_app_icon)
         .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() });
     let icon = icon.context("load tray icon")?;
@@ -57,7 +58,10 @@ fn refresh_tray_icon() {
             state.tray_icon.clone(),
         )
     };
-    let Some(icon) = load_tray_icon(&config, muted, mic_in_use).or_else(load_app_icon) else {
+    let Some(icon) = muted
+        .and_then(|muted| load_tray_icon(&config, muted, mic_in_use))
+        .or_else(load_app_icon)
+    else {
         refresh_tray_tip();
         return;
     };
@@ -535,10 +539,10 @@ fn refresh_tray_tip() {
         .find(|hotkey| hotkey.action == HotkeyAction::ToggleMute)
         .map(|hotkey| hotkey.shortcut.display())
         .unwrap_or_else(|| "no hotkey".to_string());
-    let tip = if state.muted {
-        format!("silence!: microphone muted ({primary_shortcut})")
-    } else {
-        format!("silence!: microphone on ({primary_shortcut})")
+    let tip = match state.muted {
+        Some(true) => format!("silence!: microphone muted ({primary_shortcut})"),
+        Some(false) => format!("silence!: microphone on ({primary_shortcut})"),
+        None => "silence!: indicator microphone unavailable".to_string(),
     };
     drop(state);
     write_packed_wide_buf(std::ptr::addr_of_mut!(nid.szTip), &tip);
@@ -781,7 +785,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_VOLUME_WHEEL => {
-            handle_volume_wheel_message();
+            handle_volume_wheel_message(wparam.0 as i16);
             LRESULT(0)
         }
         WM_VOLUME_MEDIA_KEY => {

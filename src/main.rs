@@ -72,7 +72,7 @@ use windows::{
                 HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
                 RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
             },
-            SystemInformation::GetTickCount,
+            SystemInformation::GetTickCount64,
             Threading::{
                 CreateMutexW, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetThreadPriority,
                 THREAD_PRIORITY_HIGHEST, PROCESS_NAME_FORMAT,

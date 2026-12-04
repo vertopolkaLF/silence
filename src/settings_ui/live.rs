@@ -4,6 +4,7 @@
 //! (`settings_window_proc`) and are forwarded here:
 //! - `WM_AUDIO_MUTE_STATE_CHANGED` / `WM_AUDIO_ENDPOINT_CHANGED` from the same
 //!   COM audio callbacks the tray uses, registered for this window;
+//! - `WM_DEVICE_PROPERTIES_CHANGED` / `WM_OUTPUT_VOLUME_CHANGED` for device levels;
 //! - `WM_CONFIG_CHANGED` posted by the tray after it saves `config.json`;
 //! - `WM_DISPLAYCHANGE` for the overlay display list.
 //!
@@ -17,6 +18,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveEvent {
     MuteChanged,
+    DevicePropertiesChanged,
     EndpointsChanged,
     ConfigChanged,
     DisplaysChanged,
@@ -100,15 +102,20 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                 if events.iter().any(|event| {
                     matches!(event, LiveEvent::MuteChanged | LiveEvent::EndpointsChanged)
                 }) {
-                    let muted =
-                        super::snapshot_mute(&app.snapshot.config).unwrap_or(app.snapshot.muted);
+                    let muted = super::snapshot_mute(&app.snapshot.config);
                     if muted != app.snapshot.muted {
                         app.snapshot.muted = muted;
                         cx.notify();
                     }
-                    if app.sections.devices.refresh_open_properties() {
-                        cx.notify();
-                    }
+                }
+                if events.iter().any(|event| {
+                    matches!(
+                        event,
+                        LiveEvent::DevicePropertiesChanged | LiveEvent::EndpointsChanged
+                    )
+                }) && app.sections.devices.refresh_open_properties()
+                {
+                    cx.notify();
                 }
                 if events.contains(&LiveEvent::ConfigChanged) {
                     app.reload_config(cx);

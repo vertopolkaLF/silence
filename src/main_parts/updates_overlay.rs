@@ -185,24 +185,24 @@ fn apply_overlay_visibility() {
 
     if let Some(failure) = failure {
         let warning = mute_failure_overlay(&overlay, failure.label);
-        native_overlay::update(muted, &warning);
+        native_overlay::update(muted.unwrap_or(true), &warning);
         native_overlay::show();
         sync_overlay_drag_timer(hwnd, &warning);
         return;
     }
 
     if native_overlay::is_positioning() {
-        native_overlay::update(muted, &overlay);
+        native_overlay::update(muted.unwrap_or(true), &overlay);
         native_overlay::show();
         sync_overlay_drag_timer(hwnd, &overlay);
         return;
     }
 
-    if !overlay.enabled {
+    let Some(muted) = muted.filter(|_| overlay.enabled) else {
         native_overlay::hide();
         sync_overlay_drag_timer(hwnd, &overlay);
         return;
-    }
+    };
 
     let should_show = match overlay.visibility.as_str() {
         "Always" => true,

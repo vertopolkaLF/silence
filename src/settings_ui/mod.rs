@@ -43,12 +43,12 @@ pub(crate) struct SettingsSnapshot {
     pub mic_using_apps: Vec<crate::MicUsingApp>,
     pub overlay_displays: Vec<crate::OverlayDisplay>,
     pub system_fonts: Vec<crate::SystemFont>,
-    pub muted: bool,
+    pub muted: Option<bool>,
 }
 
-fn snapshot_mute(config: &crate::Config) -> Result<bool> {
+fn snapshot_mute(config: &crate::Config) -> Option<bool> {
     let device = crate::indicator_device_id(&config.advanced.indicator_device, &config.hotkeys);
-    crate::mic_mute_state(device.as_deref())
+    crate::mic_mute_state(device.as_deref()).ok()
 }
 
 impl SettingsSnapshot {
@@ -74,7 +74,7 @@ impl SettingsSnapshot {
             mic_using_apps: crate::current_mic_using_apps(),
             overlay_displays: crate::overlay_displays(),
             system_fonts: crate::system_fonts(),
-            muted: snapshot_mute(&config).unwrap_or(false),
+            muted: snapshot_mute(&config),
             config,
         }
     }
@@ -187,7 +187,7 @@ impl SettingsApp {
         self.config_error = None;
         crate::apply_live_config(&config, modified);
         crate::rebind_settings_audio_notifications();
-        self.snapshot.muted = snapshot_mute(&config).unwrap_or(self.snapshot.muted);
+        self.snapshot.muted = snapshot_mute(&config);
         let mica = crate::effective_settings_mica_enabled(&config);
         let devices_filter_changed = config.advanced.show_disabled_devices
             != self.snapshot.config.advanced.show_disabled_devices
@@ -212,7 +212,7 @@ impl SettingsApp {
             if self.snapshot.config != config {
                 crate::apply_live_config(&config, modified);
                 crate::rebind_settings_audio_notifications();
-                self.snapshot.muted = snapshot_mute(&config).unwrap_or(self.snapshot.muted);
+                self.snapshot.muted = snapshot_mute(&config);
                 let devices_filter_changed = config.advanced.show_disabled_devices
                     != self.snapshot.config.advanced.show_disabled_devices
                     || config.advanced.show_disconnected_devices

@@ -14,10 +14,11 @@ fn report_mute_failure(requested: Option<bool>, err: &anyhow::Error) {
     if hwnd.0.is_null() {
         return;
     }
-    let action = match requested {
-        Some(true) => 1,
-        Some(false) => 0,
-        None => 2,
+    let action = match (err.is::<PartialCaptureMute>(), requested) {
+        (true, _) => 3,
+        (false, Some(true)) => 1,
+        (false, Some(false)) => 0,
+        (false, None) => 2,
     };
     let sequence = MUTE_OPERATION_SEQUENCE
         .fetch_add(1, Ordering::Relaxed)
@@ -35,6 +36,7 @@ fn show_mute_failure_notice(action: usize, sequence: isize) {
     let label = match action {
         1 => "Couldn't mute microphone",
         0 => "Couldn't unmute microphone",
+        3 => "Couldn't change mute on every microphone",
         _ => "Couldn't change microphone mute",
     };
     let now = Instant::now();

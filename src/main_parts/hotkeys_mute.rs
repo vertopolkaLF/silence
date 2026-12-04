@@ -30,7 +30,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     // The settings recorder pauses hotkeys (`hotkeys_paused`) and the welcome
     // flow has not finished yet. Both must still receive volume keys, so do
     // not swallow here.
-    let blocked = hotkeys_blocked(&STATE.lock().unwrap());
+    let (blocked, modifiers) = {
+        let mut state = STATE.lock().unwrap();
+        if is_down {
+            update_modifier_state(&mut state.modifiers, vk, true);
+        }
+        (hotkeys_blocked(&state), state.modifiers)
+    };
     if blocked && !is_up {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -39,15 +45,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if is_down {
         let mut actions = Vec::new();
         let mut suppress_key = false;
-        let modifiers;
-        {
-            let mut state = STATE.lock().unwrap();
-            update_modifier_state(&mut state.modifiers, vk, true);
-            modifiers = state.modifiers;
-        }
         record_mouse_shortcut_with_modifiers(modifiers);
         {
             let mut state = STATE.lock().unwrap();
+            if hotkeys_blocked(&state) {
+                drop(state);
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
             let matching_hotkeys: Vec<HotkeyBinding> = state
                 .hotkeys
                 .iter()
@@ -704,8 +708,7 @@ fn toggle_mute_target(device_id: Option<&str>) {
     match set_mute_to_inverse(device_id) {
         Ok(target_muted) => {
             play_mute_sound(target_muted);
-            let global_muted = indicator_mute_state().unwrap_or(target_muted);
-            set_global_mute_state(global_muted, true);
+            set_global_mute_state(indicator_mute_state().ok(), true);
         }
         Err(err) => eprintln!("failed to toggle microphone mute: {err:?}"),
     }
@@ -718,8 +721,7 @@ fn set_mute_target(device_id: Option<&str>, muted: bool) {
     match set_mute(device_id, muted) {
         Ok(target_muted) => {
             play_mute_sound(target_muted);
-            let global_muted = indicator_mute_state().unwrap_or(target_muted);
-            set_global_mute_state(global_muted, true);
+            set_global_mute_state(indicator_mute_state().ok(), true);
         }
         Err(err) => eprintln!("failed to set microphone mute: {err:?}"),
     }
@@ -806,7 +808,7 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
             }
         }
         Err(err) => {
-            publish_hold_mute_state(muted.unwrap_or_else(|| STATE.lock().unwrap().muted), false);
+            set_global_mute_state(indicator_mute_state().ok(), false);
             report_mute_failure(muted, &err);
         }
     }
@@ -887,15 +889,17 @@ fn publish_hold_mute_state(muted: bool, changed: bool) {
     if changed {
         play_hold_to_mute_sound(muted);
     }
-    let global_muted = indicator_mute_state().unwrap_or(muted);
-    set_global_mute_state(global_muted, false);
+    set_global_mute_state(indicator_mute_state().ok(), false);
 }
 
-fn set_global_mute_state(muted: bool, trigger_overlay: bool) {
+fn set_global_mute_state(muted: Option<bool>, trigger_overlay: bool) {
     let changed = {
         let mut state = STATE.lock().unwrap();
         let changed = state.muted != muted;
         state.muted = muted;
+        if muted.is_none() {
+            state.overlay_visible_until = None;
+        }
         changed
     };
 
@@ -903,7 +907,8 @@ fn set_global_mute_state(muted: bool, trigger_overlay: bool) {
         refresh_tray_icon();
     }
     let overlay = STATE.lock().unwrap().overlay.clone();
-    if trigger_overlay && overlay.enabled && overlay.visibility == "AfterToggle" {
+    if trigger_overlay && muted.is_some() && overlay.enabled && overlay.visibility == "AfterToggle"
+    {
         let millis = (overlay.duration_secs.clamp(0.1, 10.0) * 1000.0) as u32;
         show_overlay_temporarily(millis);
     } else {

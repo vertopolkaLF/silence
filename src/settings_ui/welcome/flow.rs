@@ -1705,10 +1705,12 @@ fn mute_row(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Setting
         window,
         cx,
         "welcome-done-muted",
-        muted as u8 as f32,
+        muted.unwrap_or(false) as u8 as f32,
         STEP_FADE,
     );
-    let ink = lerp(palette.success, palette.danger, state);
+    let ink = muted.map_or(palette.muted, |_| {
+        lerp(palette.success, palette.danger, state)
+    });
     let chip = div()
         .w(px(112.))
         .h(px(28.))
@@ -1724,12 +1726,20 @@ fn mute_row(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Setting
         .text_color(ink.hsla())
         .child(
             svg()
-                .path(icon(if muted { "mic-off" } else { "mic" }))
+                .path(icon(if muted == Some(false) {
+                    "mic"
+                } else {
+                    "mic-off"
+                }))
                 .size(px(14.))
                 .flex_shrink_0()
                 .text_color(ink.hsla()),
         )
-        .child(if muted { "Muted" } else { "Mic is live" });
+        .child(match muted {
+            Some(true) => "Muted",
+            Some(false) => "Mic is live",
+            None => "Unavailable",
+        });
     let parts = app.welcome.captured.clone().unwrap_or_default().parts();
     let keys = parts.into_iter().map(|part| {
         div()

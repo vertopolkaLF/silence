@@ -667,6 +667,16 @@ impl HotkeyBinding {
     fn is_bound(&self) -> bool {
         self.gamepad.is_some() || !self.shortcut.is_empty()
     }
+
+    fn same_action_and_input(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.action == other.action
+            && self.shortcut == other.shortcut
+            && self.gamepad == other.gamepad
+            && self.ignore_modifiers == other.ignore_modifiers
+            && self.target == other.target
+            && self.target_2 == other.target_2
+    }
 }
 
 impl Default for HotkeyBinding {
@@ -898,7 +908,7 @@ struct AppState {
     welcome_completed: bool,
     welcome_hotkey_trial: bool,
     modifiers: ModifierState,
-    muted: bool,
+    muted: Option<bool>,
     mute_failure: Option<MuteFailureNotice>,
     overlay_visible_until: Option<Instant>,
     shortcut_down: bool,
@@ -909,7 +919,7 @@ struct AppState {
     gamepad_hotkeys_down: HashSet<String>,
     active_hold_hotkeys: Vec<ActiveHoldHotkey>,
     pending_hold_remutes: HashSet<String>,
-    last_auto_mute_attempt: Option<(String, u32)>,
+    last_auto_mute_attempt: Option<(String, InputActivity)>,
     auto_muted_endpoint: Option<String>,
     config_modified: Option<SystemTime>,
     mic_in_use: bool,
@@ -938,7 +948,11 @@ impl AudioNotificationRegistration {
         let endpoint_callback: IMMNotificationClient =
             windows_core::ComObject::new(AudioDeviceNotificationSink { hwnd }).into_interface();
         let volume_callback: IAudioEndpointVolumeCallback =
-            windows_core::ComObject::new(AudioEndpointVolumeSink { hwnd }).into_interface();
+            windows_core::ComObject::new(AudioEndpointVolumeSink {
+                hwnd,
+                message: WM_AUDIO_MUTE_STATE_CHANGED,
+            })
+            .into_interface();
         unsafe {
             enumerator
                 .RegisterEndpointNotificationCallback(&endpoint_callback)
@@ -958,8 +972,11 @@ impl AudioNotificationRegistration {
             render_device_name: None,
             render_generation: 0,
             properties_volume: None,
-            properties_callback: windows_core::ComObject::new(AudioEndpointVolumeSink { hwnd })
-                .into_interface(),
+            properties_callback: windows_core::ComObject::new(AudioEndpointVolumeSink {
+                hwnd,
+                message: WM_DEVICE_PROPERTIES_CHANGED,
+            })
+            .into_interface(),
         })
     }
 
@@ -1062,13 +1079,14 @@ impl AudioNotificationRegistration {
 #[windows_core::implement(IAudioEndpointVolumeCallback)]
 struct AudioEndpointVolumeSink {
     hwnd: HWND,
+    message: u32,
 }
 
 impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl
     for AudioEndpointVolumeSink_Impl
 {
     fn OnNotify(&self, _pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        post_audio_window_message(self.hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+        post_audio_window_message(self.hwnd, self.message);
         Ok(())
     }
 }
@@ -2390,7 +2408,7 @@ impl Default for AppState {
             welcome_completed: config.welcome_completed,
             welcome_hotkey_trial: config.welcome_hotkey_trial,
             modifiers: ModifierState::default(),
-            muted: false,
+            muted: None,
             mute_failure: None,
             overlay_visible_until: None,
             shortcut_down: false,

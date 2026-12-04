@@ -43,8 +43,11 @@ pub(crate) fn render(
 ) -> Vec<AnyElement> {
     let config = app.snapshot.config.tray_icon.clone();
     let p = app.palette;
-    let muted = app.snapshot.muted;
-    let tone = if muted { p.danger } else { p.success };
+    let tone = match app.snapshot.muted {
+        Some(true) => p.danger,
+        Some(false) => p.success,
+        None => p.muted,
+    };
     let status_open = config.variant == "StatusMic";
     let expanded = app.sections.tray_icon.icons_expanded;
 
@@ -210,7 +213,7 @@ pub(crate) fn render(
             .mic_in_use_ignored_apps
             .iter()
             .any(|exe| exe.eq_ignore_ascii_case(&mic_app.exe_name));
-        let key = format!("tray-current-{}-{}", mic_app.exe_name, mic_app.name);
+        let key = format!("tray-current-{}", mic_app.pid);
         mounted.push(key.clone());
         current_rows.push(app_row(
             app,

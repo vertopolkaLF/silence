@@ -221,7 +221,7 @@ fn preview(
         Target::Microphone => crate::gpui_overlay::preview::mic(
             &app.snapshot.config.overlay,
             theme,
-            app.snapshot.muted,
+            app.snapshot.muted.unwrap_or(true),
             scale,
             window,
         ),

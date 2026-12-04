@@ -19,7 +19,7 @@ const WM_CONFIG_CHANGED: u32 = WM_APP + 14;
 const WM_OUTPUT_VOLUME_CHANGED: u32 = WM_APP + 15;
 /// Default console render device changed, or the render endpoint must be rebound.
 const WM_OUTPUT_DEVICE_CHANGED: u32 = WM_APP + 16;
-/// Wheel hit the configured zone. Delta and point are queued in `PENDING_WHEELS`.
+/// Wheel hit the configured zone. `wparam` carries the signed 16-bit delta.
 const WM_VOLUME_WHEEL: u32 = WM_APP + 17;
 /// Intercepted volume key-down. `wparam` is `VK_VOLUME_UP`, `VK_VOLUME_DOWN`, or `VK_VOLUME_MUTE`.
 const WM_VOLUME_MEDIA_KEY: u32 = WM_APP + 18;
@@ -47,6 +47,8 @@ const WM_REINSTALL_HOOKS: u32 = WM_APP + 26;
 const WM_MIC_IN_USE: u32 = WM_APP + 27;
 /// Focus the settings window and navigate directly to the Devices tab.
 const WM_OPEN_DEVICES: u32 = WM_APP + 28;
+/// The audio endpoint watched by the open settings properties page changed volume or mute.
+const WM_DEVICE_PROPERTIES_CHANGED: u32 = WM_APP + 29;
 /// Second notify icon for output volume. The microphone icon keeps [`ID_TRAY`].
 const ID_VOLUME_TRAY: u32 = 2;
 const ID_STATE_TIMER: usize = 10;

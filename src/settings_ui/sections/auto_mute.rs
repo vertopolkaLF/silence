@@ -204,7 +204,7 @@ pub(crate) fn render(
         .child(style::desc("min", cx));
     let inactivity_row = form::setting_row(
         "Mute after inactivity",
-        Some("No keyboard or mouse input."),
+        Some("No keyboard, mouse, or gamepad input."),
         div()
             .flex()
             .items_center()

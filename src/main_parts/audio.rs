@@ -113,25 +113,7 @@ fn mic_using_apps_filtered(ignored_apps: &[String]) -> Result<Vec<MicUsingApp>> 
 }
 
 pub fn current_mic_using_apps() -> Vec<MicUsingApp> {
-    active_capture_session_process_ids()
-        .map(|pids| {
-            pids.into_iter()
-                .map(|pid| {
-                    let process_image = process_image(pid);
-                    let exe_name = process_image
-                        .exe_name
-                        .clone()
-                        .unwrap_or_else(|| unknown_process_name(pid));
-                    MicUsingApp {
-                        pid,
-                        name: process_display_name(pid, process_image.image_path.as_deref(), &exe_name),
-                        exe_name,
-                        image_path: process_image.image_path,
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    mic_using_apps().unwrap_or_default()
 }
 
 fn is_process_image_ignored(exe_name: &str, ignored_apps: &[String]) -> bool {
@@ -339,7 +321,11 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
             MUTE_OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             clear_mute_failure_notice();
         }
-        Err(err) => report_mute_failure(attempted, err),
+        Err(err) => {
+            // A batch can succeed on the indicator's microphone before another fails.
+            set_global_mute_state(indicator_mute_state().ok(), false);
+            report_mute_failure(attempted, err);
+        }
     }
     result
 }
@@ -364,15 +350,14 @@ fn set_capture_endpoint_mute(volume: &IAudioEndpointVolume, muted: bool) -> Resu
 }
 
 fn apply_capture_mute(volume: &IAudioEndpointVolume, device_id: &str, muted: bool) -> Result<()> {
+    if !muted {
+        restore_premute_capture_volume(device_id, volume).context("restore microphone gain")?;
+    }
     set_capture_endpoint_mute(volume, muted)?;
-    let gain_result = if muted && capture_volume_zero_mute_enabled() {
-        enforce_capture_mute_volume(device_id, volume).map(|_| ())
-    } else if !muted {
-        restore_premute_capture_volume(device_id, volume)
-    } else {
-        Ok(())
-    };
-    if let Err(err) = gain_result {
+    if muted
+        && capture_volume_zero_mute_enabled()
+        && let Err(err) = enforce_capture_mute_volume(device_id, volume)
+    {
         eprintln!("failed to update microphone gain: {err:#}");
     }
     Ok(())
@@ -882,22 +867,7 @@ fn is_all_microphones_target(device_id: Option<&str>) -> bool {
 fn capture_volume_with_id(device_id: Option<&str>) -> Result<(IAudioEndpointVolume, String)> {
     unsafe {
         let enumerator = audio_device_enumerator()?;
-        let device = if let Some(id) = device_id {
-            let wide_id = wide(id);
-            let device = enumerator.GetDevice(PCWSTR(wide_id.as_ptr()))?;
-            let endpoint: windows::Win32::Media::Audio::IMMEndpoint = device.cast()?;
-            anyhow::ensure!(
-                endpoint.GetDataFlow()? == eCapture,
-                "device is not a capture endpoint"
-            );
-            if device.GetState()? != DEVICE_STATE_ACTIVE {
-                return Err(windows::core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED))
-                    .context("microphone is inactive");
-            }
-            device
-        } else {
-            capture_device(&enumerator, None)?
-        };
+        let device = capture_device(&enumerator, device_id)?;
         let id = endpoint_device_id(&device)?;
         let volume = device
             .Activate(CLSCTX_ALL, None)
@@ -940,12 +910,20 @@ unsafe fn capture_device(
     device_id: Option<&str>,
 ) -> Result<IMMDevice> {
     if let Some(device_id) = device_id.filter(|id| !id.is_empty()) {
-        let id = wide(device_id);
-        if let Ok(device) = unsafe { enumerator.GetDevice(PCWSTR(id.as_ptr())) } {
-            if unsafe { device.GetState()? } == DEVICE_STATE_ACTIVE {
-                return Ok(device);
-            }
+        let device_id = wide(device_id);
+        let device = unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr()))? };
+        let endpoint: windows::Win32::Media::Audio::IMMEndpoint = device.cast()?;
+        anyhow::ensure!(
+            unsafe { endpoint.GetDataFlow()? } == eCapture,
+            "device is not a capture endpoint"
+        );
+        if unsafe { device.GetState()? } != DEVICE_STATE_ACTIVE {
+            return Err(windows::core::Error::from_hresult(
+                AUDCLNT_E_DEVICE_INVALIDATED,
+            ))
+            .context("microphone is inactive");
         }
+        return Ok(device);
     }
 
     unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
@@ -980,16 +958,42 @@ fn for_each_active_capture_volume(
     let mut volumes = active_capture_device_volumes()?.peekable();
     anyhow::ensure!(volumes.peek().is_some(), "no active microphones");
     let mut first_error = None;
+    let mut succeeded = 0;
+    let mut failed = 0;
     for volume in volumes {
         let result = volume.and_then(|(id, volume)| {
             apply(&id, &volume)
                 .with_context(|| format!("change mute on capture endpoint {id}"))
         });
-        if let Err(err) = result {
-            first_error.get_or_insert(err);
+        match result {
+            Ok(()) => succeeded += 1,
+            Err(err) => {
+                failed += 1;
+                first_error.get_or_insert(err);
+            }
         }
     }
-    first_error.map_or(Ok(()), Err)
+    match first_error {
+        Some(err) if succeeded > 0 => Err(err.context(PartialCaptureMute { succeeded, failed })),
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+struct PartialCaptureMute {
+    succeeded: usize,
+    failed: usize,
+}
+
+impl std::fmt::Display for PartialCaptureMute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "updated {} microphones, {} failed",
+            self.succeeded, self.failed
+        )
+    }
 }
 
 pub fn capture_devices() -> Result<Vec<MicDevice>> {
@@ -1028,7 +1032,7 @@ fn endpoint_devices(flow: EDataFlow, fallback_name: &str) -> Result<Vec<AudioDev
         for index in 0..count {
             let device = collection.Item(index).context("get audio endpoint")?;
             let id = endpoint_device_id(&device)?;
-            let (name, system_name) = endpoint_device_display_names(&device, &id, fallback_name);
+            let (name, system_name) = endpoint_device_display_names(&device, fallback_name);
             let is_default = default_id.as_deref() == Some(id.as_str());
             devices.push(AudioDevice {
                 id,
@@ -1164,11 +1168,7 @@ fn endpoint_friendly_name(device: &IMMDevice) -> String {
     }
 }
 
-fn endpoint_device_display_names(
-    device: &IMMDevice,
-    device_id: &str,
-    fallback_name: &str,
-) -> (String, String) {
+fn endpoint_device_display_names(device: &IMMDevice, fallback_name: &str) -> (String, String) {
     unsafe {
         let Some(store) = device.OpenPropertyStore(STGM_READ).ok() else {
             return (fallback_name.to_string(), String::new());
@@ -1179,10 +1179,6 @@ fn endpoint_device_display_names(
             endpoint_property_string(&store, &PKEY_Device_DeviceDesc).unwrap_or_default();
         let (friendly_name, friendly_system_name) = split_audio_device_name(&raw_friendly);
         let raw_desc = raw_desc.trim().to_string();
-        if !raw_desc.is_empty() {
-            normalize_audio_device_name_variant(device, device_id, &raw_desc);
-        }
-
         let name = if raw_desc.is_empty() {
             if friendly_name.trim().is_empty() {
                 fallback_name.to_string()
@@ -1194,30 +1190,6 @@ fn endpoint_device_display_names(
         };
 
         (name, friendly_system_name)
-    }
-}
-
-fn normalize_audio_device_name_variant(device: &IMMDevice, device_id: &str, name: &str) {
-    let normalized_key = (device_id.to_string(), name.to_string());
-    {
-        let mut normalized = NORMALIZED_AUDIO_DEVICE_NAMES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if normalized.contains(&normalized_key) {
-            return;
-        }
-        normalized.insert(normalized_key);
-    }
-
-    let Ok(value) = audio_device_name_propvariant(name) else {
-        return;
-    };
-
-    unsafe {
-        if let Ok(store) = device.OpenPropertyStore(STGM_READWRITE) {
-            let _ = store.SetValue(&PKEY_Device_DeviceDesc, &value);
-            let _ = store.Commit();
-        }
     }
 }
 

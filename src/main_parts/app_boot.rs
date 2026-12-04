@@ -253,8 +253,8 @@ unsafe extern "system" fn settings_window_proc(
             settings_ui::live::push(settings_ui::live::LiveEvent::EndpointsChanged);
             return LRESULT(0);
         }
-        WM_OUTPUT_VOLUME_CHANGED => {
-            settings_ui::live::push(settings_ui::live::LiveEvent::MuteChanged);
+        WM_OUTPUT_VOLUME_CHANGED | WM_DEVICE_PROPERTIES_CHANGED => {
+            settings_ui::live::push(settings_ui::live::LiveEvent::DevicePropertiesChanged);
             return LRESULT(0);
         }
         WM_CONFIG_CHANGED => {

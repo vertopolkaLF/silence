@@ -15,8 +15,8 @@ static MUSIC_KEYS_ON: AtomicBool = AtomicBool::new(false);
 static LAST_KEYBOARD_VOLUME_KEY_MILLIS: AtomicU64 = AtomicU64::new(0);
 /// Transport key currently held, so auto-repeat counts as one press.
 static MEDIA_KEY_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Button whose press on the volume OSD was swallowed; its release is too.
-static OSD_CLICK_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Buttons whose press on the OSD was swallowed, indexed by virtual key.
+static OSD_CLICKS_HELD: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_APP_WHEEL: AtomicBool = AtomicBool::new(false);
 static WHEEL_FULLSCREEN: RwLock<Option<wheel_volume::FullscreenSnapshot>> = RwLock::new(None);
 static WHEEL_ZONE: AtomicU8 = AtomicU8::new(0);
@@ -34,8 +34,6 @@ static LAST_DIRECT_INPUT_MILLIS: AtomicU64 = AtomicU64::new(0);
 static VOLUME_ICON_HIDDEN_IN_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static WHEEL_TARGETS: Lazy<RwLock<wheel_volume::WheelTargets>> =
     Lazy::new(|| RwLock::new(wheel_volume::WheelTargets::new()));
-static PENDING_WHEELS: Lazy<Mutex<VecDeque<i16>>> =
-    Lazy::new(|| Mutex::new(VecDeque::with_capacity(32)));
 static WHEEL_ACCUMULATOR: Lazy<Mutex<wheel_volume::WheelAccumulator>> =
     Lazy::new(|| Mutex::new(wheel_volume::WheelAccumulator::new()));
 
@@ -182,12 +180,12 @@ fn refresh_wheel_targets_now() {
     next.refresh(tray_hwnd(), ID_VOLUME_TRAY);
     // TODO: settings cannot read `VOLUME_ICON_HIDDEN_IN_OVERFLOW` (no IPC).
     let hidden = next.icon_hidden_in_overflow();
-    {
-        let mut targets = WHEEL_TARGETS
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *targets = next;
-    }
+    // Publish only after the shell queries finish, and free the old cache after unlocking.
+    let previous = std::mem::replace(
+        &mut *WHEEL_TARGETS.write().unwrap_or_else(|err| err.into_inner()),
+        next,
+    );
+    drop(previous);
     VOLUME_ICON_HIDDEN_IN_OVERFLOW.store(hidden, Ordering::Relaxed);
 }
 
@@ -220,7 +218,7 @@ fn taskbar_app_wheel(message: u32, lparam: LPARAM) -> bool {
     }
 }
 
-/// `true` when this wheel event was taken by the tray. Never blocks.
+/// `true` when this wheel event was posted to the tray.
 fn volume_wheel_should_swallow(message: u32, lparam: LPARAM) -> bool {
     if !TRAY_VOLUME_HOOKS.load(Ordering::Relaxed) || !VOLUME_MODULE_ON.load(Ordering::Relaxed) {
         return false;
@@ -235,57 +233,41 @@ fn volume_wheel_should_swallow(message: u32, lparam: LPARAM) -> bool {
     if injected || wheel_blocked_by_fullscreen(pt) {
         return false;
     }
-    let Ok(targets) = WHEEL_TARGETS.try_read() else {
-        return false;
-    };
-    if !targets.hit(pt, zone) {
+    let hit = WHEEL_TARGETS
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .hit(pt, zone);
+    if !hit {
         return false;
     }
-    drop(targets);
-    enqueue_wheel(delta)
+    let hwnd = tray_hwnd();
+    !hwnd.0.is_null()
+        && unsafe {
+            PostMessageW(
+                hwnd,
+                WM_VOLUME_WHEEL,
+                WPARAM(delta as u16 as usize),
+                LPARAM(0),
+            )
+        }
+        .is_ok()
 }
 
 fn wheel_blocked_by_fullscreen(point: POINT) -> bool {
-    WHEEL_FULLSCREEN.try_read().map_or(true, |snapshot| {
-        snapshot.is_none_or(|snapshot| snapshot.blocks(point))
-    })
+    let snapshot = *WHEEL_FULLSCREEN
+        .read()
+        .unwrap_or_else(|err| err.into_inner());
+    snapshot.is_none_or(|snapshot| snapshot.blocks(point))
 }
 
-fn enqueue_wheel(delta: i16) -> bool {
-    let hwnd = tray_hwnd();
-    if hwnd.0.is_null() {
-        return false;
-    }
-    let Ok(mut pending) = PENDING_WHEELS.try_lock() else {
-        return false;
-    };
-    pending.push_back(delta);
-    if unsafe { PostMessageW(hwnd, WM_VOLUME_WHEEL, WPARAM(0), LPARAM(0)) }.is_err() {
-        pending.pop_back();
-        return false;
-    }
-    true
-}
-
-fn drain_pending_wheels() -> Vec<i16> {
-    match PENDING_WHEELS.lock() {
-        Ok(mut pending) => pending.drain(..).collect(),
-        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
-    }
-}
-
-fn handle_volume_wheel_message() {
-    let pending = drain_pending_wheels();
+fn handle_volume_wheel_message(delta: i16) {
     if !volume_module_enabled() {
         return;
     }
-    let mut steps = 0i32;
-    for delta in pending {
-        let mut accumulator = WHEEL_ACCUMULATOR
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        steps = steps.saturating_add(accumulator.feed(delta));
-    }
+    let steps = WHEEL_ACCUMULATOR
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .feed(delta);
     if steps != 0
         && let Err(err) = step_output_volume(steps)
     {
@@ -336,15 +318,14 @@ fn swallow_volume_osd_click(event: u32, mouse: &MSLLHOOKSTRUCT) -> bool {
     let Some(button) = mouse_button_from_event(event, mouse.mouseData) else {
         return false;
     };
+    let bit = 1 << button;
     if !mouse_button_event_is_down(event) {
-        return OSD_CLICK_HELD
-            .compare_exchange(button, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok();
+        return OSD_CLICKS_HELD.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
     }
     if !volume_osd::card_hit(mouse.pt) {
         return false;
     }
-    OSD_CLICK_HELD.store(button, Ordering::Relaxed);
+    OSD_CLICKS_HELD.fetch_or(bit, Ordering::Relaxed);
     volume_osd::volume_osd_hide();
     true
 }

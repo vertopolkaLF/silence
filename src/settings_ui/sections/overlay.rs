@@ -396,7 +396,7 @@ pub(crate) fn render(
         "overlay-icon",
         "overlay-icon-rest",
         &o.icon_pair,
-        app.snapshot.muted,
+        app.snapshot.muted.unwrap_or(true),
         app.sections.overlay.icons_expanded,
         window,
         cx,

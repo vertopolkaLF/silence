@@ -401,7 +401,10 @@ try {{
 
     $deadline = (Get-Date).AddSeconds(20)
     while (@(Get-Process | Where-Object {{
-        $_.ProcessName -ieq $processName -and $_.Path -ieq $exe
+        if ($_.ProcessName -ieq $processName) {{
+            # A same-named process may have exited or deny access to its path.
+            try {{ $_.Path -ieq $exe }} catch {{ $false }}
+        }}
     }}).Count -gt 0) {{
         if ((Get-Date) -gt $deadline) {{ throw 'silence! did not exit before the update timeout' }}
         Start-Sleep -Milliseconds 250
@@ -731,7 +734,8 @@ mod tests {
             false,
         );
         assert!(script.contains(r"$exe = 'C:\Users\O''Neil\silence\quiet [portable].exe'"));
-        assert!(script.contains("$_.ProcessName -ieq $processName -and $_.Path -ieq $exe"));
+        assert!(script.contains("if ($_.ProcessName -ieq $processName)"));
+        assert!(script.contains("try { $_.Path -ieq $exe } catch { $false }"));
         assert!(script.contains("[IO.File]::Replace($next, $exe, $backup)"));
         assert!(script.contains("Start-Process -FilePath $exe -WorkingDirectory $install"));
         assert!(script.contains("$version = '2.5.0'"));
