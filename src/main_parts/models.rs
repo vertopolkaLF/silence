@@ -809,6 +809,7 @@ struct AppState {
     last_auto_mute_input_tick: u32,
     auto_muted_by_inactivity: bool,
     auto_mute_cursor_position: POINT,
+    auto_muted_by_silence: bool,
     config_modified: Option<SystemTime>,
     mic_in_use: bool,
     available_update: Option<updater::UpdateInfo>,
@@ -1598,6 +1599,13 @@ pub struct AutoMuteSettings {
     pub unmute_on_activity: bool,
     #[serde(default = "default_auto_mute_play_sounds")]
     pub play_sounds: bool,
+    /// Mute when nobody has *spoken* for a few seconds. Unlike the
+    /// inactivity rule above, keyboard/mouse activity does not delay
+    /// this: typing noise is not speech (see voice_activity.rs).
+    #[serde(default)]
+    pub after_silence_enabled: bool,
+    #[serde(default = "default_auto_mute_after_silence_seconds")]
+    pub after_silence_seconds: u16,
 }
 
 impl Default for AutoMuteSettings {
@@ -1608,11 +1616,17 @@ impl Default for AutoMuteSettings {
             after_inactivity_minutes: default_auto_mute_after_inactivity_minutes(),
             unmute_on_activity: false,
             play_sounds: default_auto_mute_play_sounds(),
+            after_silence_enabled: false,
+            after_silence_seconds: default_auto_mute_after_silence_seconds(),
         }
     }
 }
 
 fn default_auto_mute_after_inactivity_minutes() -> u16 {
+    5
+}
+
+fn default_auto_mute_after_silence_seconds() -> u16 {
     5
 }
 
@@ -1771,6 +1785,7 @@ impl Default for AppState {
             last_auto_mute_input_tick: 0,
             auto_muted_by_inactivity: false,
             auto_mute_cursor_position: POINT::default(),
+            auto_muted_by_silence: false,
             config_modified: config_modified_time(),
             mic_in_use: false,
             available_update: None,

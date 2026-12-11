@@ -12,7 +12,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -52,12 +52,13 @@ use windows::{
             },
         },
         Media::Audio::{
-            AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionStateActive, DEVICE_STATE,
-            DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+            AUDIO_VOLUME_NOTIFICATION_DATA, AUDCLNT_SHAREMODE_SHARED, AudioSessionStateActive,
+            DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback},
-            IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-            IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, eCapture,
-            eCommunications, eConsole, eMultimedia, eRender,
+            IAudioCaptureClient, IAudioClient, IAudioSessionControl, IAudioSessionControl2,
+            IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+            MMDeviceEnumerator, WAVEFORMATEX, eCapture, eCommunications, eConsole, eMultimedia,
+            eRender,
         },
         System::{
             Com::{
@@ -73,7 +74,7 @@ use windows::{
                 HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
                 RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
             },
-            SystemInformation::GetTickCount,
+            SystemInformation::{GetTickCount, GetTickCount64},
             Threading::{
                 CreateMutexW, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
                 QueryFullProcessImageNameW,
@@ -137,5 +138,6 @@ include!("main_parts/hotkeys_mute.rs");
 include!("main_parts/updates_overlay.rs");
 include!("main_parts/mute_feedback.rs");
 include!("main_parts/audio.rs");
+include!("main_parts/voice_activity.rs");
 include!("main_parts/runtime_config.rs");
 include!("main_parts/input_utils.rs");

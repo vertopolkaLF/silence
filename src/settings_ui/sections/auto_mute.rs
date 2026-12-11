@@ -3,7 +3,7 @@ use crate::settings_ui::{
     SettingsApp,
     anim::{self, UI},
     color::{TRANSPARENT, lerp},
-    controls::{self, NumericInput, TextInput, TextInputEvent, TextInputOptions},
+    controls::{self, NumericInput, RangeOptions, TextInput, TextInputEvent, TextInputOptions},
     style,
 };
 use gpui::{prelude::*, *};
@@ -201,6 +201,56 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.play_sounds = value),
     );
+    let speech_enabled = config.after_silence_enabled;
+    let speech_seconds = config.after_silence_seconds.clamp(1, 120);
+    let speech = controls::checkbox(
+        "auto-mute-speech",
+        speech_enabled,
+        false,
+        "Mute microphone after no speech",
+        window,
+        cx,
+        |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.after_silence_enabled = value),
+    );
+    let speech_range = controls::range(
+        "auto-mute-speech-seconds",
+        f64::from(speech_seconds),
+        RangeOptions {
+            min: 1.,
+            max: 120.,
+            step: 1.,
+            label: "Seconds without speech".into(),
+            value_label: format!("{speech_seconds}s").into(),
+            icon: None,
+        },
+        window,
+        cx,
+        |app, value, _, cx| {
+            app.update_config(cx, |c| {
+                c.auto_mute.after_silence_seconds = value.round().clamp(1., 120.) as u16
+            })
+        },
+    );
+    let speech_subgroup = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .ml(px(32.))
+        .pl(px(18.))
+        .pt(px(4.))
+        .pb(px(2.))
+        .border_l_1()
+        .border_color(p.border.hsla())
+        .opacity(if speech_enabled { 1. } else { 0.46 })
+        .child(
+            style::label(
+                "Actual speech only: typing and keyboard noise do not \
+                 count, so the mic still mutes while you type. Unmute \
+                 with your hotkey (for example Alt+Q).",
+            )
+            .text_color(p.muted.hsla()),
+        )
+        .child(speech_range);
     let subgroup = div()
         .flex()
         .flex_col()
@@ -255,6 +305,24 @@ pub(crate) fn render(
                             .gap(px(14.))
                             .child(inactivity)
                             .child(subgroup),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .pb(px(18.))
+                    .border_b_1()
+                    .border_color(p.border.hsla())
+                    .child(style::h2("No speech").mb(px(2.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(speech)
+                            .child(speech_subgroup),
                     ),
             )
             .child(

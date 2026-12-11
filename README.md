@@ -72,6 +72,7 @@
 - Start with Windows
 - Mute microphone on app launch
 - Auto-mute after keyboard and mouse inactivity
+- Auto-mute after a pause in speech (default 5 s; typing and keyboard noise do not count as speech, unmute with your hotkey)
 - Optional unmute on activity
 - Optional sounds on auto-mute
 - Double-click tray icon to open Settings, or disable that delay for faster single-click muting

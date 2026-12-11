@@ -1,6 +1,7 @@
 fn refresh_runtime_state() {
     reload_config_if_changed();
     evaluate_auto_mute_inactivity();
+    evaluate_auto_mute_silence();
     refresh_mute_state();
     refresh_mic_in_use_state_throttled();
 }
@@ -54,6 +55,15 @@ fn refresh_mute_state() {
     }
     let changed = STATE.lock().unwrap().muted != muted;
     if changed {
+        if !muted {
+            // The mic just became live (hotkey, Windows, ...): give the
+            // speech countdown a full fresh window from now, whether
+            // we muted it by silence or it was muted some other way.
+            reset_voice_speech_timer();
+            if STATE.lock().unwrap().auto_muted_by_silence {
+                clear_silence_auto_mute_flag();
+            }
+        }
         set_global_mute_state(muted, true);
     }
 }
@@ -152,6 +162,68 @@ fn clear_inactivity_auto_mute_flag() {
     state.auto_mute_cursor_position = POINT::default();
 }
 
+fn clear_silence_auto_mute_flag() {
+    STATE.lock().unwrap().auto_muted_by_silence = false;
+}
+
+/// Mute after a pause in *speech* (default 5 s). Unlike the
+/// inactivity rule, typing does not postpone this: keyboard noise
+/// never confirms speech in the voice detector (voice_activity.rs).
+/// Unmuting stays manual (hotkey); the countdown restarts from the
+/// moment the mic becomes live again (see refresh_mute_state).
+fn evaluate_auto_mute_silence() {
+    let settings = STATE.lock().unwrap().auto_mute.clone();
+    if !settings.after_silence_enabled {
+        if STATE.lock().unwrap().auto_muted_by_silence {
+            clear_silence_auto_mute_flag();
+        }
+        return;
+    }
+    ensure_voice_monitor_started();
+    if !VOICE_STREAM_ALIVE.load(Ordering::Relaxed) {
+        // No capture stream (yet): nothing to judge silence from.
+        return;
+    }
+    if STATE.lock().unwrap().auto_muted_by_silence
+        && !current_mute_state().unwrap_or(true)
+    {
+        clear_silence_auto_mute_flag();
+        reset_voice_speech_timer();
+        return;
+    }
+    if current_mute_state().unwrap_or(true) {
+        return;
+    }
+    let now_ms = voice_now_ms();
+    let last_speech_ms = VOICE_LAST_SPEECH_MS.load(Ordering::Relaxed);
+    if last_speech_ms == 0 {
+        VOICE_LAST_SPEECH_MS.store(now_ms, Ordering::Relaxed);
+        return;
+    }
+    let threshold_ms = u64::from(settings.after_silence_seconds.max(1)) * 1000;
+    if now_ms.saturating_sub(last_speech_ms) < threshold_ms {
+        return;
+    }
+    if let Err(err) = apply_speech_auto_mute(settings.play_sounds) {
+        eprintln!("failed to apply speech-silence auto-mute: {err:?}");
+    }
+}
+
+fn apply_speech_auto_mute(play_sound: bool) -> Result<()> {
+    if current_mute_state()? {
+        return Ok(());
+    }
+    // All microphones, like the force-mute hotkey target: a pause in
+    // speech should not leave a second mic live in another app.
+    let target_muted = set_mute(Some(HOTKEY_TARGET_ALL_MICROPHONES), true)?;
+    STATE.lock().unwrap().auto_muted_by_silence = true;
+    set_global_mute_state(indicator_mute_state().unwrap_or(target_muted), true);
+    if play_sound {
+        play_auto_mute_sound();
+    }
+    Ok(())
+}
+
 fn reset_auto_mute_monitoring_state() {
     let mut state = STATE.lock().unwrap();
     if !state.auto_muted_by_inactivity && state.last_auto_mute_input_tick == 0 {
@@ -234,6 +306,7 @@ fn parse_config_content(content: &str) -> Result<Config> {
         normalize_audio_device_name_display(&config.advanced.audio_device_name_display).to_string();
     config.auto_mute.after_inactivity_minutes =
         config.auto_mute.after_inactivity_minutes.clamp(1, 1440);
+    config.auto_mute.after_silence_seconds = config.auto_mute.after_silence_seconds.clamp(1, 120);
     Ok(config)
 }
 
@@ -492,6 +565,13 @@ pub fn import_v1_settings() -> Result<()> {
         .unwrap_or(config.auto_mute.unmute_on_activity);
     config.auto_mute.play_sounds =
         value_bool(&settings, "AutoMutePlaySounds").unwrap_or(config.auto_mute.play_sounds);
+    config.auto_mute.after_silence_enabled =
+        value_bool(&settings, "AutoMuteAfterSilenceEnabled")
+            .unwrap_or(config.auto_mute.after_silence_enabled);
+    config.auto_mute.after_silence_seconds =
+        value_u16(&settings, "AutoMuteAfterSilenceSeconds")
+            .unwrap_or(config.auto_mute.after_silence_seconds)
+            .clamp(1, 120);
 
     config.overlay.enabled =
         value_bool(&settings, "OverlayEnabled").unwrap_or(config.overlay.enabled);
@@ -921,6 +1001,9 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         state.last_auto_mute_input_tick = 0;
         state.auto_muted_by_inactivity = false;
         state.auto_mute_cursor_position = POINT::default();
+    }
+    if !state.auto_mute.after_silence_enabled {
+        state.auto_muted_by_silence = false;
     }
     let hwnd = state.hwnd;
     drop(state);
