@@ -492,7 +492,10 @@ mod voice_activity_tests {
         out
     }
 
-    const SAMPLE_HOP: usize = 320; // ~50 ms between clicks at 16 kHz mixes density
+    // ~6 clicks/sec, like the Python companion tests. (An earlier
+    // 20 ms hop made one 18 ms burst land in nearly every frame --
+    // continuous noise, not typing -- and drowned the speech.)
+    const SAMPLE_HOP: usize = 2667;
 
     fn feed(detector: &mut SpeechDetector, signal: &[f32], start_ms: u64) -> u64 {
         let mut now = start_ms;
