@@ -52,7 +52,7 @@ use windows::{
             },
         },
         Media::Audio::{
-            AUDIO_VOLUME_NOTIFICATION_DATA, AUDCLNT_SHAREMODE_SHARED, AudioSessionStateActive,
+            AUDCLNT_SHAREMODE_SHARED, AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionStateActive,
             DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback},
             IAudioCaptureClient, IAudioClient, IAudioSessionControl, IAudioSessionControl2,

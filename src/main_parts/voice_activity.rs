@@ -58,6 +58,15 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
     let rms = (buf.iter().map(|v| v * v).sum::<f64>() / VOICE_FRAME_SAMPLES as f64).sqrt();
     let rms_db = 20.0 * (rms + 1e-12).log10();
 
+    // Frames below the absolute gate only contribute to the adaptive noise floor.
+    if rms_db <= VOICE_ABS_MIN_DB {
+        return VoiceFrameFeatures {
+            rms_db,
+            autocorr: 0.0,
+            hf_ratio: 0.0,
+        };
+    }
+
     // Pearson correlation with a pitch-shifted copy, per lag:
     // cov(a, b) / sqrt(var(a) * var(b)) over the overlapping segment.
     // (A plain biased autocorrelation inflates large lags and lets
@@ -89,22 +98,30 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
         }
     }
 
-    // Spectrum by naive DFT (200 bins at 40 Hz spacing is plenty for
-    // an HF-energy ratio, and cheaper than pulling in an FFT crate
-    // for one feature). Hann-windowed, band 80 Hz .. 7.9 kHz.
+    // One period covers every DFT bin. Window each sample just once per frame.
+    static HANN: std::sync::LazyLock<[f64; VOICE_FRAME_SAMPLES]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (VOICE_FRAME_SAMPLES - 1) as f64).cos()
+        })
+    });
+    static ROOTS: std::sync::LazyLock<[(f64, f64); VOICE_FRAME_SAMPLES]> =
+        std::sync::LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                (std::f64::consts::TAU * i as f64 / VOICE_FRAME_SAMPLES as f64).sin_cos()
+            })
+        });
+    for (value, window) in buf.iter_mut().zip(HANN.iter()) {
+        *value *= window;
+    }
+    let roots = &*ROOTS;
     let mut total_power = 1e-18f64;
     let mut hf_power = 0f64;
     for bin in 2usize..198 {
-        let omega = 2.0 * std::f64::consts::PI * bin as f64 / VOICE_FRAME_SAMPLES as f64;
         let (mut re, mut im) = (0f64, 0f64);
         for (i, value) in buf.iter().enumerate() {
-            let window = 0.5
-                - 0.5
-                    * (2.0 * std::f64::consts::PI * i as f64 / (VOICE_FRAME_SAMPLES - 1) as f64)
-                        .cos();
-            let angle = omega * i as f64;
-            re += value * window * angle.cos();
-            im -= value * window * angle.sin();
+            let (sin, cos) = roots[(bin * i) % VOICE_FRAME_SAMPLES];
+            re += value * cos;
+            im -= value * sin;
         }
         let power = re * re + im * im;
         total_power += power;
@@ -219,13 +236,30 @@ impl VoiceResampler {
             pos += self.step;
         }
         self.next_pos = pos;
-        let drop = (self.next_pos as usize).saturating_sub(self.buffer_start as usize);
+        let drop = (self.next_pos as usize)
+            .saturating_sub(self.buffer_start as usize)
+            .min(self.buffer.len());
         if drop > 0 {
-            self.buffer.drain(..drop.min(self.buffer.len()));
+            self.buffer.drain(..drop);
             self.buffer_start += drop as f64;
         }
         out.len() - start_len
     }
+}
+
+fn speech_timeout_elapsed(
+    live_since: &mut Option<u64>,
+    live: bool,
+    now: u64,
+    last_speech: u64,
+    threshold: u64,
+) -> bool {
+    if !live {
+        *live_since = None;
+        return false;
+    }
+    let start = *live_since.get_or_insert(now);
+    now.saturating_sub(start.max(last_speech)) >= threshold
 }
 
 fn voice_now_ms() -> u64 {
@@ -308,8 +342,8 @@ fn run_voice_capture_session() -> Result<()> {
             .Start()
             .context("start capture for speech detection")?;
 
-        VOICE_STREAM_ALIVE.store(true, Ordering::Relaxed);
         reset_voice_speech_timer();
+        VOICE_STREAM_ALIVE.store(true, Ordering::Release);
         let mut detector = SpeechDetector::new();
         detector.reset(voice_now_ms());
         let mut resampler =
@@ -421,7 +455,7 @@ fn decode_one_sample(bytes: &[u8], bits: u16, format_tag: u16) -> f32 {
             let mut raw = [0u8; 4];
             let take = bytes.len().min(4);
             raw[..take].copy_from_slice(&bytes[..take]);
-            f32::from(i32::from_le_bytes(raw)) / 2147483648.0
+            i32::from_le_bytes(raw) as f32 / 2147483648.0
         }
     }
 }
@@ -429,6 +463,37 @@ fn decode_one_sample(bytes: &[u8], bits: u16, format_tag: u16) -> f32 {
 #[cfg(test)]
 mod voice_activity_tests {
     use super::*;
+
+    #[test]
+    fn unmute_restarts_full_countdown_even_without_new_speech() {
+        let mut since = Some(100);
+        assert!(!speech_timeout_elapsed(&mut since, false, 200, 100, 5000));
+        assert!(!speech_timeout_elapsed(&mut since, true, 60200, 100, 5000));
+        assert!(!speech_timeout_elapsed(&mut since, true, 65199, 100, 5000));
+        assert!(speech_timeout_elapsed(&mut since, true, 65200, 100, 5000));
+        assert!(!speech_timeout_elapsed(
+            &mut since, true, 65200, 64000, 5000
+        ));
+    }
+
+    #[test]
+    fn decode_pcm_and_float_samples() {
+        assert_eq!(decode_one_sample(&i32::MIN.to_le_bytes(), 32, 1), -1.0);
+        assert_eq!(decode_one_sample(&(1i32 << 30).to_le_bytes(), 32, 1), 0.5);
+        assert_eq!(decode_one_sample(&[0, 0, 0xc0], 24, 1), -0.5);
+        assert_eq!(decode_one_sample(&0.25f32.to_le_bytes(), 32, 3), 0.25);
+    }
+
+    #[test]
+    fn resampling_is_independent_of_packet_boundaries() {
+        let input: Vec<_> = (0..1000).map(|i| i as f32).collect();
+        let mut resampler = VoiceResampler::new(48000.0, 16000.0);
+        let mut out = Vec::new();
+        for packet in input.chunks(100) {
+            resampler.process(packet, &mut out);
+        }
+        assert_eq!(out, input.into_iter().step_by(3).collect::<Vec<_>>());
+    }
 
     struct XorShift(u64);
     impl XorShift {
@@ -562,7 +627,10 @@ mod voice_activity_tests {
             resampler.process(&chunk, &mut out);
         }
         assert!((out.len() as i64 - 16000).abs() < 40, "len={}", out.len());
-        let crossings = out.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        let crossings = out
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
         assert!(
             (crossings / 2).abs_diff(440) < 15,
             "zero crossings={crossings}"

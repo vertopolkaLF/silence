@@ -324,7 +324,16 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
         Ok(next)
     })();
     match &result {
-        Ok(_) => {
+        Ok(muted) => {
+            // A quick mute/unmute pair can fall entirely between tray refreshes.
+            if *muted
+                && speech_auto_mute_enabled()
+                && (device_id.is_none_or(str::is_empty)
+                    || is_all_microphones_target(device_id)
+                    || current_mute_state().unwrap_or(false))
+            {
+                STATE.lock().unwrap().voice_live_since_ms = None;
+            }
             // A successful later action must also cancel warning messages still in the queue.
             MUTE_OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             clear_mute_failure_notice();
