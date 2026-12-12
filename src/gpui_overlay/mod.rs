@@ -4,9 +4,14 @@
 mod clip;
 mod details;
 pub(crate) mod fonts;
+pub(crate) mod backdrop;
+pub(crate) mod mica;
 mod motion;
+pub(crate) mod preview;
 mod sticker;
 pub(crate) mod theme;
+pub(crate) mod volume;
+mod volume_popup;
 
 use crate::{OverlayConfig, native_overlay};
 use anyhow::{Context as _, Result};
@@ -31,6 +36,11 @@ use windows::Win32::Foundation::HWND;
 
 /// Ambient theme details redraw at ~30 fps; transitions still follow vsync.
 const AMBIENT_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// "Fade on hover": the windows are click-through, so the pointer is polled.
+pub(crate) const HOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Opacity of an OSD under the pointer with "fade on hover" on.
+pub(crate) const HOVER_ALPHA: f32 = 0.15;
+pub(crate) const HOVER_FADE_MS: u64 = 180;
 
 pub(super) enum Command {
     Refresh,
@@ -75,7 +85,7 @@ pub(super) fn start(muted: bool, settings: OverlayConfig) -> Result<()> {
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let checkpoint = Arc::new(Mutex::new(None));
-                loop {
+                'surfaces: loop {
                     // An enabled overlay stays warm between visibility changes.
                     // Only disabling it releases the platform/DirectX resources;
                     // rebuilding them on every show delays the first pixels.
@@ -94,7 +104,7 @@ pub(super) fn start(muted: bool, settings: OverlayConfig) -> Result<()> {
                     let surface_receiver = receiver.clone();
                     // Finish the OS thread too: COM/DirectWrite/driver TLS caches
                     // must not survive into the next theme's renderer.
-                    thread::Builder::new()
+                    let surface = thread::Builder::new()
                         .name("silence-gpui-surface".into())
                         .spawn(move || {
                             run_surface(
@@ -105,11 +115,28 @@ pub(super) fn start(muted: bool, settings: OverlayConfig) -> Result<()> {
                                 surface_receiver,
                             )
                         })
-                        .expect("start GPUI surface thread")
-                        .join()
-                        .expect("GPUI surface thread panicked");
+                        .context("start GPUI surface thread")
+                        .and_then(|thread| {
+                            thread.join().unwrap_or_else(|panic| Err(surface_panic(panic)))
+                        });
                     native_overlay::suspend_surface();
                     release_unused_heap_pages();
+                    if let Err(error) = surface {
+                        report_failure("microphone overlay", &error);
+                        // Keep the latest native state and retry on a fresh OS thread:
+                        // a failed COM/DirectX initialization must not kill the overlay.
+                        let retry_at = Instant::now() + Duration::from_secs(1);
+                        loop {
+                            match receiver.recv_timeout(retry_at.saturating_duration_since(Instant::now())) {
+                                Ok(Command::Shutdown) | Err(flume::RecvTimeoutError::Disconnected) => {
+                                    break 'surfaces;
+                                }
+                                Err(flume::RecvTimeoutError::Timeout) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        continue;
+                    }
                     if checkpoint.lock().unwrap().is_none() {
                         break;
                     }
@@ -132,13 +159,15 @@ fn run_surface(
     checkpoint: Arc<Mutex<Option<ResumeState>>>,
     sender: flume::Sender<Command>,
     receiver: flume::Receiver<Command>,
-) {
+) -> Result<()> {
+    let startup_error = Rc::new(RefCell::new(None));
+    let app_error = startup_error.clone();
     // Dropping this task cancels its pending recv before the next platform starts.
     // A detached receiver could otherwise steal commands from the new surface.
     let commands = Rc::new(RefCell::new(None));
     let app_commands = commands.clone();
     let platform = Rc::new(
-        gpui_windows::WindowsPlatform::new(false).expect("initialize GPUI Windows platform"),
+        gpui_windows::WindowsPlatform::new(false).context("initialize GPUI Windows platform")?,
     );
     gpui::Application::with_platform(platform)
         .with_quit_mode(gpui::QuitMode::Explicit)
@@ -241,11 +270,39 @@ fn run_surface(
                 Ok(())
             });
             if let Err(error) = result {
-                eprintln!("GPUI overlay startup: {error:#}");
+                *app_error.borrow_mut() = Some(error);
                 cx.quit();
             }
         });
     commands.borrow_mut().take();
+    let error = startup_error.borrow_mut().take();
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn surface_panic(panic: Box<dyn std::any::Any + Send>) -> anyhow::Error {
+    let message = panic.downcast_ref::<String>().map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic payload");
+    anyhow::anyhow!("renderer thread panicked: {message}")
+}
+
+/// Startup has no console. Keep renderer failures available for diagnosis.
+pub(crate) fn report_failure(component: &str, error: &anyhow::Error) {
+    use std::io::Write as _;
+    eprintln!("{component}: {error:#}");
+    if let Ok(dir) = crate::app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("overlay-errors.log"))
+        {
+            let _ = writeln!(file, "{:?} {component}: {error:#}", std::time::SystemTime::now());
+        }
+    }
 }
 
 fn required_font(look: &Look) -> Option<SharedString> {
@@ -319,6 +376,10 @@ struct OverlayView {
     detail_epoch: Instant,
     /// Pending capped-rate redraw for ambient details (radar sweep, scanlines, neon pulse).
     ambient_frame: Option<Task<()>>,
+    /// 1 = solid, [`HOVER_ALPHA`] = under the pointer with "fade on hover" on.
+    hover: Motion,
+    /// Polls the pointer while "fade on hover" applies.
+    hover_poll: Option<Task<()>>,
 }
 
 impl OverlayView {
@@ -346,6 +407,8 @@ impl OverlayView {
             last_chrome: None,
             detail_epoch: Instant::now(),
             ambient_frame: None,
+            hover: Motion::new(1., HOVER_FADE_MS),
+            hover_poll: None,
         }
     }
 
@@ -407,124 +470,141 @@ impl OverlayView {
         opacity: f32,
         window: &Window,
     ) -> gpui::Div {
-        if look.icon_path.starts_with("cute-sticker/") {
-            return sticker::render(
-                look,
-                self.width.value(Instant::now()),
-                height,
-                scale,
-                0.,
-                opacity,
-            );
-        }
-        let icon_only = look.has_icon && !look.has_text;
-        let terminal = matches!(look.detail, theme::Detail::Terminal);
-        let padding = if terminal {
-            0.
-        } else if look.has_text {
-            if look.has_icon {
-                look.pad_icon * scale
-            } else {
-                look.pad * scale
-            }
-        } else {
-            0.
-        };
-        div()
-            .absolute()
-            .left(px(padding))
-            .when(icon_only || terminal, |row| {
-                row.w(px(self.width.value(Instant::now()))).justify_center()
-            })
-            .top_0()
-            .h(px(height))
-            .flex()
-            .items_center()
-            .gap(px(look.gap * scale))
-            .opacity(opacity * look.content_opacity)
-            .when(look.has_icon, |row| {
-                let glyph = svg()
-                    .path(look.icon_path.clone())
-                    .size(px(look.icon_size * scale))
-                    .text_color(rgb(look.icon));
-                let holder = div().flex_shrink_0().flex().items_center().justify_center();
-                row.child(match &look.icon_box {
-                    Some(icon_box) => {
-                        let size = icon_box.size * scale;
-                        let corner = match icon_box.radius {
-                            Some(corner) => corner * scale,
-                            // Concentric with the card around it.
-                            None => (radius * size / height.max(1.)).clamp(0., 16. * scale),
-                        };
-                        let mut holder = holder
-                            .size(px(size))
-                            .rounded(px(corner.min(size / 2.)))
-                            .bg(icon_box.fill);
-                        if let Some((color, width)) = icon_box.border {
-                            holder = border_width(holder, width * scale).border_color(color);
-                        }
-                        holder.child(glyph)
-                    }
-                    None => holder.size(px(look.icon_size * scale)).child(glyph),
-                })
-            })
-            .when(look.has_text, |row| {
-                row.child(
-                    div()
-                        .relative()
-                        .top(px(text_center_offset(look, scale, window)))
-                        .whitespace_nowrap()
-                        .text_size(px(look.text_size * scale))
-                        .line_height(px(look.text_size * scale * 20. / 14.))
-                        .font_family(look.font.clone())
-                        .font_weight(FontWeight(look.weight as f32))
-                        .text_color(rgb(look.foreground))
-                        .when(terminal, |text| {
-                            // Include the cursor in the flex item's width so the
-                            // complete icon + label + cursor group is centered.
-                            text.w(px(terminal_text_width(look, scale, window)))
-                                .flex_shrink_0()
-                        })
-                        .child(look.label.clone())
-                        .when(terminal, |text| {
-                            // The cursor follows the shaped label, not the card edge.
-                            // Keep its slot while hidden so blinking never resizes the card.
-                            let label_width = f32::from(shape_label(look, scale, window).width);
-                            let visible = self.detail_epoch.elapsed().as_millis() % 1000 < 500;
-                            text.child(
-                                div()
-                                    .absolute()
-                                    .left(px(label_width))
-                                    .top_0()
-                                    .opacity(if visible { 1. } else { 0. })
-                                    .child("_"),
-                            )
-                        }),
-                )
-            })
-    }
-
-    /// State-tinted wash behind the icon side; it fades with its content layer.
-    fn glow(&self, look: &Look, opacity: f32, radius: f32) -> Option<gpui::Div> {
-        if !look.has_icon || !look.has_text || look.glow == 0. || look.surface.a == 0. {
-            return None;
-        }
-        let alpha = look.glow * look.surface.a;
-        Some(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .size_full()
-                .rounded(px(radius))
-                .opacity(opacity)
-                .bg(linear_gradient(
-                    90.,
-                    linear_color_stop(color_alpha(look.icon, alpha), 0.),
-                    linear_color_stop(color_alpha(look.icon, 0.), 0.7),
-                )),
+        content_row(
+            look,
+            self.width.value(Instant::now()),
+            scale,
+            height,
+            radius,
+            opacity,
+            self.detail_epoch.elapsed().as_millis() % 1000 < 500,
+            window,
         )
     }
+}
+
+/// Icon and label row of one content layer, shared with the settings preview.
+#[allow(clippy::too_many_arguments)]
+fn content_row(
+    look: &Look,
+    width: f32,
+    scale: f32,
+    height: f32,
+    radius: f32,
+    opacity: f32,
+    cursor_visible: bool,
+    window: &Window,
+) -> gpui::Div {
+    if look.icon_path.starts_with("cute-sticker/") {
+        return sticker::render(look, width, height, scale, 0., opacity);
+    }
+    let icon_only = look.has_icon && !look.has_text;
+    let terminal = matches!(look.detail, theme::Detail::Terminal);
+    let padding = if terminal {
+        0.
+    } else if look.has_text {
+        if look.has_icon {
+            look.pad_icon * scale
+        } else {
+            look.pad * scale
+        }
+    } else {
+        0.
+    };
+    div()
+        .absolute()
+        .left(px(padding))
+        .when(icon_only || terminal, |row| {
+            row.w(px(width)).justify_center()
+        })
+        .top_0()
+        .h(px(height))
+        .flex()
+        .items_center()
+        .gap(px(look.gap * scale))
+        .opacity(opacity * look.content_opacity)
+        .when(look.has_icon, |row| {
+            let glyph = svg()
+                .path(look.icon_path.clone())
+                .size(px(look.icon_size * scale))
+                .text_color(rgb(look.icon));
+            let holder = div().flex_shrink_0().flex().items_center().justify_center();
+            row.child(match &look.icon_box {
+                Some(icon_box) => {
+                    let size = icon_box.size * scale;
+                    let corner = match icon_box.radius {
+                        Some(corner) => corner * scale,
+                        // Concentric with the card around it.
+                        None => (radius * size / height.max(1.)).clamp(0., 16. * scale),
+                    };
+                    let mut holder = holder
+                        .size(px(size))
+                        .rounded(px(corner.min(size / 2.)))
+                        .bg(icon_box.fill);
+                    if let Some((color, width)) = icon_box.border {
+                        holder = border_width(holder, width * scale).border_color(color);
+                    }
+                    holder.child(glyph)
+                }
+                None => holder.size(px(look.icon_size * scale)).child(glyph),
+            })
+        })
+        .when(look.has_text, |row| {
+            row.child(
+                div()
+                    .relative()
+                    .top(px(text_center_offset(look, scale, window)))
+                    .whitespace_nowrap()
+                    .text_size(px(look.text_size * scale))
+                    .line_height(px(look.text_size * scale * 20. / 14.))
+                    .font_family(look.font.clone())
+                    .font_weight(FontWeight(look.weight as f32))
+                    .text_color(rgb(look.foreground))
+                    .when(terminal, |text| {
+                        // Include the cursor in the flex item's width so the
+                        // complete icon + label + cursor group is centered.
+                        text.w(px(terminal_text_width(look, scale, window)))
+                            .flex_shrink_0()
+                    })
+                    .child(look.label.clone())
+                    .when(terminal, |text| {
+                        // The cursor follows the shaped label, not the card edge.
+                        // Keep its slot while hidden so blinking never resizes the card.
+                        let label_width = f32::from(shape_label(look, scale, window).width);
+                        let visible = cursor_visible;
+                        text.child(
+                            div()
+                                .absolute()
+                                .left(px(label_width))
+                                .top_0()
+                                .opacity(if visible { 1. } else { 0. })
+                                .child("_"),
+                        )
+                    }),
+            )
+        })
+}
+
+/// State-tinted wash behind the icon side; it fades with its content layer.
+fn glow(look: &Look, opacity: f32, radius: f32) -> Option<gpui::Div> {
+    if !look.has_icon || !look.has_text || look.glow == 0. || look.surface.a == 0. {
+        return None;
+    }
+    let alpha = look.glow * look.surface.a;
+    Some(
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .rounded(px(radius))
+            .opacity(opacity)
+            .bg(linear_gradient(
+                90.,
+                linear_color_stop(color_alpha(look.icon, alpha), 0.),
+                linear_color_stop(color_alpha(look.icon, 0.), 0.7),
+            )),
+    )
 }
 
 impl Render for OverlayView {
@@ -661,6 +741,37 @@ impl Render for OverlayView {
                     alpha > 0.001
                 });
         native_overlay::present(should_present);
+        let fade_on_hover = should_present
+            && self.state.settings.fade_on_hover
+            && self.state.settings.behaviour != "Button"
+            && !self.state.positioning;
+        if !fade_on_hover {
+            self.hover_poll = None;
+            self.hover.retarget(1., now);
+        } else if self.hover_poll.is_none() {
+            self.hover_poll = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor().timer(HOVER_POLL_INTERVAL).await;
+                    let over = native_overlay::pointer_over_card();
+                    let updated = view.update(cx, |view, cx| {
+                        let target = if over { HOVER_ALPHA } else { 1. };
+                        if (view.hover.to - target).abs() > 0.001 {
+                            view.hover.retarget(target, Instant::now());
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        if self.hover.active(now) {
+            window.request_animation_frame();
+        }
+        let hover = self.hover.value(now);
+        // DWM's acrylic ignores GPUI opacity; that theme fades the whole window.
+        native_overlay::set_window_alpha(if look.acrylic { hover } else { 1. });
         // A hidden, enabled surface stays ready for its next entrance. A disabled
         // overlay can retire as soon as its exit stops contributing pixels.
         let settled = !should_present
@@ -739,7 +850,8 @@ impl Render for OverlayView {
                 .left(px(gutter))
                 .top(px(gutter))
                 .w(px(width))
-                .h(px(height));
+                .h(px(height))
+                .opacity(hover);
             for (layer_look, weight) in &layers {
                 if layer_look.icon_path.starts_with("cute-sticker/") {
                     artwork = artwork.child(sticker::render(
@@ -818,7 +930,7 @@ impl Render for OverlayView {
             .h(px(height))
             .rounded(px(radius))
             // Acrylic slides away whole instead (see set_geometry); it cannot fade.
-            .opacity(if look.acrylic { 1. } else { alpha });
+            .opacity(if look.acrylic { 1. } else { alpha * hover });
         if look.surface.a > 0. {
             card = card.bg(bg);
         }
@@ -849,7 +961,7 @@ impl Render for OverlayView {
             );
         }
         for (layer_look, weight) in &layers {
-            if let Some(glow) = self.glow(layer_look, *weight, radius) {
+            if let Some(glow) = glow(layer_look, *weight, radius) {
                 contents = contents.child(glow);
             }
         }

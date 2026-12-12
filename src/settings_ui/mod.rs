@@ -8,6 +8,7 @@ pub(crate) mod assets;
 pub(crate) mod color;
 pub(crate) mod controls;
 pub(crate) mod live;
+pub(crate) mod modules;
 pub(crate) mod sections;
 pub(crate) mod shell;
 pub(crate) mod style;
@@ -25,31 +26,56 @@ use shell::nav::{Nav, SettingsTab};
 use std::{rc::Rc, time::Duration};
 use theme::Palette;
 
-/// Logical size of the settings window; also its minimum size.
-pub(crate) const WINDOW_WIDTH: f32 = 760.;
-pub(crate) const WINDOW_HEIGHT: f32 = 590.;
+/// Logical size the settings window opens at: 1100x900 physical at 125%.
+pub(crate) const WINDOW_WIDTH: f32 = 880.;
+pub(crate) const WINDOW_HEIGHT: f32 = 720.;
+/// Smallest logical size the settings window can be resized to.
+pub(crate) const WINDOW_MIN_WIDTH: f32 = 760.;
+pub(crate) const WINDOW_MIN_HEIGHT: f32 = 590.;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SettingsSnapshot {
     pub config: crate::Config,
     pub devices: Vec<crate::MicDevice>,
     pub output_devices: Vec<crate::AudioDevice>,
+    pub all_input_devices: Vec<crate::audio_devices::DeviceEntry>,
+    pub all_output_devices: Vec<crate::audio_devices::DeviceEntry>,
     pub mic_using_apps: Vec<crate::MicUsingApp>,
     pub overlay_displays: Vec<crate::OverlayDisplay>,
     pub system_fonts: Vec<crate::SystemFont>,
-    pub muted: bool,
+    pub muted: Option<bool>,
+}
+
+fn snapshot_mute(config: &crate::Config) -> Option<bool> {
+    let device = crate::indicator_device_id(&config.advanced.indicator_device, &config.hotkeys);
+    crate::mic_mute_state(device.as_deref()).ok()
 }
 
 impl SettingsSnapshot {
     fn load() -> Self {
+        let config = crate::load_config().unwrap_or_default();
+        let show_disabled = config.advanced.show_disabled_devices;
+        let show_disconnected = config.advanced.show_disconnected_devices;
         Self {
-            config: crate::load_config().unwrap_or_default(),
             devices: crate::capture_devices().unwrap_or_default(),
             output_devices: crate::render_devices().unwrap_or_default(),
+            all_input_devices: crate::audio_devices::list_devices(
+                true,
+                show_disabled,
+                show_disconnected,
+            )
+            .unwrap_or_default(),
+            all_output_devices: crate::audio_devices::list_devices(
+                false,
+                show_disabled,
+                show_disconnected,
+            )
+            .unwrap_or_default(),
             mic_using_apps: crate::current_mic_using_apps(),
             overlay_displays: crate::overlay_displays(),
             system_fonts: crate::system_fonts(),
-            muted: crate::mic_mute_state(None).unwrap_or(false),
+            muted: snapshot_mute(&config),
+            config,
         }
     }
 }
@@ -81,14 +107,21 @@ pub(crate) struct SettingsApp {
     pub closing: Option<std::time::Instant>,
     /// Set when the welcome sequence hands over to the main screen.
     pub main_intro: Option<std::time::Instant>,
+    config_error: Option<String>,
     _tasks: Vec<gpui::Task<()>>,
 }
 
 impl SettingsApp {
     fn new(snapshot: SettingsSnapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let palette = *cx.global::<Palette>();
-        let startup_tab = if settings_should_open_about() {
+        let startup_tab = if let Some(tab) = debug_startup_tab() {
+            tab
+        } else if settings_should_open_about() {
             SettingsTab::About
+        } else if settings_should_open_devices() {
+            SettingsTab::Devices
+        } else if settings_should_open_volume() {
+            SettingsTab::VolumeWheel
         } else {
             SettingsTab::Hotkeys
         };
@@ -105,15 +138,23 @@ impl SettingsApp {
             pending_hotkey_modal_after_nav: None,
             closing: None,
             main_intro: None,
+            config_error: None,
             _tasks: Vec::new(),
         };
         app._tasks.extend(live::start(window, cx));
+        if debug_arg("--hotkey-picker").is_some() {
+            app.hotkey_modal_request = Some(HotkeyModalRequest::Add {
+                preset_action: None,
+            });
+        }
         if settings_should_start_update() {
-            sections::about::check(&mut app, true, cx);
+            sections::about::check(&mut app, cx);
         } else {
             app._tasks.push(check_for_update(cx));
         }
-        app._tasks.push(check_for_beta(cx));
+        if crate::updater::is_prerelease_build() {
+            app._tasks.push(check_for_stable_rollback(cx));
+        }
         app.focus_handle.focus(window, cx);
         app
     }
@@ -125,20 +166,37 @@ impl SettingsApp {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut crate::Config),
     ) {
-        let mut config = crate::load_config().unwrap_or_else(|_| self.snapshot.config.clone());
-        let startup_was_enabled = config.startup.launch_on_startup;
-        let mica_was_enabled = crate::effective_settings_mica_enabled(&config);
-        update(&mut config);
-        crate::normalize_hotkeys(&mut config.hotkeys);
-        crate::normalize_overlay_config(&mut config.overlay);
-        crate::normalize_tray_icon_config(&mut config.tray_icon);
-        let _ = crate::save_config(&config);
-        if config.startup.launch_on_startup != startup_was_enabled {
-            let _ = crate::sync_startup_registration(config.startup.launch_on_startup);
-        }
-        crate::apply_live_config(&config, crate::config_modified_time());
+        let mica_was_enabled = self.palette.mica;
+        let result = crate::config_transaction(|config| {
+            update(config);
+            crate::normalize_hotkeys(&mut config.hotkeys);
+            crate::normalize_overlay_config(&mut config.overlay);
+            crate::normalize_tray_icon_config(&mut config.tray_icon);
+            crate::normalize_volume_config(&mut config.volume);
+            crate::merge_volume_custom_sounds(config);
+            Ok(())
+        });
+        let (config, modified) = match result {
+            Ok(saved) => saved,
+            Err(err) => {
+                self.config_error = Some(format!("Could not save settings. {err:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.config_error = None;
+        crate::apply_live_config(&config, modified);
+        crate::rebind_settings_audio_notifications();
+        self.snapshot.muted = snapshot_mute(&config);
         let mica = crate::effective_settings_mica_enabled(&config);
+        let devices_filter_changed = config.advanced.show_disabled_devices
+            != self.snapshot.config.advanced.show_disabled_devices
+            || config.advanced.show_disconnected_devices
+                != self.snapshot.config.advanced.show_disconnected_devices;
         self.snapshot.config = config;
+        if devices_filter_changed {
+            self.refresh_devices(cx);
+        }
         if mica != mica_was_enabled {
             self.set_mica(mica, cx);
         }
@@ -147,11 +205,22 @@ impl SettingsApp {
 
     /// Re-reads the config from disk (after import/reset or a tray change).
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
+        let modified = crate::config_modified_time();
         if let Ok(config) = crate::load_config() {
             let mica = crate::effective_settings_mica_enabled(&config);
             let changed_mica = mica != self.palette.mica;
             if self.snapshot.config != config {
+                crate::apply_live_config(&config, modified);
+                crate::rebind_settings_audio_notifications();
+                self.snapshot.muted = snapshot_mute(&config);
+                let devices_filter_changed = config.advanced.show_disabled_devices
+                    != self.snapshot.config.advanced.show_disabled_devices
+                    || config.advanced.show_disconnected_devices
+                        != self.snapshot.config.advanced.show_disconnected_devices;
                 self.snapshot.config = config;
+                if devices_filter_changed {
+                    self.refresh_devices(cx);
+                }
                 cx.notify();
             }
             if changed_mica {
@@ -161,11 +230,26 @@ impl SettingsApp {
     }
 
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let show_disabled = self.snapshot.config.advanced.show_disabled_devices;
+        let show_disconnected = self.snapshot.config.advanced.show_disconnected_devices;
         let devices = crate::capture_devices().unwrap_or_default();
         let output_devices = crate::render_devices().unwrap_or_default();
-        if devices != self.snapshot.devices || output_devices != self.snapshot.output_devices {
+        let all_input_devices =
+            crate::audio_devices::list_devices(true, show_disabled, show_disconnected)
+                .unwrap_or_default();
+        let all_output_devices =
+            crate::audio_devices::list_devices(false, show_disabled, show_disconnected)
+                .unwrap_or_default();
+        let changed = devices != self.snapshot.devices
+            || output_devices != self.snapshot.output_devices
+            || all_input_devices != self.snapshot.all_input_devices
+            || all_output_devices != self.snapshot.all_output_devices;
+        if changed {
             self.snapshot.devices = devices;
             self.snapshot.output_devices = output_devices;
+            self.snapshot.all_input_devices = all_input_devices;
+            self.snapshot.all_output_devices = all_output_devices;
+            self.sections.devices.refresh_open_properties();
             cx.notify();
         }
     }
@@ -185,6 +269,9 @@ impl SettingsApp {
         self.closing = Some(std::time::Instant::now());
         if self.snapshot.config.welcome_completed {
             self.update_config(cx, |config| config.hotkeys_paused = false);
+        } else if self.snapshot.config.welcome_hotkey_trial {
+            // Closed on the last welcome screen: hotkeys go back off until it is finished.
+            self.update_config(cx, |config| config.welcome_hotkey_trial = false);
         }
         cx.spawn(async move |_, cx| {
             cx.background_executor()
@@ -241,6 +328,18 @@ impl Render for SettingsApp {
             .opacity(1. - ease)
             .child(body)
             .child(shell::titlebar::render(self, window, cx))
+            .children(self.config_error.as_ref().map(|error| {
+                div()
+                    .absolute()
+                    .bottom(px(20.))
+                    .left(px(24.))
+                    .right(px(24.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(palette.window_bg.hsla())
+                    .child(error.clone())
+            }))
             .children(
                 self.snapshot
                     .config
@@ -278,16 +377,45 @@ fn check_for_update(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
     )
 }
 
-fn check_for_beta(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
+fn check_for_stable_rollback(cx: &mut Context<SettingsApp>) -> gpui::Task<()> {
     spawn_background_check(
         cx,
-        crate::check_for_beta(),
-        sections::about::background_beta_check_completed,
+        crate::check_for_stable_rollback(),
+        sections::about::background_rollback_check_completed,
     )
 }
 
 pub(crate) fn settings_should_open_about() -> bool {
     std::env::args().any(|arg| arg == "--about" || arg == "--about-update")
+}
+
+/// Debug builds only: `--tab=<Debug name>` (e.g. `--tab=VolumeOsd`) opens
+/// that page directly, for screenshots.
+fn debug_startup_tab() -> Option<SettingsTab> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let name = std::env::args().find_map(|arg| arg.strip_prefix("--tab=").map(str::to_owned))?;
+    SettingsTab::ALL
+        .iter()
+        .copied()
+        .find(|tab| format!("{tab:?}").eq_ignore_ascii_case(&name))
+}
+
+/// Value of a `--name=value` argument, in debug builds only.
+pub(crate) fn debug_arg(prefix: &str) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::args().find_map(|arg| arg.strip_prefix(prefix).map(str::to_owned))
+}
+
+fn settings_should_open_volume() -> bool {
+    std::env::args().any(|arg| arg == "--volume")
+}
+
+fn settings_should_open_devices() -> bool {
+    std::env::args().any(|arg| arg == "--devices")
 }
 
 pub(crate) fn settings_should_start_update() -> bool {
@@ -300,16 +428,23 @@ pub(crate) fn run() -> Result<()> {
     gpui::Application::with_platform(platform)
         .with_assets(assets::SettingsAssets)
         .run(|cx: &mut App| {
+            cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
             assets::register_fonts(cx);
             // No hotkey editor is open yet, so a set pause flag is left over
             // from a settings process that died mid-edit.
-            if let Err(err) = crate::clear_stale_hotkey_pause() {
+            crate::ensure_v2_config_backup();
+            if let Err(err) = crate::clear_stale_hotkey_pause(true) {
                 eprintln!("failed to clear stale hotkey pause: {err:?}");
             }
             let snapshot = SettingsSnapshot::load();
             let mica = crate::effective_settings_mica_enabled(&snapshot.config);
             cx.set_global(Palette::load(mica));
             let window_size = size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT));
+            // Debug: `--preview-at=X,Y` opens at that screen pixel, unfocused.
+            let preview_at = debug_arg("--preview-at=").and_then(|value| {
+                let (x, y) = value.split_once(',')?;
+                Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?))
+            });
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -321,10 +456,10 @@ pub(crate) fn run() -> Result<()> {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_min_size: Some(window_size),
+                window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
                 is_resizable: true,
-                focus: true,
-                show: true,
+                focus: preview_at.is_none(),
+                show: preview_at.is_none(),
                 window_background: if mica {
                     WindowBackgroundAppearance::MicaBackdrop
                 } else {
@@ -341,6 +476,17 @@ pub(crate) fn run() -> Result<()> {
                         if let Ok(handle) = HasWindowHandle::window_handle(window) {
                             if let RawWindowHandle::Win32(raw) = handle.as_raw() {
                                 crate::install_settings_window_guard(raw.hwnd.get());
+                                if let Some((x, y)) = preview_at {
+                                    // A hidden window keeps the system default size.
+                                    let scale = window.scale_factor();
+                                    crate::show_settings_preview_window(
+                                        raw.hwnd.get(),
+                                        x,
+                                        y,
+                                        (WINDOW_WIDTH * scale) as i32,
+                                        (WINDOW_HEIGHT * scale) as i32,
+                                    );
+                                }
                             }
                         }
                     });

@@ -2,7 +2,7 @@ name: Build Windows app and draft release
 
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -32,6 +32,7 @@ jobs:
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       tag: ${{ steps.metadata.outputs.tag }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,8 +49,10 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $tag"
           }
+          $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
 
       - name: Set up Rust and native build tools
         run: |
@@ -119,6 +122,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ needs.build.outputs.tag }}
       RELEASE_VERSION: ${{ needs.build.outputs.version }}
+      IS_PRERELEASE: ${{ needs.build.outputs.prerelease }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -163,6 +167,17 @@ jobs:
                 exit 1
               fi
             fi
-            gh release create "$RELEASE_TAG" release-assets/* --draft --target "$GITHUB_SHA" --title "silence! v$RELEASE_VERSION" --generate-notes
+            create_args=(
+              "$RELEASE_TAG"
+              release-assets/*
+              --draft
+              --target "$GITHUB_SHA"
+              --title "silence! v$RELEASE_VERSION"
+              --generate-notes
+            )
+            if [[ "$IS_PRERELEASE" == 'true' ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${create_args[@]}"
           fi
           gh release view "$RELEASE_TAG" --json url --jq '.url' >> "$GITHUB_STEP_SUMMARY"

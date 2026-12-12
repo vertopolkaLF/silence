@@ -4,6 +4,7 @@
 //! (`settings_window_proc`) and are forwarded here:
 //! - `WM_AUDIO_MUTE_STATE_CHANGED` / `WM_AUDIO_ENDPOINT_CHANGED` from the same
 //!   COM audio callbacks the tray uses, registered for this window;
+//! - `WM_DEVICE_PROPERTIES_CHANGED` / `WM_OUTPUT_VOLUME_CHANGED` for device levels;
 //! - `WM_CONFIG_CHANGED` posted by the tray after it saves `config.json`;
 //! - `WM_DISPLAYCHANGE` for the overlay display list.
 //!
@@ -17,9 +18,12 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveEvent {
     MuteChanged,
+    DevicePropertiesChanged,
     EndpointsChanged,
     ConfigChanged,
     DisplaysChanged,
+    OpenDevices,
+    OpenAbout,
 }
 
 static EVENTS: Lazy<(flume::Sender<LiveEvent>, flume::Receiver<LiveEvent>)> =
@@ -62,7 +66,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     &RUNTIME
 }
 
-pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task<()>; 2] {
+pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task<()>; 3] {
     if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) {
         if let raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw() {
             crate::register_settings_audio_notifications(raw.hwnd.get());
@@ -75,18 +79,43 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
             let mut events = vec![first];
             events.extend(receiver.try_iter());
             let alive = this.update(cx, |app, cx| {
+                if events.contains(&LiveEvent::OpenAbout) {
+                    app.nav.select(super::shell::nav::SettingsTab::About);
+                    cx.notify();
+                }
+                if events.contains(&LiveEvent::OpenDevices) {
+                    app.nav.select(super::shell::nav::SettingsTab::Devices);
+                    app.refresh_devices(cx);
+                    cx.notify();
+                }
                 if events.contains(&LiveEvent::EndpointsChanged) {
                     crate::rebind_settings_audio_notifications();
+                    crate::watch_settings_device_properties(None);
+                    crate::watch_settings_device_properties(
+                        app.sections
+                            .devices
+                            .open_properties()
+                            .map(|open| open.id.as_str()),
+                    );
                     app.refresh_devices(cx);
                 }
                 if events.iter().any(|event| {
                     matches!(event, LiveEvent::MuteChanged | LiveEvent::EndpointsChanged)
                 }) {
-                    let muted = crate::mic_mute_state(None).unwrap_or(app.snapshot.muted);
+                    let muted = super::snapshot_mute(&app.snapshot.config);
                     if muted != app.snapshot.muted {
                         app.snapshot.muted = muted;
                         cx.notify();
                     }
+                }
+                if events.iter().any(|event| {
+                    matches!(
+                        event,
+                        LiveEvent::DevicePropertiesChanged | LiveEvent::EndpointsChanged
+                    )
+                }) && app.sections.devices.refresh_open_properties()
+                {
+                    cx.notify();
                 }
                 if events.contains(&LiveEvent::ConfigChanged) {
                     app.reload_config(cx);
@@ -110,6 +139,7 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                 .timer(Duration::from_millis(crate::MIC_IN_USE_REFRESH_MS))
                 .await;
             let alive = this.update(cx, |app, cx| {
+                crate::prune_finished_audio();
                 let apps = crate::current_mic_using_apps();
                 if apps != app.snapshot.mic_using_apps {
                     app.snapshot.mic_using_apps = apps;
@@ -121,5 +151,42 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
             }
         }
     });
-    [events, mic_apps]
+    let peak_meters = cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let active_ids: Option<(Vec<String>, Vec<String>)> = this
+                .read_with(cx, |app, _| {
+                    if app.nav.displayed_tab != super::shell::nav::SettingsTab::Devices {
+                        return None;
+                    }
+                    Some(app.sections.devices.metered_device_ids(&app.snapshot))
+                })
+                .ok()
+                .flatten();
+            let Some((ids, input_ids)) = active_ids else {
+                crate::audio_devices::sync_capture_meter_streams(&[]);
+                continue;
+            };
+            crate::audio_devices::sync_capture_meter_streams(&input_ids);
+            if ids.is_empty() {
+                continue;
+            }
+            let sampled = cx
+                .background_executor()
+                .spawn(async move { crate::audio_devices::sample_peak_levels(&ids) })
+                .await;
+            let alive = this.update(cx, |app, cx| {
+                if app.sections.devices.update_peaks(sampled) {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                crate::audio_devices::sync_capture_meter_streams(&[]);
+                break;
+            }
+        }
+    });
+    [events, mic_apps, peak_meters]
 }

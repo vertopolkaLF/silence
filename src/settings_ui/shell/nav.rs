@@ -1,6 +1,10 @@
 //! Sidebar tabs and the tab-switch state machine (ported from `gui/tabs.rs`).
 //! A switch slides the outgoing and incoming panels for 300ms; clicks during
 //! a slide queue only the latest destination.
+//!
+//! Microphone and Volume pages live in collapsible groups. Only one group is
+//! expanded, and choosing a page inside a closed group opens it.
+use crate::settings_ui::modules::ModuleId;
 use gpui::ScrollHandle;
 use std::time::{Duration, Instant};
 
@@ -20,10 +24,15 @@ pub(crate) enum SettingsTab {
     Devices,
     HoldToMute,
     Sounds,
+    Themes,
     Overlay,
     TrayIcon,
     AutoMute,
     About,
+    VolumeWheel,
+    VolumeOsd,
+    VolumeMusic,
+    VolumeTray,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,14 +53,20 @@ pub(crate) struct TabTransition {
 }
 
 impl SettingsTab {
+    /// Visual order. Drives the content slide direction.
     pub const ALL: &'static [Self] = &[
         Self::Hotkeys,
         Self::Devices,
         Self::Sounds,
+        Self::Themes,
         Self::Overlay,
-        Self::HoldToMute,
         Self::TrayIcon,
+        Self::HoldToMute,
         Self::AutoMute,
+        Self::VolumeWheel,
+        Self::VolumeOsd,
+        Self::VolumeMusic,
+        Self::VolumeTray,
         Self::General,
         Self::About,
     ];
@@ -60,13 +75,37 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Devices => "Devices",
-            Self::HoldToMute => "Hold to Mute",
+            Self::HoldToMute => "Hold to mute",
             Self::Hotkeys => "Hotkeys",
             Self::Sounds => "Sounds",
+            Self::Themes => "Themes",
             Self::Overlay => "Overlay",
-            Self::TrayIcon => "Tray Icon",
-            Self::AutoMute => "Auto-Mute",
+            Self::TrayIcon => "Tray icon",
+            Self::AutoMute => "Auto mute",
             Self::About => "About",
+            Self::VolumeWheel => "Wheel & clicks",
+            Self::VolumeOsd => "OSD",
+            Self::VolumeMusic => "Music",
+            Self::VolumeTray => "Tray icon",
+        }
+    }
+
+    /// Group that owns this page, if it is not a global page.
+    pub fn module(self) -> Option<ModuleId> {
+        match self {
+            Self::Overlay | Self::TrayIcon | Self::HoldToMute | Self::AutoMute => {
+                Some(ModuleId::Microphone)
+            }
+            Self::VolumeWheel
+            | Self::VolumeOsd
+            | Self::VolumeMusic
+            | Self::VolumeTray => Some(ModuleId::Volume),
+            Self::Hotkeys
+            | Self::Devices
+            | Self::Sounds
+            | Self::Themes
+            | Self::General
+            | Self::About => None,
         }
     }
 
@@ -74,14 +113,19 @@ impl SettingsTab {
     pub fn icon(self) -> &'static str {
         match self {
             Self::General => "settings-linear",
-            Self::Devices => "microphone-3-linear",
+            Self::Devices => "headphones-round-sound-linear",
             Self::HoldToMute => "oven-mitts-linear",
             Self::Hotkeys => "keyboard-linear",
-            Self::Sounds => "volume-loud-linear",
+            Self::Sounds => "music-note-2-linear",
+            Self::Themes => "pallete-2-linear",
             Self::Overlay => "monitor-linear",
             Self::TrayIcon => "widget-linear",
             Self::AutoMute => "clock-circle-linear",
             Self::About => "info-circle-linear",
+            Self::VolumeWheel => "mouse-linear",
+            Self::VolumeOsd => "slider-minimalistic-horizontal-linear",
+            Self::VolumeMusic => "vinyl-linear",
+            Self::VolumeTray => "widget-linear",
         }
     }
 
@@ -89,14 +133,19 @@ impl SettingsTab {
     pub fn active_icon(self) -> &'static str {
         match self {
             Self::General => "settings-bold",
-            Self::Devices => "microphone-3-bold",
+            Self::Devices => "headphones-round-sound-bold",
             Self::HoldToMute => "oven-mitts-bold",
             Self::Hotkeys => "keyboard-bold",
-            Self::Sounds => "volume-loud-bold",
+            Self::Sounds => "music-note-2-bold",
+            Self::Themes => "pallete-2-bold",
             Self::Overlay => "monitor-bold",
             Self::TrayIcon => "widget-bold",
             Self::AutoMute => "clock-circle-bold",
             Self::About => "info-circle-bold",
+            Self::VolumeWheel => "mouse-bold",
+            Self::VolumeOsd => "slider-minimalistic-horizontal-bold",
+            Self::VolumeMusic => "vinyl-bold",
+            Self::VolumeTray => "widget-bold",
         }
     }
 
@@ -115,9 +164,14 @@ impl SettingsTab {
                 s!("general-import-export", "Import/Export"),
             ],
             Self::Devices => &[s!("devices-overview", "Devices")],
+            Self::Themes => &[s!("themes-gallery", "Themes")],
             Self::HoldToMute => &[s!("hold-to-mute-overview", "Hold to Mute")],
             Self::Hotkeys => &[s!("hotkeys-overview", "Hotkeys")],
-            Self::Sounds => &[s!("sounds-overview", "Sounds")],
+            Self::Sounds => &[
+                s!("sounds-overview", "Microphone"),
+                s!("sounds-volume", "Volume"),
+                s!("sounds-files", "Files"),
+            ],
             Self::Overlay => &[
                 s!("overlay-overview", "Overlay"),
                 s!("overlay-appearance", "Appearance"),
@@ -127,8 +181,12 @@ impl SettingsTab {
                 s!("tray-icon-overview", "Tray Icon"),
                 s!("tray-icon-mic-in-use", "Mic in use"),
             ],
-            Self::AutoMute => &[s!("auto-mute-overview", "Auto-Mute")],
+            Self::AutoMute => &[s!("auto-mute-overview", "Auto mute")],
             Self::About => &[s!("about-overview", "About")],
+            Self::VolumeWheel => &[s!("volume-wheel", "Wheel & clicks")],
+            Self::VolumeOsd => &[s!("volume-osd", "OSD")],
+            Self::VolumeMusic => &[s!("volume-music", "Music")],
+            Self::VolumeTray => &[s!("volume-tray-icon", "Tray icon")],
         }
     }
 
@@ -144,10 +202,30 @@ impl SettingsTab {
     }
 }
 
+/// Pages inside a sidebar group, top to bottom.
+pub(crate) fn module_tabs(module: ModuleId) -> &'static [SettingsTab] {
+    match module {
+        ModuleId::Microphone => &[
+            SettingsTab::Overlay,
+            SettingsTab::TrayIcon,
+            SettingsTab::HoldToMute,
+            SettingsTab::AutoMute,
+        ],
+        ModuleId::Volume => &[
+            SettingsTab::VolumeWheel,
+            SettingsTab::VolumeOsd,
+            SettingsTab::VolumeMusic,
+            SettingsTab::VolumeTray,
+        ],
+    }
+}
+
 pub(crate) struct Nav {
     pub active_tab: SettingsTab,
     pub displayed_tab: SettingsTab,
     pub active_section: &'static str,
+    /// Microphone or Volume rows currently expanded. At most one.
+    pub expanded_module: Option<ModuleId>,
     pub transition: Option<TabTransition>,
     pub transition_id: u64,
     pub pending_tab: Option<SettingsTab>,
@@ -157,8 +235,29 @@ pub(crate) struct Nav {
     pub scroll: ScrollHandle,
     /// Scroll handle kept for the outgoing panel during a slide.
     pub outgoing_scroll: ScrollHandle,
-    /// Smooth scroll toward a section: (start offset, target offset, start time).
-    pub smooth_scroll: Option<(f32, f32, Instant)>,
+    /// Animated scroll in progress (section jump or mouse wheel).
+    pub smooth_scroll: Option<SmoothScroll>,
+}
+
+/// Scroll offset animating from `from` to `to` (content pixels, positive down).
+#[derive(Clone, Copy)]
+pub(crate) struct SmoothScroll {
+    pub from: f32,
+    pub to: f32,
+    pub started: Instant,
+    pub duration_ms: f32,
+    pub easing: crate::settings_ui::anim::Easing,
+}
+
+impl SmoothScroll {
+    pub fn value(&self) -> f32 {
+        let t = self.progress();
+        self.from + (self.to - self.from) * self.easing.apply(t)
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.started.elapsed().as_secs_f32() * 1000. / self.duration_ms).min(1.)
+    }
 }
 
 impl Nav {
@@ -167,6 +266,7 @@ impl Nav {
             active_tab: tab,
             displayed_tab: tab,
             active_section: tab.first_section_id(),
+            expanded_module: tab.module().or(Some(ModuleId::Microphone)),
             transition: None,
             transition_id: 0,
             pending_tab: None,
@@ -179,6 +279,9 @@ impl Nav {
 
     /// Sidebar click / programmatic navigation.
     pub fn select(&mut self, next: SettingsTab) {
+        if let Some(module) = next.module() {
+            self.expanded_module = Some(module);
+        }
         if let Some(current) = self.transition {
             if current.to != next {
                 // The latest user intent replaces any older queued tab.
@@ -190,6 +293,16 @@ impl Nav {
             return;
         }
         self.start(next);
+    }
+
+    /// Opens a group, or closes it when it is already the open one.
+    /// The other group closes so the sidebar never stacks both lists.
+    pub fn toggle_module_group(&mut self, module: ModuleId) {
+        self.expanded_module = if self.expanded_module == Some(module) {
+            None
+        } else {
+            Some(module)
+        };
     }
 
     fn start(&mut self, next: SettingsTab) {

@@ -38,6 +38,7 @@ pub(crate) struct Palette {
     pub accent_text: Oklch,
     pub accent_strong: Oklch,
     pub accent_soft: Oklch,
+    pub accent_soft_hover: Oklch,
     pub success: Oklch,
     pub danger: Oklch,
     pub danger_hover: Oklch,
@@ -47,6 +48,7 @@ pub(crate) struct Palette {
     pub shadow_soft: Oklch,
     pub shadow_medium: Oklch,
     pub shadow_faint: Oklch,
+    pub scrim: Oklch,
     pub highlight_line: Oklch,
     pub on_accent: Oklch,
 }
@@ -82,7 +84,9 @@ impl Palette {
             surface,
             window_bg: bg,
             content_bg: surface,
-            select_menu_bg: surface_2,
+            // Floating menus and tooltips: the window's material one step
+            // lifted, with a trace of the accent hue.
+            select_menu_bg: wa.relative(25., 0.1),
             hotkey_panel_bg: surface,
             surface_2,
             surface_3,
@@ -103,6 +107,7 @@ impl Palette {
             accent_text,
             accent_strong: mix(wa, None, neutral_bg, Some(18.)),
             accent_soft: mix(wa, None, bg, Some(78.)),
+            accent_soft_hover: mix(wa, None, bg, Some(72.)),
             success: oklch(69.59, 0.1491, 162.48),
             danger,
             danger_hover: oklch(67., 0.22, 29.),
@@ -112,6 +117,7 @@ impl Palette {
             shadow_soft: gray(0., 10.),
             shadow_medium: gray(0., 20.),
             shadow_faint: gray(0., 5.),
+            scrim: gray(0., 60.),
             highlight_line: gray(100., 3.),
             on_accent: gray(100., 100.),
         };
@@ -129,7 +135,7 @@ impl Palette {
         self.surface = mix(gray(0., 20.), Some(98.), wa, Some(5.));
         self.window_bg = self.bg;
         self.content_bg = self.surface;
-        self.select_menu_bg = mix_pct(oklch(25.5, 0.006, 286.), 99., wa);
+        self.select_menu_bg = wa.relative(26., 0.1);
         self.hotkey_panel_bg = mix_pct(oklch(17.5, 0.006, 286.), 99., wa);
         self.surface_2 = mix_pct(oklch(40., 0.006, 286.), 15., TRANSPARENT);
         self.surface_3 = mix_pct(oklch(48., 0.007, 286.), 20., TRANSPARENT);
@@ -147,14 +153,56 @@ impl Palette {
         self.accent_text = mix_pct(self.text, 40., wa);
         self.surface_hover = mix_pct(self.surface_2, 82., self.accent_text);
         self.accent_soft = mix_pct(wa, 18., TRANSPARENT);
+        self.accent_soft_hover = mix_pct(wa, 24., TRANSPARENT);
         self.surface_danger = mix_pct(self.danger, 10., self.surface_2);
         self.surface_danger_hover = mix_pct(self.danger, 18., self.surface_3);
         self.highlight_line = gray(100., 2.);
     }
 
+    /// `color` laid over `base` at one of the shared [`Tint`] strengths. The one
+    /// recipe for tinted fills, so a selected tile, a lit icon and a menu hover
+    /// read the same on every page.
+    pub fn tint(&self, color: Oklch, level: Tint, base: Oklch) -> Oklch {
+        mix_pct(color, level.pct(), base)
+    }
+
     /// `--surface-color-N` (1-based like the stylesheet).
     pub fn surface_color(&self, n: usize) -> Oklch {
         self.surface_color[n.clamp(1, 5) - 1]
+    }
+}
+
+/// Strengths for [`Palette::tint`]. Neutral washes use `text`, state washes
+/// use `accent` or `danger`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Tint {
+    /// 4%: hover wash on a large row.
+    Faint,
+    /// 6%: resting fill of a chip or tile; hover in a menu.
+    Wash,
+    /// 8%: hairline divider inside a popover.
+    Line,
+    /// 10%: quiet hint, such as an active row or a notice strip.
+    Hint,
+    /// 16%: a selected tile, a lit icon tile or a toned menu hover.
+    Selected,
+    /// 22%: hover over a selected fill.
+    SelectedHover,
+    /// 28%: a live state, such as a key being recorded.
+    Strong,
+}
+
+impl Tint {
+    pub const fn pct(self) -> f32 {
+        match self {
+            Self::Faint => 4.,
+            Self::Wash => 6.,
+            Self::Line => 8.,
+            Self::Hint => 10.,
+            Self::Selected => 16.,
+            Self::SelectedHover => 22.,
+            Self::Strong => 28.,
+        }
     }
 }
 

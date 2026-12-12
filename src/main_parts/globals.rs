@@ -9,11 +9,19 @@ static TRAY_ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static SETTINGS_MICA_ENABLED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MESSAGE: Lazy<u32> =
     Lazy::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+static SHELLHOOK_MESSAGE: Lazy<u32> =
+    Lazy::new(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) });
+static WINDOWS_BUILD_NUMBER: Lazy<u32> = Lazy::new(|| windows_build_number().unwrap_or(0));
 
 thread_local! {
     static AUDIO_NOTIFICATION_REGISTRATION: RefCell<Option<AudioNotificationRegistration>> =
         const { RefCell::new(None) };
 }
+static VOICE_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
+static VOICE_STREAM_ALIVE: AtomicBool = AtomicBool::new(false);
+/// GetTickCount64 time (ms) of the last confirmed speech, published
+/// by the voice capture thread (voice_activity.rs).
+static VOICE_LAST_SPEECH_MS: AtomicU64 = AtomicU64::new(0);
 static SETTINGS_GAMEPAD_HELD: Lazy<Mutex<HashSet<GamepadInput>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
 static SETTINGS_MOUSE_HELD: Lazy<Mutex<Vec<u32>>> = Lazy::new(|| Mutex::new(Vec::new()));
@@ -21,9 +29,6 @@ static SETTINGS_MOUSE_PRESSED_SHORTCUT: Lazy<Mutex<Option<Shortcut>>> =
     Lazy::new(|| Mutex::new(None));
 static TRAY_DEVICE_COMMANDS: Lazy<Mutex<HashMap<usize, TrayDeviceCommand>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-static LAST_MIC_IN_USE_REFRESH: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
-static NORMALIZED_AUDIO_DEVICE_NAMES: Lazy<Mutex<HashSet<(String, String)>>> =
-    Lazy::new(|| Mutex::new(HashSet::new()));
 static CAPTURE_PREMUTE_VOLUMES: Lazy<Mutex<HashMap<String, f32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static PENDING_NOTIFICATION_ACTION: Lazy<Mutex<Option<NotificationAction>>> =
@@ -69,11 +74,17 @@ struct IPolicyConfigVtbl {
     SetProcessingPeriod: unsafe extern "system" fn(*mut c_void, PCWSTR, *const i64) -> HRESULT,
     GetShareMode: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void) -> HRESULT,
     SetShareMode: unsafe extern "system" fn(*mut c_void, PCWSTR, *const c_void) -> HRESULT,
-    GetPropertyValue:
-        unsafe extern "system" fn(*mut c_void, PCWSTR, *const c_void, *mut PROPVARIANT) -> HRESULT,
+    GetPropertyValue: unsafe extern "system" fn(
+        *mut c_void,
+        PCWSTR,
+        i32,
+        *const c_void,
+        *mut PROPVARIANT,
+    ) -> HRESULT,
     SetPropertyValue: unsafe extern "system" fn(
         *mut c_void,
         PCWSTR,
+        i32,
         *const c_void,
         *const PROPVARIANT,
     ) -> HRESULT,

@@ -1,15 +1,43 @@
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum GamepadSource {
+    XInput(u32),
+    Gilrs(gilrs::GamepadId),
+}
+
+static GAMEPAD_INPUT_SOURCES: Lazy<Mutex<HashMap<GamepadSource, HashSet<GamepadInput>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static LAST_GAMEPAD_INPUT_TICK: AtomicU64 = AtomicU64::new(0);
+const GAMEPAD_STICK_DEADZONE: f32 = 0.28;
+const GAMEPAD_TRIGGER_DEADZONE: f32 = 0.12;
+
+fn note_gamepad_activity() {
+    LAST_GAMEPAD_INPUT_TICK.fetch_max(unsafe { GetTickCount64() }, Ordering::Relaxed);
+}
+
+fn gamepad_analog_level(value: f32, deadzone: f32) -> i8 {
+    if value.abs() <= deadzone {
+        return 0;
+    }
+    (value * 8.0).round() as i8
+}
+
 fn start_xinput_monitor(enable_hotkeys: bool) {
     if XINPUT_MONITOR_STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
     thread::spawn(move || {
         let mut previous_buttons = [0_u16; 4];
+        let mut previous_analog_levels = [([0_i8; 4], [0_i8; 2]); 4];
         let mut previous_left_trigger = [false; 4];
         let mut previous_right_trigger = [false; 4];
         let mut previous_connected = [false; 4];
         loop {
             if !gamepad_monitoring_needed(enable_hotkeys) {
-                reset_gamepad_input_state(enable_hotkeys);
+                reset_gamepad_backend(true, enable_hotkeys);
+                previous_buttons.fill(0);
+                previous_analog_levels.fill(Default::default());
+                previous_left_trigger.fill(false);
+                previous_right_trigger.fill(false);
                 thread::sleep(Duration::from_millis(GAMEPAD_INACTIVE_POLL_MS));
                 continue;
             }
@@ -22,6 +50,9 @@ fn start_xinput_monitor(enable_hotkeys: bool) {
                 any_connected |= connected;
                 if connected != previous_connected[user_index as usize] {
                     previous_connected[user_index as usize] = connected;
+                    if !connected {
+                        disconnect_gamepad(GamepadSource::XInput(user_index), enable_hotkeys);
+                    }
                     eprintln!(
                         "xinput controller {} {}",
                         user_index,
@@ -34,6 +65,7 @@ fn start_xinput_monitor(enable_hotkeys: bool) {
                 }
                 if !connected {
                     previous_buttons[user_index as usize] = 0;
+                    previous_analog_levels[user_index as usize] = Default::default();
                     previous_left_trigger[user_index as usize] = false;
                     previous_right_trigger[user_index as usize] = false;
                     continue;
@@ -41,11 +73,34 @@ fn start_xinput_monitor(enable_hotkeys: bool) {
 
                 let buttons = state.Gamepad.wButtons.0;
                 let changed = buttons ^ previous_buttons[user_index as usize];
+                let sticks = [
+                    state.Gamepad.sThumbLX,
+                    state.Gamepad.sThumbLY,
+                    state.Gamepad.sThumbRX,
+                    state.Gamepad.sThumbRY,
+                ]
+                .map(|value| {
+                    gamepad_analog_level(f32::from(value) / 32768.0, GAMEPAD_STICK_DEADZONE)
+                });
+                let triggers =
+                    [state.Gamepad.bLeftTrigger, state.Gamepad.bRightTrigger].map(|value| {
+                        gamepad_analog_level(f32::from(value) / 255.0, GAMEPAD_TRIGGER_DEADZONE)
+                    });
+                let previous_levels = &mut previous_analog_levels[user_index as usize];
+                if changed != 0 || *previous_levels != (sticks, triggers) {
+                    *previous_levels = (sticks, triggers);
+                    note_gamepad_activity();
+                }
                 if changed != 0 {
                     for (mask, input) in xinput_button_inputs() {
                         if changed & mask != 0 {
                             let down = buttons & mask != 0;
-                            handle_gamepad_input_change(input, down, enable_hotkeys);
+                            handle_gamepad_input_change(
+                                GamepadSource::XInput(user_index),
+                                input,
+                                down,
+                                enable_hotkeys,
+                            );
                         }
                     }
                     previous_buttons[user_index as usize] = buttons;
@@ -58,6 +113,7 @@ fn start_xinput_monitor(enable_hotkeys: bool) {
                 if left_trigger != previous_left_trigger[user_index as usize] {
                     previous_left_trigger[user_index as usize] = left_trigger;
                     handle_gamepad_input_change(
+                        GamepadSource::XInput(user_index),
                         GamepadInput::Button {
                             button: GamepadButton::LeftTrigger2,
                         },
@@ -73,6 +129,7 @@ fn start_xinput_monitor(enable_hotkeys: bool) {
                 if right_trigger != previous_right_trigger[user_index as usize] {
                     previous_right_trigger[user_index as usize] = right_trigger;
                     handle_gamepad_input_change(
+                        GamepadSource::XInput(user_index),
                         GamepadInput::Button {
                             button: GamepadButton::RightTrigger2,
                         },
@@ -192,16 +249,20 @@ fn run_background_app() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
-    if !settings_window_exists()
-        && let Err(err) = clear_stale_hotkey_pause()
-    {
+    ensure_startup_registration();
+    ensure_v2_config_backup();
+    if let Err(err) = clear_stale_hotkey_pause(false) {
         eprintln!("failed to clear stale hotkey pause: {err:?}");
     }
     let instance = unsafe { GetModuleHandleW(None)? };
     register_class(instance.into())?;
     let hwnd = create_message_window(instance.into())?;
-    let muted = indicator_mute_state().unwrap_or(false);
-    let mic_in_use = current_mic_in_use().unwrap_or(false);
+    let muted = indicator_mute_state().ok();
+    let mic_in_use = if microphone_module_enabled() {
+        current_mic_in_use().unwrap_or(false)
+    } else {
+        false
+    };
     let overlay_config = STATE.lock().unwrap().overlay.clone();
     {
         let mut state = STATE.lock().unwrap();
@@ -209,27 +270,34 @@ fn run_background_app() -> Result<()> {
         state.muted = muted;
         state.mic_in_use = mic_in_use;
     }
+    start_background_workers();
     register_notification_integration();
-    updater::cleanup_downloads_after_startup();
-    let showed_updated_toast = maybe_show_updated_notification();
-    if !development_tools_enabled() {
-        start_beta_notice_check(showed_updated_toast);
-    }
+    maybe_show_updated_notification();
     if !launched_from_installer() && !development_tools_enabled() {
         start_update_check();
     }
     let sound_settings = STATE.lock().unwrap().sound_settings.clone();
-    native_overlay::init(instance.into(), muted, &overlay_config)?;
+    native_overlay::init(instance.into(), muted.unwrap_or(true), &overlay_config)?;
     apply_overlay_visibility();
     prime_sound_assets(&sound_settings);
 
-    install_keyboard_hook(instance.into())?;
-    install_mouse_hook(instance.into())?;
+    // Flags go up before the hooks so the first wheel or volume key is covered.
+    mark_tray_input_hooks_ready();
+    bt_media::install(hwnd, *WINDOWS_BUILD_NUMBER);
+    spawn_input_hook_thread()?;
+    prime_lock_keys();
     if gamepad_monitoring_needed(true) {
         ensure_gamepad_monitors(true);
     }
     ensure_audio_notification_registration();
+    queue_bluetooth_handsfree_sync();
+    // Seed the default microphone so the first real switch shows the OSD.
+    on_capture_endpoints_changed();
+    if volume_module_enabled() {
+        prewarm_volume_ui();
+    }
     add_tray_icon(hwnd)?;
+    add_volume_tray_icon(hwnd);
     if !STATE.lock().unwrap().welcome_completed {
         open_settings_window();
     }
@@ -237,7 +305,10 @@ fn run_background_app() -> Result<()> {
     apply_pending_notification_action();
     unsafe {
         let _ = SetTimer(hwnd, ID_STATE_TIMER, 250, None);
+        let _ = SetTimer(hwnd, ID_HOOK_HEALTH_TIMER, wheel_refresh_ms(), None);
     }
+    // Startup work above must not look like a hook that already died.
+    reset_hook_health();
 
     unsafe {
         let mut msg = MSG::default();
@@ -285,7 +356,93 @@ fn create_message_window(instance: HINSTANCE) -> Result<HWND> {
     if hwnd.0.is_null() {
         anyhow::bail!("failed to create hidden window");
     }
+    // Allow medium-integrity senders (toasts, settings, Explorer) once the
+    // tray itself is elevated. Harmless while it is not.
+    allow_cross_process_window_messages(hwnd);
     Ok(hwnd)
+}
+
+/// Thread id of the tray's input hook thread; 0 before it runs.
+static INPUT_HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Hotkey actions the hooks decided on, run in order on the main thread.
+static HOOK_ACTIONS: Lazy<Mutex<Vec<HotkeyRequest>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Windows calls `WH_KEYBOARD_LL` / `WH_MOUSE_LL` hooks on the thread that
+/// installed them, and every key press and cursor move system-wide waits for
+/// that thread. The tray's main thread does audio, shell and timer work that
+/// can take tens of milliseconds (explorer calls stall while it updates the
+/// media flyout), which made the cursor jitter. This thread only pumps
+/// messages; the hooks decide and hand real work to the main thread.
+fn spawn_input_hook_thread() -> Result<()> {
+    let (ready, started) = std::sync::mpsc::channel::<Result<()>>();
+    thread::Builder::new()
+        .name("silence-input-hooks".into())
+        .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+            // A thread message queue exists once the thread calls a USER
+            // function; make sure it does before anyone posts to it.
+            let mut msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+            INPUT_HOOK_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+            let installed = unsafe { GetModuleHandleW(None) }
+                .map_err(anyhow::Error::from)
+                .and_then(|instance| {
+                    install_keyboard_hook(instance.into())?;
+                    install_mouse_hook(instance.into())
+                });
+            let failed = installed.is_err();
+            let _ = ready.send(installed);
+            if failed {
+                return;
+            }
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                if msg.hwnd.0.is_null() && msg.message == WM_REINSTALL_HOOKS {
+                    reinstall_low_level_hooks(msg.wParam);
+                    continue;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        })
+        .context("start input hook thread")?;
+    started
+        .recv()
+        .context("input hook thread exited before installing hooks")?
+}
+
+/// From a hook: run `action` on the main thread, never on the hook thread.
+/// Without a tray window (the settings process) it runs right here, as before.
+fn dispatch_hook_action(action: HotkeyRequest) {
+    let hwnd = tray_hwnd();
+    if hwnd.0.is_null() {
+        run_hotkey_action(action);
+        return;
+    }
+    HOOK_ACTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(action);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_HOOK_ACTIONS, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Main thread: run what the hooks queued.
+fn run_hook_actions() {
+    let actions = std::mem::take(
+        &mut *HOOK_ACTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for action in actions {
+        run_hotkey_action(action);
+    }
 }
 
 fn install_keyboard_hook(instance: HINSTANCE) -> Result<()> {
@@ -312,10 +469,12 @@ fn start_gamepad_monitor(enable_hotkeys: bool) {
             return;
         };
         let mut connected_gamepads = gilrs.gamepads().count();
+        let mut analog_levels = HashMap::new();
 
         loop {
             if !gamepad_monitoring_needed(enable_hotkeys) {
-                reset_gamepad_input_state(enable_hotkeys);
+                reset_gamepad_backend(false, enable_hotkeys);
+                analog_levels.clear();
                 thread::sleep(Duration::from_millis(GAMEPAD_INACTIVE_POLL_MS));
                 continue;
             }
@@ -327,19 +486,46 @@ fn start_gamepad_monitor(enable_hotkeys: bool) {
             };
 
             while let Some(event) = gilrs.next_event_blocking(Some(timeout)) {
-                match event.event {
+                let analog = match event.event {
                     EventType::Connected => {
                         connected_gamepads = gilrs.gamepads().count();
                         eprintln!("gamepad connected; connected gamepads: {connected_gamepads}");
+                        None
                     }
                     EventType::Disconnected => {
                         connected_gamepads = gilrs.gamepads().count();
-                        reset_gamepad_input_state(enable_hotkeys);
+                        disconnect_gamepad(GamepadSource::Gilrs(event.id), enable_hotkeys);
+                        analog_levels.retain(|(id, _), _| *id != event.id);
                         eprintln!("gamepad disconnected; connected gamepads: {connected_gamepads}");
+                        None
                     }
-                    _ => {}
+                    EventType::ButtonPressed(..) | EventType::ButtonReleased(..) => {
+                        note_gamepad_activity();
+                        None
+                    }
+                    EventType::AxisChanged(axis, value, code) => {
+                        let deadzone = if axis.is_stick() {
+                            GAMEPAD_STICK_DEADZONE
+                        } else {
+                            GAMEPAD_TRIGGER_DEADZONE
+                        };
+                        Some((code, gamepad_analog_level(value, deadzone)))
+                    }
+                    EventType::ButtonChanged(
+                        Button::LeftTrigger2 | Button::RightTrigger2,
+                        value,
+                        code,
+                    ) => Some((code, gamepad_analog_level(value, GAMEPAD_TRIGGER_DEADZONE))),
+                    _ => None,
+                };
+                if let Some((code, level)) = analog {
+                    let previous = analog_levels.entry((event.id, code)).or_insert(0);
+                    if *previous != level {
+                        *previous = level;
+                        note_gamepad_activity();
+                    }
                 }
-                handle_gamepad_event(event.event, enable_hotkeys);
+                handle_gamepad_event(GamepadSource::Gilrs(event.id), event.event, enable_hotkeys);
 
                 if connected_gamepads == 0 {
                     break;
@@ -359,45 +545,75 @@ fn gamepad_monitoring_needed(enable_hotkeys: bool) -> bool {
         return true;
     }
 
-    enable_hotkeys
-        && STATE
-            .lock()
-            .unwrap()
-            .hotkeys
-            .iter()
-            .any(|hotkey| hotkey.gamepad.is_some())
+    if !enable_hotkeys {
+        return false;
+    }
+    let state = STATE.lock().unwrap();
+    (state.modules.microphone && auto_mute_monitoring_enabled(&state.auto_mute))
+        || state.hotkeys.iter().any(|hotkey| hotkey.gamepad.is_some())
 }
 
-fn reset_gamepad_input_state(enable_hotkeys: bool) {
-    SETTINGS_GAMEPAD_HELD.lock().unwrap().clear();
-    if enable_hotkeys {
-        let mut state = STATE.lock().unwrap();
-        state.gamepad_inputs_down.clear();
-        state.gamepad_hotkeys_down.clear();
+fn reset_gamepad_backend(xinput: bool, enable_hotkeys: bool) {
+    let mut sources = GAMEPAD_INPUT_SOURCES.lock().unwrap();
+    let previous: HashSet<_> = sources.values().flatten().copied().collect();
+    sources.retain(|source, _| matches!(source, GamepadSource::XInput(_)) != xinput);
+    for input in previous {
+        if !sources.values().any(|held| held.contains(&input)) {
+            apply_gamepad_input_change(input, false, enable_hotkeys);
+        }
     }
 }
 
-fn handle_gamepad_event(event: EventType, enable_hotkeys: bool) {
-    match event {
-        EventType::ButtonPressed(button, _) => {
-            if let Some(input) =
-                GamepadButton::from_gilrs(button).map(|button| GamepadInput::Button { button })
-            {
-                handle_gamepad_input_change(input, true, enable_hotkeys);
+fn disconnect_gamepad(source: GamepadSource, enable_hotkeys: bool) {
+    let mut sources = GAMEPAD_INPUT_SOURCES.lock().unwrap();
+    if let Some(inputs) = sources.remove(&source) {
+        for input in inputs {
+            if !sources.values().any(|held| held.contains(&input)) {
+                apply_gamepad_input_change(input, false, enable_hotkeys);
             }
         }
-        EventType::ButtonReleased(button, _) => {
-            if let Some(input) =
-                GamepadButton::from_gilrs(button).map(|button| GamepadInput::Button { button })
-            {
-                handle_gamepad_input_change(input, false, enable_hotkeys);
-            }
-        }
-        _ => {}
     }
 }
 
-fn handle_gamepad_input_change(input: GamepadInput, down: bool, enable_hotkeys: bool) {
+fn handle_gamepad_event(source: GamepadSource, event: EventType, enable_hotkeys: bool) {
+    let (button, down) = match event {
+        EventType::ButtonPressed(button, _) => (button, true),
+        EventType::ButtonReleased(button, _) => (button, false),
+        _ => return,
+    };
+    if let Some(button) = GamepadButton::from_gilrs(button) {
+        handle_gamepad_input_change(
+            source,
+            GamepadInput::Button { button },
+            down,
+            enable_hotkeys,
+        );
+    }
+}
+
+fn handle_gamepad_input_change(
+    source: GamepadSource,
+    input: GamepadInput,
+    down: bool,
+    enable_hotkeys: bool,
+) {
+    let mut sources = GAMEPAD_INPUT_SOURCES.lock().unwrap();
+    let was_down = sources.values().any(|held| held.contains(&input));
+    if down {
+        sources.entry(source).or_default().insert(input);
+    } else if let Some(held) = sources.get_mut(&source) {
+        held.remove(&input);
+        if held.is_empty() {
+            sources.remove(&source);
+        }
+    }
+    let now_down = sources.values().any(|held| held.contains(&input));
+    if was_down != now_down {
+        apply_gamepad_input_change(input, now_down, enable_hotkeys);
+    }
+}
+
+fn apply_gamepad_input_change(input: GamepadInput, down: bool, enable_hotkeys: bool) {
     if SETTINGS_GAMEPAD_RECORDING.load(Ordering::Relaxed) {
         let mut held = SETTINGS_GAMEPAD_HELD.lock().unwrap();
         if down {
@@ -411,24 +627,22 @@ fn handle_gamepad_input_change(input: GamepadInput, down: bool, enable_hotkeys: 
         return;
     }
 
-    let mut actions = Vec::new();
-    {
+    let actions = {
         let mut state = STATE.lock().unwrap();
-        if hotkeys_blocked(&state) {
-            return;
-        }
-
         if down {
+            if hotkeys_blocked(&state) {
+                return;
+            }
             state.gamepad_inputs_down.insert(input);
-            actions.extend(gamepad_press_actions(&mut state, input));
+            gamepad_press_actions(&mut state, input)
         } else {
             state.gamepad_inputs_down.remove(&input);
-            actions.extend(gamepad_release_actions(&mut state, input));
+            gamepad_release_actions(&mut state, input)
         }
-    }
+    };
 
     for action in actions {
-        run_hotkey_action(action);
+        dispatch_hook_action(action);
     }
 }
 
