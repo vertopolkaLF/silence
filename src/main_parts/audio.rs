@@ -20,7 +20,6 @@ fn active_capture_session_process_ids() -> Result<Vec<u32>> {
             .context("count capture endpoints for use state")?;
 
         let mut pids = Vec::new();
-        let mut seen = HashSet::new();
         for index in 0..count {
             let device = collection
                 .Item(index)
@@ -28,9 +27,25 @@ fn active_capture_session_process_ids() -> Result<Vec<u32>> {
             pids.extend(capture_device_active_session_process_ids(&device)?);
         }
 
-        pids.retain(|pid| *pid != 0 && seen.insert(*pid));
+        retain_external_capture_sessions(&mut pids);
         Ok(pids)
     }
+}
+
+fn retain_external_capture_sessions(pids: &mut Vec<u32>) {
+    // The speech detector's own WASAPI stream must not light up the tray or overlay.
+    let own_pid = std::process::id();
+    let mut seen = HashSet::new();
+    pids.retain(|pid| *pid != 0 && *pid != own_pid && seen.insert(*pid));
+}
+
+#[test]
+fn capture_sessions_exclude_the_detector_and_keep_other_apps() {
+    let own = std::process::id();
+    let other = if own == 1 { 2 } else { 1 };
+    let mut pids = vec![0, own, other, own, other];
+    retain_external_capture_sessions(&mut pids);
+    assert_eq!(pids, [other]);
 }
 
 unsafe fn capture_device_active_session_process_ids(device: &IMMDevice) -> Result<Vec<u32>> {

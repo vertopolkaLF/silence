@@ -163,18 +163,18 @@ impl SpeechDetector {
 
     fn process_frame(&mut self, samples: &[f32], now_ms: u64) -> bool {
         let features = voice_frame_features(samples);
-        if features.rms_db < self.floor_db {
-            self.floor_db += 0.20 * (features.rms_db - self.floor_db);
-        } else {
-            // Rise slowly: brief loud speech must not raise the floor.
-            self.floor_db += 0.002 * (features.rms_db - self.floor_db);
-        }
-        self.floor_db = self.floor_db.clamp(-70.0, -30.0);
-
         let gate_db = VOICE_ABS_MIN_DB.max(self.floor_db + VOICE_ABOVE_FLOOR_DB);
         let voiced = features.rms_db > gate_db
             && features.autocorr >= VOICE_AUTOCORR_MIN
             && features.hf_ratio <= VOICE_HF_RATIO_MAX;
+        if features.rms_db < self.floor_db {
+            self.floor_db += 0.20 * (features.rms_db - self.floor_db);
+        } else if !voiced {
+            // A long conversation is not a progressively louder room.
+            self.floor_db += 0.002 * (features.rms_db - self.floor_db);
+        }
+        self.floor_db = self.floor_db.clamp(-70.0, -30.0);
+
         if voiced {
             self.voiced_frames += 1;
         }
@@ -586,6 +586,17 @@ mod voice_activity_tests {
         detector.reset(0);
         feed(&mut detector, &voiced_speech(80), 0);
         assert!(detector.confirmed_frames > 20);
+    }
+
+    #[test]
+    fn sustained_speech_does_not_become_background_noise() {
+        let mut detector = SpeechDetector::new();
+        detector.reset(0);
+        let speech = voiced_speech(40);
+        for second in 0..60 {
+            let end = feed(&mut detector, &speech, second * 1000);
+            assert!(detector.silence_ms(end).unwrap() < 1000, "second {second}");
+        }
     }
 
     #[test]
