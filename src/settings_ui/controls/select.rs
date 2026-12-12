@@ -6,8 +6,9 @@ use super::{
 };
 use crate::settings_ui::{
     assets::icon,
-    color::{TRANSPARENT, lerp, mix_pct},
+    color::{TRANSPARENT, lerp},
     style::palette,
+    theme::Tint,
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -26,7 +27,6 @@ pub(crate) struct SelectOption {
     /// Embedded asset names without `icons/` and `.svg`.
     pub icon: Option<SharedString>,
     pub end_icon: Option<SharedString>,
-    pub font_family: Option<SharedString>,
 }
 
 impl SelectOption {
@@ -38,7 +38,6 @@ impl SelectOption {
             detail: None,
             icon: None,
             end_icon: None,
-            font_family: None,
         }
     }
     pub fn group(mut self, value: impl Into<SharedString>) -> Self {
@@ -57,10 +56,6 @@ impl SelectOption {
         self.end_icon = Some(value.into());
         self
     }
-    pub fn font_family(mut self, value: impl Into<SharedString>) -> Self {
-        self.font_family = Some(value.into());
-        self
-    }
 }
 
 #[derive(Clone)]
@@ -72,6 +67,13 @@ pub(crate) struct SelectOptions {
     /// Some sections override the original 44px minimum with a 48px trigger.
     pub trigger_height: Option<f32>,
     pub on_option_action: Option<Callback>,
+    /// Applies a hovered (or arrow-key highlighted) option without choosing
+    /// it. Closing the menu without a choice calls it again with the value
+    /// that was set before the menu opened.
+    pub on_preview: Option<Callback>,
+    /// Card-row form: this label on the left with the current option's detail
+    /// under it, the value on the right, no surface of its own.
+    pub row_label: Option<SharedString>,
 }
 
 impl SelectOptions {
@@ -83,7 +85,21 @@ impl SelectOptions {
             show_current_detail: true,
             trigger_height: None,
             on_option_action: None,
+            on_preview: None,
+            row_label: None,
         }
+    }
+    pub fn row(mut self, label: impl Into<SharedString>) -> Self {
+        self.row_label = Some(label.into());
+        self
+    }
+    pub fn on_preview(
+        mut self,
+        callback: impl Fn(&mut SettingsApp, SharedString, &mut Window, &mut Context<SettingsApp>)
+        + 'static,
+    ) -> Self {
+        self.on_preview = Some(Rc::new(callback));
+        self
     }
     pub fn on_option_action(
         mut self,
@@ -111,17 +127,69 @@ struct State {
     swapped: Option<Instant>,
     scroll_top: bool,
     scroll_bottom: bool,
+    /// The chosen value from before the first preview of this opening.
+    preview_origin: Option<SharedString>,
+    /// Last value handed to `on_preview`.
+    previewed: Option<SharedString>,
 }
 
+/// Shows `target` through `on_preview`, remembering what to restore.
+fn preview(
+    app: &mut SettingsApp,
+    state: &Entity<State>,
+    chosen: &SharedString,
+    target: SharedString,
+    callback: Option<&Callback>,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) {
+    let Some(callback) = callback else {
+        return;
+    };
+    let changed = state.update(cx, |s, _| {
+        if s.preview_origin.is_none() {
+            s.preview_origin = Some(chosen.clone());
+        }
+        let current = s.previewed.as_ref().or(s.preview_origin.as_ref());
+        if current == Some(&target) {
+            return false;
+        }
+        s.previewed = Some(target.clone());
+        true
+    });
+    if changed {
+        callback(app, target, window, cx);
+    }
+}
+
+/// A choice is about to be applied: nothing to restore.
+fn keep_preview(state: &Entity<State>, cx: &mut Context<SettingsApp>) {
+    state.update(cx, |s, _| {
+        s.preview_origin = None;
+        s.previewed = None;
+    });
+}
+
+/// Closes the menu. A preview still on screen goes back to the value that
+/// was chosen before the menu opened.
 fn close(
     app: &mut SettingsApp,
     state: &Entity<State>,
     id: &SharedString,
+    preview: Option<&Callback>,
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) {
     if app.open_select.as_ref() == Some(id) {
         app.open_select = None;
+    }
+    let restore = state.update(cx, |s, _| {
+        let origin = s.preview_origin.take();
+        let previewed = s.previewed.take();
+        origin.filter(|origin| previewed.as_ref().is_some_and(|shown| shown != origin))
+    });
+    if let (Some(origin), Some(preview)) = (restore, preview) {
+        preview(app, origin, window, cx);
     }
     state.update(cx, |state, cx| {
         state.query = "".into();
@@ -138,6 +206,8 @@ fn option_copy(
     option: &SelectOption,
     detail: bool,
     current: bool,
+    dense: bool,
+    ink: crate::settings_ui::color::Oklch,
     p: crate::settings_ui::theme::Palette,
 ) -> Div {
     div()
@@ -149,21 +219,20 @@ fn option_copy(
         .child(
             div()
                 .min_w_0()
-                .text_size(px(if current { 14. } else { 16. }))
-                .font_weight(FontWeight(if current { 560. } else { 400. }))
+                .text_size(px(if current || dense { 14. } else { 16. }))
+                .font_weight(FontWeight(if current {
+                    560.
+                } else if dense {
+                    500.
+                } else {
+                    400.
+                }))
                 .line_height(relative(1.18))
-                .text_color(p.text.hsla())
+                .text_color(ink.hsla())
                 .when(!current, |this| this.line_clamp(2))
                 .when(!detail || option.detail.is_none(), |this| {
                     this.relative().top(px(-1.))
                 })
-                .when_some(
-                    option
-                        .font_family
-                        .clone()
-                        .filter(|font| !font.trim().is_empty()),
-                    |this, font| this.font_family(SharedString::from(font.trim().to_string())),
-                )
                 .child(option.label.clone()),
         )
         .when(detail, |this| {
@@ -224,8 +293,13 @@ pub(crate) fn select(
             swapped: None,
             scroll_top: false,
             scroll_bottom: false,
+            preview_origin: None,
+            previewed: None,
         },
     );
+    // While a preview is applied the config holds the hovered value; the
+    // trigger and the selected row keep showing the real choice.
+    let value = state.read(cx).preview_origin.clone().unwrap_or(value);
     let current = options
         .options
         .iter()
@@ -258,6 +332,7 @@ pub(crate) fn select(
         anim::UI,
     );
     let callback: Callback = Rc::new(on_change);
+    let preview_callback = options.on_preview.clone();
     let query = state.read(cx).query.clone();
     let filtered = options
         .options
@@ -281,6 +356,8 @@ pub(crate) fn select(
     let search_id = id.clone();
     let search_callback = callback.clone();
     let search_filtered = filtered.clone();
+    let search_preview = preview_callback.clone();
+    let search_value = value.clone();
     let search = text_input(
         (ElementId::from(id.clone()), "search"),
         query,
@@ -308,14 +385,25 @@ pub(crate) fn select(
                     return;
                 }
                 let down = matches!(event, TextInputEvent::Down);
-                search_state.update(cx, |s, cx| {
+                let highlighted = search_state.update(cx, |s, cx| {
                     s.highlighted = if down {
                         (s.highlighted + 1) % search_filtered.len()
                     } else {
                         (s.highlighted + search_filtered.len() - 1) % search_filtered.len()
                     };
+                    s.center_pending = true;
                     cx.notify();
+                    s.highlighted
                 });
+                preview(
+                    app,
+                    &search_state,
+                    &search_value,
+                    search_filtered[highlighted].value.clone(),
+                    search_preview.as_ref(),
+                    window,
+                    cx,
+                );
                 cx.notify();
             }
             TextInputEvent::Enter(_) => {
@@ -325,15 +413,24 @@ pub(crate) fn select(
                         .highlighted
                         .min(search_filtered.len().saturating_sub(1)),
                 ) {
-                    close(app, &search_state, &search_id, window, cx);
+                    keep_preview(&search_state, cx);
+                    close(app, &search_state, &search_id, None, window, cx);
                     search_callback(app, option.value.clone(), window, cx);
                 }
             }
-            TextInputEvent::Escape => close(app, &search_state, &search_id, window, cx),
+            TextInputEvent::Escape => close(
+                app,
+                &search_state,
+                &search_id,
+                search_preview.as_ref(),
+                window,
+                cx,
+            ),
             _ => {}
         },
     );
     let (pointer, hover, _) = hover_tween(id.clone(), window, cx);
+    let row = options.row_label.is_some();
     let mut trigger = div()
         .id((ElementId::from(id.clone()), "trigger"))
         .relative()
@@ -345,21 +442,25 @@ pub(crate) fn select(
         .gap(px(14.))
         .pt(px(10.))
         .pb(px(10.))
-        .pl(px(14.))
-        .pr(px(12.))
         .border_1()
         .border_color(TRANSPARENT.hsla())
-        .rounded(px(12.))
-        .bg(lerp(
-            p.surface_2,
-            p.surface_3,
-            if options.disabled {
-                0.
+        .map(|this| {
+            if row {
+                // The card is the surface; the value and chevron answer the pointer.
+                this.min_h(px(58.)).pl(px(17.)).pr(px(15.)).rounded(px(14.))
             } else {
-                hover.max(visibility)
-            },
-        )
-        .hsla())
+                this.pl(px(14.)).pr(px(12.)).rounded(px(12.)).bg(lerp(
+                    p.surface_2,
+                    p.surface_3,
+                    if options.disabled {
+                        0.
+                    } else {
+                        hover.max(visibility)
+                    },
+                )
+                .hsla())
+            }
+        })
         .text_color(p.text.hsla())
         .track_focus(&state.read(cx).focus)
         .focus_visible(move |style| super::focus_outline(style, p.focus.hsla()))
@@ -368,7 +469,7 @@ pub(crate) fn select(
         })
         .when(!options.disabled, |this| this.cursor_pointer())
         .when(options.disabled, |this| this.cursor_not_allowed())
-        .when(!options.disabled, |this| {
+        .when(!options.disabled && !row, |this| {
             this.shadow(vec![
                 BoxShadow {
                     color: p.highlight_line.opacity(visibility).hsla(),
@@ -393,14 +494,109 @@ pub(crate) fn select(
                 },
             ])
         });
+    if let Some(label) = options.row_label.clone() {
+        let detail = current
+            .as_ref()
+            .filter(|_| options.show_current_detail)
+            .and_then(|o| o.detail.clone());
+        trigger = trigger.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(relative(1.35))
+                        .font_weight(FontWeight(600.))
+                        .child(label),
+                )
+                .when_some(detail, |this, detail| {
+                    this.child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(relative(1.4))
+                            .text_color(p.muted.hsla())
+                            .child(detail),
+                    )
+                }),
+        );
+    }
     if options.searchable && open {
         trigger = trigger.child(
             div()
-                .flex_1()
                 .min_w_0()
+                .map(|this| if row { this.w(px(220.)) } else { this.flex_1() })
                 .text_size(px(14.))
                 .font_weight(FontWeight(560.))
                 .child(search.clone()),
+        );
+    } else if row {
+        let s = state.read(cx);
+        let elapsed = s.swapped.map(|t| t.elapsed().as_secs_f32());
+        let entering = elapsed
+            .map(|t| anim::Easing::Ease.apply(((t - 0.055) / 0.24).clamp(0., 1.)))
+            .unwrap_or(1.);
+        let exiting = elapsed
+            .map(|t| anim::Easing::Ease.apply((t / 0.22).clamp(0., 1.)))
+            .unwrap_or(1.);
+        if elapsed.is_some_and(|t| t < 0.31) {
+            window.request_animation_frame();
+        }
+        let ink = lerp(p.muted, p.text, 0.55 + 0.45 * hover.max(visibility)).hsla();
+        let value = move |option: &SelectOption, alpha: f32| {
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .min_w_0()
+                .opacity(alpha)
+                .when_some(option.icon.clone(), |this, name| {
+                    this.child(
+                        svg()
+                            .path(icon(&name))
+                            .size(px(17.))
+                            .flex_shrink_0()
+                            .text_color(p.accent_text.hsla()),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight(520.))
+                        .line_height(relative(1.3))
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(ink)
+                        .child(option.label.clone()),
+                )
+        };
+        let previous = s.previous.clone().filter(|_| exiting < 1.);
+        trigger = trigger.child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .max_w(relative(0.62))
+                .min_w_0()
+                .when_some(previous, |this, old| {
+                    this.child(
+                        value(&old, 1. - exiting)
+                            .absolute()
+                            .right_0()
+                            .top(px(-12. * exiting)),
+                    )
+                })
+                .when_some(current.clone(), |this, current| {
+                    this.child(
+                        value(&current, entering)
+                            .relative()
+                            .top(px(12. * (1. - entering))),
+                    )
+                }),
         );
     } else {
         let s = state.read(cx);
@@ -473,7 +669,7 @@ pub(crate) fn select(
                 .min_w_0()
                 .when_some(previous.filter(|_| exiting < 1.), |this, old| {
                     this.child(
-                        option_copy(&old, options.show_current_detail, true, p)
+                        option_copy(&old, options.show_current_detail, true, false, p.text, p)
                             .absolute()
                             .top(px(-14. * exiting))
                             .opacity(1. - exiting),
@@ -481,7 +677,7 @@ pub(crate) fn select(
                 })
                 .when_some(current.clone(), |this, current| {
                     this.child(
-                        option_copy(&current, options.show_current_detail, true, p)
+                        option_copy(&current, options.show_current_detail, true, false, p.text, p)
                             .relative()
                             .top(px(14. * (1. - entering)))
                             .opacity(entering),
@@ -495,7 +691,14 @@ pub(crate) fn select(
             .path(icon("alt-arrow-down-linear"))
             .size(px(17.))
             .flex_shrink_0()
-            .text_color(lerp(p.faint, p.accent_text, visibility).hsla())
+            .text_color(
+                lerp(
+                    lerp(p.faint, p.muted, if row { hover } else { 0. }),
+                    p.accent_text,
+                    visibility,
+                )
+                .hsla(),
+            )
             .with_transformation(Transformation::rotate(gpui::Radians(
                 std::f32::consts::PI * visibility,
             ))),
@@ -515,6 +718,9 @@ pub(crate) fn select(
     let key_callback = callback.clone();
     let key_search = search.clone();
     let key_filtered = filtered.clone();
+    let key_preview = preview_callback.clone();
+    let key_value = value.clone();
+    let click_preview = preview_callback.clone();
     let trigger = track_pointer(trigger, pointer)
         .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
             if disabled {
@@ -522,7 +728,9 @@ pub(crate) fn select(
             }
             let opened = app.open_select.as_ref() == Some(&key_id);
             match event.keystroke.key.as_str() {
-                "escape" if opened => close(app, &key_state, &key_id, window, cx),
+                "escape" if opened => {
+                    close(app, &key_state, &key_id, key_preview.as_ref(), window, cx)
+                }
                 "enter" | "space" if !opened => {
                     app.open_select = Some(key_id.clone());
                     key_state.update(cx, |s, cx| {
@@ -542,19 +750,30 @@ pub(crate) fn select(
                             .highlighted
                             .min(key_filtered.len().saturating_sub(1)),
                     ) {
-                        close(app, &key_state, &key_id, window, cx);
+                        keep_preview(&key_state, cx);
+                        close(app, &key_state, &key_id, None, window, cx);
                         key_callback(app, option.value.clone(), window, cx);
                     }
                 }
                 "up" | "down" if opened && !key_filtered.is_empty() => {
-                    key_state.update(cx, |s, cx| {
+                    let highlighted = key_state.update(cx, |s, cx| {
                         s.highlighted = if event.keystroke.key == "down" {
                             (s.highlighted + 1) % key_filtered.len()
                         } else {
                             (s.highlighted + key_filtered.len() - 1) % key_filtered.len()
                         };
                         cx.notify();
+                        s.highlighted
                     });
+                    preview(
+                        app,
+                        &key_state,
+                        &key_value,
+                        key_filtered[highlighted].value.clone(),
+                        key_preview.as_ref(),
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }
                 _ => return,
@@ -567,7 +786,7 @@ pub(crate) fn select(
                 return;
             }
             if app.open_select.as_ref() == Some(&click_id) {
-                close(app, &click_state, &click_id, window, cx);
+                close(app, &click_state, &click_id, click_preview.as_ref(), window, cx);
             } else {
                 app.open_select = Some(click_id.clone());
                 click_state.update(cx, |s, cx| {
@@ -606,12 +825,13 @@ pub(crate) fn select(
         .child(trigger);
     let dismiss_state = state.clone();
     let dismiss_id = id.clone();
+    let dismiss_preview = preview_callback.clone();
     // Outside listener does not consume the click: another select can open on the same click.
     root = root.on_mouse_down_out(cx.listener(move |app, event: &MouseDownEvent, window, cx| {
         let s = dismiss_state.read(cx);
         let bounds = s.scroll.bounds();
         if app.open_select.as_ref() == Some(&dismiss_id) && !bounds.contains(&event.position) {
-            close(app, &dismiss_state, &dismiss_id, window, cx);
+            close(app, &dismiss_state, &dismiss_id, dismiss_preview.as_ref(), window, cx);
         }
     }));
     let show_menu = open
@@ -643,6 +863,13 @@ pub(crate) fn select(
     root
 }
 
+/// Width of the popover a card-row select opens.
+const ROW_MENU_WIDTH: f32 = 280.;
+/// Wider popover for card-row options that carry a detail line.
+const ROW_MENU_RICH_WIDTH: f32 = 330.;
+/// Tall enough to show a grouped, detailed list without scrolling.
+const ROW_MENU_MAX_HEIGHT: f32 = 460.;
+
 fn menu(
     id: &SharedString,
     value: &SharedString,
@@ -659,19 +886,55 @@ fn menu(
 ) -> AnyElement {
     let p = palette(cx);
     let viewport = window.viewport_size();
+    // A card-row select opens a compact popover under its value. The card is
+    // already surface-2, so the popover is one step above it, and its rows
+    // are the size of the row's own text.
+    let row = options.row_label.is_some();
+    // Options with a detail line get an icon tile and a taller row.
+    let rich = row && options.options.iter().any(|o| o.detail.is_some());
+    let max_height = if rich { ROW_MENU_MAX_HEIGHT } else { 280. };
+    // Every popover borrows only a trace of the accent hue, so it reads as
+    // the same warm material as the window, one step lifted. Colour is left
+    // for the chosen option. It stays opaque: it floats over other rows.
+    let menu_bg = p.select_menu_bg;
+    let highlight_bg = p.tint(p.text, Tint::Wash, menu_bg);
+    let tile_bg = p.tint(p.text, Tint::Wash, menu_bg);
+    let tile_selected_bg = p.tint(p.accent, Tint::Selected, menu_bg);
+    let divider = p.tint(p.text, Tint::Line, menu_bg);
+    let row_height = if rich {
+        44.
+    } else if row {
+        36.
+    } else {
+        44.
+    };
+    // Popover padding; row radius stays concentric with the 14px shell.
+    let inset = if row { 5. } else { 6. };
     let mut rows = Vec::<AnyElement>::new();
     let mut group = None;
     let mut selected_child = 0;
-    let mut desired_height: f32 = 12.;
+    let mut desired_height: f32 = inset * 2.;
     for (index, option) in filtered.into_iter().enumerate() {
         if option.group_label != group {
             group = option.group_label.clone();
             if let Some(group) = &group {
+                if row && !rows.is_empty() {
+                    desired_height += 9.;
+                    rows.push(
+                        div()
+                            .flex_shrink_0()
+                            .mx(px(inset + 6.))
+                            .my(px(4.))
+                            .h(px(1.))
+                            .bg(divider.hsla())
+                            .into_any_element(),
+                    );
+                }
                 desired_height += 27.;
                 rows.push(
                     div()
                         .flex_shrink_0()
-                        .mx(px(6.))
+                        .mx(px(inset))
                         .pt(px(8.))
                         .pb(px(2.))
                         .px(px(10.))
@@ -686,7 +949,14 @@ fn menu(
         if index == highlighted {
             selected_child = rows.len();
         }
-        desired_height += if option.detail.is_some() { 53. } else { 48. };
+        desired_height += row_height
+            + if row {
+                1.
+            } else if option.detail.is_some() {
+                9.
+            } else {
+                4.
+            };
         let selected = option.value == *value;
         let key = ElementId::from((ElementId::from(id.clone()), option.value.clone()));
         let (pointer, hover, _) = hover_tween(key.clone(), window, cx);
@@ -698,54 +968,110 @@ fn menu(
             anim::UI,
         )
         .max(hover);
-        let bg = if selected {
-            mix_pct(p.accent, 14. + 8. * highlight, p.surface_2)
+        // The chosen option is marked by accent ink (icon, label, check), never
+        // a filled row; pointing at any option gives it a neutral wash. Row
+        // popovers keep icons quiet until their option is chosen.
+        let bg = lerp(TRANSPARENT, highlight_bg, highlight);
+        let lit = highlight.max(selected as u8 as f32);
+        let icon_color = if selected || !row {
+            p.accent_text
         } else {
-            lerp(TRANSPARENT, p.surface_3, highlight)
+            lerp(p.muted, p.text, highlight)
         };
+        let label_color = if row && selected { p.accent_text } else { p.text };
         let choose_state = state.clone();
         let choose_id = id.clone();
         let choose_value = option.value.clone();
         let choose_callback = callback.clone();
+        let hover_state = state.clone();
+        let hover_value = option.value.clone();
+        let hover_chosen = value.clone();
+        let hover_preview = options.on_preview.clone();
         let mut row = track_pointer(
             div()
                 .id(key.clone())
                 .flex_shrink_0()
-                .mx(px(6.))
-                .min_h(px(44.))
+                .mx(px(inset))
+                .min_h(px(row_height))
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .rounded(px(10.))
+                .gap(px(8.))
+                .rounded(px(if row { 9. } else { 10. }))
                 .bg(bg.hsla())
-                .text_color(lerp(p.muted, p.text, highlight).hsla())
+                .text_color(lerp(p.muted, p.text, lit).hsla())
                 .child(
                     div()
                         .id((key.clone(), "choose"))
                         .flex_1()
                         .min_w_0()
-                        .min_h(px(44.))
-                        .py(px(8.))
-                        .px(px(10.))
+                        .min_h(px(row_height))
+                        .py(px(if row { 6. } else { 8. }))
+                        .pl(px(10.))
+                        // Row popover: puts the check right under the trigger's chevron.
+                        .pr(px(if row { 12. } else { 10. }))
                         .flex()
                         .items_center()
-                        .gap(px(12.))
+                        .gap(px(if rich {
+                            11.
+                        } else if row {
+                            10.
+                        } else {
+                            12.
+                        }))
                         .cursor_pointer()
                         .when_some(option.icon.clone(), |this, name| {
+                            let glyph = svg()
+                                .path(icon(&name))
+                                .size(px(if row { 17. } else { 18. }))
+                                .flex_shrink_0()
+                                .text_color(icon_color.hsla());
+                            if rich {
+                                this.child(
+                                    div()
+                                        .size(px(32.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(8.))
+                                        .bg(if selected { tile_selected_bg } else { tile_bg }.hsla())
+                                        .child(glyph),
+                                )
+                            } else {
+                                this.child(glyph)
+                            }
+                        })
+                        .child(option_copy(&option, true, false, row, label_color, p))
+                        .when(selected, |this| {
                             this.child(
                                 svg()
-                                    .path(icon(&name))
-                                    .size(px(18.))
+                                    .path(icon("check-mark"))
+                                    .size(px(15.))
                                     .flex_shrink_0()
                                     .text_color(p.accent_text.hsla()),
                             )
                         })
-                        .child(option_copy(&option, true, false, p))
+                        .when(hover_preview.is_some(), |this| {
+                            this.on_hover(cx.listener(move |app, hovered: &bool, window, cx| {
+                                if *hovered && open {
+                                    preview(
+                                        app,
+                                        &hover_state,
+                                        &hover_chosen,
+                                        hover_value.clone(),
+                                        hover_preview.as_ref(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                        })
                         .on_click(cx.listener(move |app, _, window, cx| {
                             if !open {
                                 return;
                             }
-                            close(app, &choose_state, &choose_id, window, cx);
+                            keep_preview(&choose_state, cx);
+                            close(app, &choose_state, &choose_id, None, window, cx);
                             choose_callback(app, choose_value.clone(), window, cx);
                         })),
                 ),
@@ -799,7 +1125,7 @@ fn menu(
         desired_height = 52.;
         rows.push(
             div()
-                .mx(px(6.))
+                .mx(px(inset))
                 .px(px(10.))
                 .py(px(12.))
                 .text_size(px(13.))
@@ -813,16 +1139,29 @@ fn menu(
     let desired_height = state
         .read(cx)
         .menu_height
-        .unwrap_or(desired_height.min(280.));
+        .unwrap_or(desired_height.min(max_height));
     let down = below >= desired_height || (below >= desired_height.min(140.) && below >= above);
     let height = desired_height.min(if down { below } else { above }).max(1.);
-    let width = f32::from(bounds.size.width).min(f32::from(viewport.width) - 24.);
-    let left =
-        f32::from(bounds.left()).clamp(12., (f32::from(viewport.width) - 12. - width).max(12.));
-    let top = if down {
-        f32::from(bounds.bottom()) + 8.
+    let width = if row {
+        (if rich { ROW_MENU_RICH_WIDTH } else { ROW_MENU_WIDTH }).min(f32::from(bounds.size.width))
     } else {
-        f32::from(bounds.top()) - 8. - height
+        f32::from(bounds.size.width)
+    }
+    .min(f32::from(viewport.width) - 24.);
+    // Under the value: the popover's right edge is flush with the card's, so
+    // the check mark lands right under the trigger's chevron.
+    let anchor = if row {
+        f32::from(bounds.right()) - width
+    } else {
+        f32::from(bounds.left())
+    };
+    let left = anchor.clamp(12., (f32::from(viewport.width) - 12. - width).max(12.));
+    // A row is taller than its text, so the popover tucks in under the value.
+    let gap = if row { -4. } else { 8. };
+    let top = if down {
+        f32::from(bounds.bottom()) + gap
+    } else {
+        f32::from(bounds.top()) - gap - height
     };
     let scroll = state.read(cx).scroll.clone();
     state.update(cx, |s, _| {
@@ -888,24 +1227,19 @@ fn menu(
     .size_full();
     let content_state = state.clone();
     let content_scroll = scroll.clone();
+    let radius = 14.;
+    let shadows = super::popover_shadows(1.);
     let menu = div()
         .id((ElementId::from(id.clone()), "menu"))
         .relative()
         .w(px(width))
         .h(px(height))
-        .rounded(px(14.))
-        .border_1()
-        .border_color(TRANSPARENT.hsla())
-        .bg(p.select_menu_bg.hsla())
+        .rounded(px(radius))
+        .when(!row, |this| this.border_1().border_color(TRANSPARENT.hsla()))
+        .bg(menu_bg.hsla())
         .opacity(visibility)
         .top(px((if down { -6. } else { 6. }) * (1. - visibility)))
-        .shadow(vec![BoxShadow {
-            color: p.shadow_medium.hsla(),
-            offset: point(px(0.), px(18.)),
-            blur_radius: px(36.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
+        .shadow(shadows)
         // Block hover/scroll for the page underneath the floating menu.
         .occlude()
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -913,10 +1247,10 @@ fn menu(
         .child(
             div()
                 .size_full()
-                .py(px(6.))
+                .py(px(inset))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(if row { 1. } else { 4. }))
                 // A div with a tracked scroll handle reports no child bounds to
                 // this listener; read them from the handle instead.
                 .on_children_prepainted(move |_, window, cx| {
@@ -927,9 +1261,11 @@ fn menu(
                             .last();
                         let measured = first
                             .zip(last)
-                            .map(|(first, last)| f32::from(last.bottom() - first.top()) + 12.)
+                            .map(|(first, last)| {
+                                f32::from(last.bottom() - first.top()) + inset * 2.
+                            })
                             .unwrap_or(52.);
-                        content_state.update(cx, |s, _| s.menu_height = Some(measured.min(280.)));
+                        content_state.update(cx, |s, _| s.menu_height = Some(measured.min(max_height)));
                         window.request_animation_frame();
                     }
                 })
@@ -943,12 +1279,12 @@ fn menu(
                 .absolute()
                 .top(px(0.))
                 .w_full()
-                .h(px(40.))
+                .h(px(28.))
                 .rounded_t(px(14.))
                 .opacity(top_shadow)
                 .bg(linear_gradient(
                     180.,
-                    linear_color_stop(p.accent.opacity(0.14).hsla(), 0.),
+                    linear_color_stop(menu_bg.opacity(0.94).hsla(), 0.),
                     linear_color_stop(TRANSPARENT.hsla(), 1.),
                 )),
         )
@@ -957,12 +1293,12 @@ fn menu(
                 .absolute()
                 .bottom(px(0.))
                 .w_full()
-                .h(px(40.))
+                .h(px(28.))
                 .rounded_b(px(14.))
                 .opacity(bottom_shadow)
                 .bg(linear_gradient(
                     0.,
-                    linear_color_stop(p.accent.opacity(0.14).hsla(), 0.),
+                    linear_color_stop(menu_bg.opacity(0.94).hsla(), 0.),
                     linear_color_stop(TRANSPARENT.hsla(), 1.),
                 )),
         )

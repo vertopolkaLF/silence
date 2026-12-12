@@ -1,4 +1,10 @@
 fn add_tray_icon(hwnd: HWND) -> Result<()> {
+    if !microphone_module_enabled() {
+        unsafe {
+            let _ = KillTimer(hwnd, ID_TRAY_ADD_RETRY_TIMER);
+        }
+        return Ok(());
+    }
     if TRAY_ICON_ADDED.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -7,7 +13,8 @@ fn add_tray_icon(hwnd: HWND) -> Result<()> {
         let state = STATE.lock().unwrap();
         (state.tray_icon.clone(), state.muted, state.mic_in_use)
     };
-    let icon = load_tray_icon(&config, muted, mic_in_use)
+    let icon = muted
+        .and_then(|muted| load_tray_icon(&config, muted, mic_in_use))
         .or_else(load_app_icon)
         .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() });
     let icon = icon.context("load tray icon")?;
@@ -51,7 +58,10 @@ fn refresh_tray_icon() {
             state.tray_icon.clone(),
         )
     };
-    let Some(icon) = load_tray_icon(&config, muted, mic_in_use).or_else(load_app_icon) else {
+    let Some(icon) = muted
+        .and_then(|muted| load_tray_icon(&config, muted, mic_in_use))
+        .or_else(load_app_icon)
+    else {
         refresh_tray_tip();
         return;
     };
@@ -146,7 +156,7 @@ fn create_status_mic_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool
                 (245, 245, 245)
             }
         }
-        "SystemColor" => WindowsAccent::load().accent,
+        "SystemColor" => WindowsAccent::load().fill(windows_uses_light_system_theme()),
         _ => state_accent(muted),
     };
     let mask = fit_alpha_mask(
@@ -207,7 +217,7 @@ fn draw_mic_in_use_badge(
     let accent = if config.status_style == "SystemColor" {
         if light_theme { (0, 0, 0) } else { (255, 255, 255) }
     } else {
-        WindowsAccent::load().accent
+        WindowsAccent::load().fill(light_theme)
     };
     let backing = if light_theme {
         (255, 255, 255)
@@ -529,11 +539,12 @@ fn refresh_tray_tip() {
         .find(|hotkey| hotkey.action == HotkeyAction::ToggleMute)
         .map(|hotkey| hotkey.shortcut.display())
         .unwrap_or_else(|| "no hotkey".to_string());
-    let tip = if state.muted {
-        format!("silence!: microphone muted ({primary_shortcut})")
-    } else {
-        format!("silence!: microphone on ({primary_shortcut})")
+    let tip = match state.muted {
+        Some(true) => format!("silence!: microphone muted ({primary_shortcut})"),
+        Some(false) => format!("silence!: microphone on ({primary_shortcut})"),
+        None => "silence!: indicator microphone unavailable".to_string(),
     };
+    drop(state);
     write_packed_wide_buf(std::ptr::addr_of_mut!(nid.szTip), &tip);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -541,17 +552,19 @@ fn refresh_tray_tip() {
 }
 
 fn remove_tray_icon() {
-    let state = STATE.lock().unwrap();
-    if state.hwnd.0.is_null() {
+    let hwnd = STATE.lock().unwrap().hwnd;
+    if hwnd.0.is_null() {
         return;
     }
     let nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: state.hwnd,
+        hWnd: hwnd,
         uID: ID_TRAY,
         ..Default::default()
     };
     unsafe {
+        let _ = KillTimer(hwnd, ID_TRAY_ADD_RETRY_TIMER);
+        let _ = KillTimer(hwnd, ID_TRAY_CLICK_TIMER);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
     TRAY_ICON_ADDED.store(false, Ordering::Relaxed);
@@ -600,7 +613,22 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     if msg == *TASKBAR_CREATED_MESSAGE {
         TRAY_ICON_ADDED.store(false, Ordering::Relaxed);
+        VOLUME_TRAY_ADDED.store(false, Ordering::Relaxed);
+        bt_media::on_taskbar_created(hwnd);
         let _ = add_tray_icon(hwnd);
+        add_volume_tray_icon(hwnd);
+        // The volume icon is added separately and should call
+        // `refresh_wheel_targets` again after its own NIM_ADD. This pass still
+        // picks up taskbar rects when that icon is missing.
+        if wheel_targets_refresh_wanted() {
+            refresh_wheel_targets();
+        }
+        return LRESULT(0);
+    }
+    if msg == *SHELLHOOK_MESSAGE {
+        if let Some(event) = bt_media::handle_shell_hook(wparam, lparam) {
+            handle_bt_media_event(event);
+        }
         return LRESULT(0);
     }
 
@@ -614,6 +642,30 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_VOLUME_TRAY => {
+            handle_volume_tray_message(hwnd, lparam.0 as u32);
+            LRESULT(0)
+        }
+        WM_VOLUME_OSD_PREVIEW => {
+            if wparam.0 == 1 {
+                preview_music_osd();
+            } else {
+                preview_volume_osd();
+            }
+            LRESULT(0)
+        }
+        WM_VOLUME_OSD_POSITIONING => {
+            set_volume_osd_positioning(wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_VOLUME_OSD_MOVED => {
+            save_moved_volume_osd();
+            LRESULT(0)
+        }
+        WM_VOLUME_POPUP => {
+            handle_volume_popup_request(wparam.0, lparam.0);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             handle_tray_menu_command(wparam.0 & 0xffff);
             LRESULT(0)
@@ -622,8 +674,7 @@ unsafe extern "system" fn main_wnd_proc(
             if wparam.0 == ID_STATE_TIMER {
                 refresh_runtime_state();
             } else if wparam.0 == ID_OVERLAY_HIDE_TIMER {
-                let _ = unsafe { KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER) };
-                apply_overlay_visibility();
+                expire_temporary_overlay(hwnd);
             } else if wparam.0 == ID_MUTE_FAILURE_TIMER {
                 expire_mute_failure_notice();
             } else if wparam.0 == ID_OVERLAY_DRAG_TIMER {
@@ -635,8 +686,44 @@ unsafe extern "system" fn main_wnd_proc(
                 toggle_mute();
             } else if wparam.0 == ID_TRAY_ADD_RETRY_TIMER {
                 let _ = add_tray_icon(hwnd);
+            } else if wparam.0 == ID_WHEEL_REFRESH_TIMER {
+                if wheel_targets_refresh_wanted() {
+                    refresh_wheel_targets();
+                }
+            } else if wparam.0 == ID_HOOK_HEALTH_TIMER {
+                maintain_low_level_hooks();
+                check_volume_osd_positioning();
+            } else if wparam.0 == ID_LOCK_KEY_TIMER {
+                let _ = unsafe { KillTimer(hwnd, ID_LOCK_KEY_TIMER) };
+                check_lock_keys();
+            } else if wparam.0 == ID_VOLUME_SOUND_TIMER {
+                let _ = unsafe { KillTimer(hwnd, ID_VOLUME_SOUND_TIMER) };
+                play_debounced_volume_change_sound();
+            } else if wparam.0 == ID_VOLUME_TRAY_CLICK_TIMER {
+                let _ = unsafe { KillTimer(hwnd, ID_VOLUME_TRAY_CLICK_TIMER) };
+                let action = STATE.lock().unwrap().volume.clicks.left;
+                run_volume_click_action(action);
+            } else if wparam.0 == ID_VOLUME_TRAY_ADD_RETRY_TIMER {
+                add_volume_tray_icon(hwnd);
+            } else if wparam.0 == ID_NATIVE_OSD_RESTORE_TIMER {
+                bt_media::restore_native_osd(hwnd);
+            } else if wparam.0 == ID_NATIVE_OSD_RETRY_TIMER {
+                bt_media::on_retry_timer(hwnd);
+            } else if wparam.0 == ID_EXTERNAL_VOLUME_LIMIT_TIMER {
+                let _ = unsafe { KillTimer(hwnd, ID_EXTERNAL_VOLUME_LIMIT_TIMER) };
+                on_output_volume_at_limit();
             }
             LRESULT(0)
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            bt_media::forget_raw_input_device(lparam);
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            for event in bt_media::handle_raw_input(lparam) {
+                handle_bt_media_event(event);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TOGGLE_MUTE => {
             toggle_mute();
@@ -663,7 +750,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_UPDATE_NOW => {
-            launch_settings_window(Some("--about-update"));
+            open_update_settings();
             LRESULT(0)
         }
         WM_EXIT_ALL => {
@@ -683,17 +770,53 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_AUDIO_ENDPOINT_CHANGED => {
+            restore_reconnected_hold_endpoints();
             ensure_audio_notification_registration();
             refresh_mute_state();
+            audio_endpoints_changed_in_background();
+            LRESULT(0)
+        }
+        WM_OUTPUT_VOLUME_CHANGED => {
+            handle_output_volume_message(wparam, lparam);
+            LRESULT(0)
+        }
+        WM_OUTPUT_DEVICE_CHANGED => {
+            handle_output_device_changed();
+            LRESULT(0)
+        }
+        WM_VOLUME_WHEEL => {
+            handle_volume_wheel_message(wparam.0 as i16);
+            LRESULT(0)
+        }
+        WM_VOLUME_MEDIA_KEY => {
+            handle_volume_media_key(wparam.0);
+            LRESULT(0)
+        }
+        WM_MIC_IN_USE => {
+            apply_mic_in_use(wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_HOOK_ACTIONS => {
+            run_hook_actions();
+            LRESULT(0)
+        }
+        WM_LOCK_KEY => {
+            // Restarted by every event, so a press and its release read once.
+            let _ = unsafe { SetTimer(hwnd, ID_LOCK_KEY_TIMER, LOCK_KEY_SETTLE_MS, None) };
             LRESULT(0)
         }
         WM_OVERLAY_POSITIONING => {
+            if !microphone_module_enabled() {
+                native_overlay::hide();
+                return LRESULT(0);
+            }
             let active = wparam.0 != 0;
             if let Some((x, y)) = native_overlay::set_positioning(active) {
                 save_overlay_position(x, y);
             }
             unsafe {
                 if active {
+                    STATE.lock().unwrap().overlay_visible_until = None;
                     let _ = KillTimer(hwnd, ID_OVERLAY_HIDE_TIMER);
                     let _ = SetTimer(hwnd, ID_OVERLAY_DRAG_TIMER, 16, None);
                 } else {
@@ -705,10 +828,27 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DISPLAYCHANGE => {
             native_overlay::reposition();
+            if wheel_targets_refresh_wanted() {
+                refresh_wheel_targets();
+            }
+            refresh_volume_tray();
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+        WM_DPICHANGED => {
+            if wheel_targets_refresh_wanted() {
+                refresh_wheel_targets();
+            }
+            refresh_volume_tray();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
             refresh_tray_icon();
+            refresh_volume_tray();
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            release_all_hold_hotkeys();
+            let _ = restore_all_premute_capture_volumes();
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -726,7 +866,6 @@ fn show_tray_menu(hwnd: HWND) {
         let output_menu = CreatePopupMenu().unwrap_or_default();
         let mic_apps_menu = CreatePopupMenu().unwrap_or_default();
         let (
-            muted,
             ungroup_devices,
             device_name_display,
             update_available,
@@ -735,7 +874,6 @@ fn show_tray_menu(hwnd: HWND) {
         ) = {
             let state = STATE.lock().unwrap();
             (
-                state.muted,
                 state.advanced.ungroup_tray_devices,
                 state.advanced.audio_device_name_display.clone(),
                 state.available_update.is_some(),
@@ -743,10 +881,16 @@ fn show_tray_menu(hwnd: HWND) {
                 state.tray_icon.hide_mic_in_use_ignored_apps,
             )
         };
-        let status = if muted {
-            "Unmute Microphone"
-        } else {
-            "Mute Microphone"
+        // Output devices live on the volume icon menu while that icon is shown.
+        let show_output_devices = !volume_menu_owns_output();
+        // Keep the label and command tied to the same default endpoint while the menu is open.
+        let capture_action = capture_volume_with_id(None)
+            .and_then(|(volume, id)| Ok((id, !volume.GetMute()?.as_bool())))
+            .ok();
+        let status = match &capture_action {
+            Some((_, true)) => "Mute Microphone",
+            Some((_, false)) => "Unmute Microphone",
+            None => "Microphone unavailable",
         };
         let title_w = wide(&format!("silence! - v{}", env!("CARGO_PKG_VERSION")));
         let status_w = wide(status);
@@ -754,10 +898,14 @@ fn show_tray_menu(hwnd: HWND) {
         let input_w = wide("Default Input");
         let mic_apps_w = wide("Apps that use mic");
         let settings_w = wide("Open Settings");
-        let install_update_w = wide("Install Update");
+        let install_update_w = wide("View update");
         let exit_w = wide("Exit");
         let input_devices = capture_devices().unwrap_or_default();
-        let output_devices = render_devices().unwrap_or_default();
+        let output_devices = if show_output_devices {
+            render_devices().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut mic_apps = mic_using_apps().unwrap_or_default();
         if hide_ignored_mic_apps {
             mic_apps.retain(|app| !is_process_image_ignored(&app.exe_name, &ignored_mic_apps));
@@ -784,21 +932,25 @@ fn show_tray_menu(hwnd: HWND) {
             let mut commands = TRAY_DEVICE_COMMANDS.lock().unwrap();
             commands.clear();
             if ungroup_devices {
-                append_output_device_menu(
-                    menu,
-                    &output_devices,
-                    &device_name_display,
-                    &mut commands,
-                );
-                let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0x0000_0800), 0, PCWSTR(null()));
+                if show_output_devices {
+                    append_output_device_menu(
+                        menu,
+                        &output_devices,
+                        &device_name_display,
+                        &mut commands,
+                    );
+                    let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0x0000_0800), 0, PCWSTR(null()));
+                }
                 append_input_device_menu(menu, &input_devices, &device_name_display, &mut commands);
             } else {
-                append_output_device_menu(
-                    output_menu,
-                    &output_devices,
-                    &device_name_display,
-                    &mut commands,
-                );
+                if show_output_devices {
+                    append_output_device_menu(
+                        output_menu,
+                        &output_devices,
+                        &device_name_display,
+                        &mut commands,
+                    );
+                }
                 append_input_device_menu(
                     input_menu,
                     &input_devices,
@@ -811,12 +963,14 @@ fn show_tray_menu(hwnd: HWND) {
         let mic_apps_visible = !mic_apps.is_empty();
 
         if !ungroup_devices {
-            let _ = AppendMenuW(
-                menu,
-                MENU_ITEM_FLAGS(0x0000_0010),
-                output_menu.0 as usize,
-                PCWSTR(output_w.as_ptr()),
-            );
+            if show_output_devices {
+                let _ = AppendMenuW(
+                    menu,
+                    MENU_ITEM_FLAGS(0x0000_0010),
+                    output_menu.0 as usize,
+                    PCWSTR(output_w.as_ptr()),
+                );
+            }
             let _ = AppendMenuW(
                 menu,
                 MENU_ITEM_FLAGS(0x0000_0010),
@@ -848,9 +1002,16 @@ fn show_tray_menu(hwnd: HWND) {
         }
         let _ = AppendMenuW(
             menu,
-            MENU_ITEM_FLAGS(0),
+            MENU_ITEM_FLAGS(if capture_action.is_some() { 0 } else { 0x0000_0001 }),
             ID_MENU_TOGGLE,
             PCWSTR(status_w.as_ptr()),
+        );
+        let devices_w = wide("Sound devices...");
+        let _ = AppendMenuW(
+            menu,
+            MENU_ITEM_FLAGS(0),
+            ID_MENU_DEVICES,
+            PCWSTR(devices_w.as_ptr()),
         );
         let _ = AppendMenuW(
             menu,
@@ -872,7 +1033,11 @@ fn show_tray_menu(hwnd: HWND) {
             (245, 245, 245)
         };
         let default_output_pos = MENU_POS_DEFAULT_OUTPUT + u32::from(update_available);
-        let default_input_pos = MENU_POS_DEFAULT_INPUT + u32::from(update_available);
+        let default_input_pos = if show_output_devices {
+            MENU_POS_DEFAULT_INPUT + u32::from(update_available)
+        } else {
+            default_output_pos
+        };
         if let Some(bitmap) = create_menu_app_bitmap() {
             let _ = SetMenuItemBitmaps(
                 menu,
@@ -900,7 +1065,7 @@ fn show_tray_menu(hwnd: HWND) {
         }
         if let Some(bitmap) = create_menu_svg_bitmap(
             include_str!("../../assets/icons/microphone-3-bold.svg"),
-            state_accent(muted),
+            capture_action.as_ref().map_or(icon_color, |(_, mute)| state_accent(!mute)),
         ) {
             let _ = SetMenuItemBitmaps(
                 menu,
@@ -912,10 +1077,12 @@ fn show_tray_menu(hwnd: HWND) {
             bitmaps.push(bitmap);
         }
         if !ungroup_devices {
-            if let Some(bitmap) = create_menu_svg_bitmap(
-                include_str!("../../assets/icons/volume-loud-linear.svg"),
-                icon_color,
-            ) {
+            if show_output_devices
+                && let Some(bitmap) = create_menu_svg_bitmap(
+                    include_str!("../../assets/icons/volume-loud-linear.svg"),
+                    icon_color,
+                )
+            {
                 let _ = SetMenuItemBitmaps(
                     menu,
                     default_output_pos,
@@ -938,6 +1105,19 @@ fn show_tray_menu(hwnd: HWND) {
                 );
                 bitmaps.push(bitmap);
             }
+        }
+        if let Some(bitmap) = create_menu_svg_bitmap(
+            include_str!("../../assets/icons/headphones-round-sound-linear.svg"),
+            icon_color,
+        ) {
+            let _ = SetMenuItemBitmaps(
+                menu,
+                ID_MENU_DEVICES as u32,
+                MENU_ITEM_FLAGS(0),
+                bitmap,
+                bitmap,
+            );
+            bitmaps.push(bitmap);
         }
         if let Some(bitmap) = create_menu_svg_bitmap(
             include_str!("../../assets/icons/settings-bold.svg"),
@@ -977,13 +1157,21 @@ fn show_tray_menu(hwnd: HWND) {
             hwnd,
             None,
         );
-        if command_id.0 != 0 {
-            handle_tray_menu_command(command_id.0 as usize);
+        match command_id.0 as usize {
+            0 => {}
+            ID_MENU_TOGGLE => {
+                if let Some((id, muted)) = capture_action {
+                    set_mute_target(Some(&id), muted);
+                }
+            }
+            id => handle_tray_menu_command(id),
         }
         let _ = DestroyMenu(menu);
         if ungroup_devices {
             let _ = DestroyMenu(output_menu);
             let _ = DestroyMenu(input_menu);
+        } else if !show_output_devices {
+            let _ = DestroyMenu(output_menu);
         }
         if !mic_apps_visible {
             let _ = DestroyMenu(mic_apps_menu);
@@ -1140,7 +1328,7 @@ fn handle_tray_device_command(command_id: usize) {
 
 fn handle_tray_menu_command(command_id: usize) {
     match command_id {
-        ID_MENU_TOGGLE => toggle_mute(),
+        ID_MENU_DEVICES => open_tray_audio_devices(false),
         ID_MENU_SETTINGS => open_settings_window(),
         ID_MENU_INSTALL_UPDATE => run_update_now_action(),
         ID_MENU_EXIT => {
@@ -1204,25 +1392,50 @@ fn open_settings_window() {
     launch_settings_window(None);
 }
 
+fn open_tray_audio_devices(input: bool) {
+    let target = STATE.lock().unwrap().advanced.tray_devices_target.clone();
+    if target == TRAY_DEVICES_TARGET_WINDOWS {
+        if let Err(err) = open_audio_device_control_panel(input) {
+            eprintln!("failed to open Windows sound control panel: {err:?}");
+        }
+    } else {
+        open_devices_window();
+    }
+}
+
+fn open_devices_window() {
+    let title = wide(SETTINGS_WINDOW_TITLE);
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) }
+        && !hwnd.0.is_null()
+    {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            let _ = PostMessageW(hwnd, WM_OPEN_DEVICES, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
+
+    launch_settings_window(Some("--devices"));
+}
+
 fn launch_settings_window(tab_arg: Option<&str>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    if tab_arg == Some("--about-update") {
-        close_settings_window();
-    }
+    // Settings inherits this process's integrity. Custom sounds are picked
+    // with a file dialog, not an Explorer drop target, so an elevated settings
+    // window does not lose a drag-drop. Keeping it elevated also lets shortcut
+    // capture see keys while an administrator window is focused.
     let mut command = Command::new(exe);
     command.arg("--settings");
     if let Some(tab_arg) = tab_arg {
         command.arg(tab_arg);
     }
     let _ = command.spawn();
-}
-
-fn settings_window_exists() -> bool {
-    let title = wide(SETTINGS_WINDOW_TITLE);
-    unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) }
-        .is_ok_and(|hwnd| !hwnd.0.is_null())
 }
 
 fn focus_settings_window() -> bool {
@@ -1245,7 +1458,7 @@ fn focus_settings_window() -> bool {
     }
 }
 
-fn close_settings_window() {
+fn post_close_settings_window() {
     let title = wide(SETTINGS_WINDOW_TITLE);
     let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) }) else {
         return;
@@ -1254,7 +1467,18 @@ fn close_settings_window() {
         return;
     }
     unsafe {
-        let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn open_update_settings() {
+    if focus_settings_window() {
+        let title = wide(SETTINGS_WINDOW_TITLE);
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) } {
+            post_audio_window_message(hwnd, WM_UPDATE_NOW);
+        }
+    } else {
+        launch_settings_window(Some("--about-update"));
     }
 }
 

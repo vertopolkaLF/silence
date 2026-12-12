@@ -1,30 +1,26 @@
 fn refresh_runtime_state() {
+    prune_finished_audio();
     reload_config_if_changed();
+    recover_hotkeys_after_settings_exit();
     evaluate_auto_mute_inactivity();
     refresh_mute_state();
-    refresh_mic_in_use_state_throttled();
+    evaluate_auto_mute_silence();
+    // "Microphone in use" is polled by the audio worker (`background.rs`).
 }
 
-fn refresh_mic_in_use_state_throttled() {
-    let mut last_refresh = LAST_MIC_IN_USE_REFRESH.lock().unwrap();
-    if last_refresh.is_some_and(|last| last.elapsed() < Duration::from_millis(MIC_IN_USE_REFRESH_MS))
-    {
+/// Read "microphone in use" on this thread. Fallback without the worker.
+fn refresh_mic_in_use_state_now() {
+    match current_mic_in_use() {
+        Ok(mic_in_use) => apply_mic_in_use(mic_in_use),
+        Err(err) => eprintln!("failed to refresh microphone use state: {err:?}"),
+    }
+}
+
+/// Main thread: a new "microphone in use" reading.
+fn apply_mic_in_use(mic_in_use: bool) {
+    if !microphone_module_enabled() {
         return;
     }
-    *last_refresh = Some(Instant::now());
-    drop(last_refresh);
-
-    refresh_mic_in_use_state();
-}
-
-fn refresh_mic_in_use_state() {
-    let mic_in_use = match current_mic_in_use() {
-        Ok(mic_in_use) => mic_in_use,
-        Err(err) => {
-            eprintln!("failed to refresh microphone use state: {err:?}");
-            return;
-        }
-    };
     let changed = {
         let mut state = STATE.lock().unwrap();
         let changed = state.mic_in_use != mic_in_use;
@@ -38,93 +34,145 @@ fn refresh_mic_in_use_state() {
 }
 
 fn refresh_mute_state() {
-    let default_muted = match enforce_default_capture_mute_volume() {
-        Ok(muted) => muted,
-        Err(err) => {
-            eprintln!("failed to refresh microphone mute state: {err:?}");
-            ensure_audio_notification_registration();
+    let enabled = microphone_module_enabled();
+    if enabled && capture_volume_zero_mute_enabled() {
+        let _ = enforce_capture_mute_volumes();
+    } else {
+        let _ = restore_all_premute_capture_volumes();
+    }
+    if !enabled {
+        return;
+    }
+    let muted = indicator_mute_state().ok();
+    let changed = STATE.lock().unwrap().muted != muted;
+    if changed {
+        set_global_mute_state(muted, false);
+    }
+}
+
+fn evaluate_auto_mute_silence() {
+    let settings = {
+        let state = STATE.lock().unwrap();
+        if !state.modules.microphone || !state.auto_mute.after_silence_enabled {
             return;
         }
+        state.auto_mute.clone()
     };
-    // Inactivity auto-mute acts on the Windows default, whichever device the indicators show.
-    if !default_muted && STATE.lock().unwrap().auto_muted_by_inactivity {
-        clear_inactivity_auto_mute_flag();
+    ensure_voice_monitor_started();
+    let live = VOICE_STREAM_ALIVE.load(Ordering::Acquire)
+        && matches!(current_mute_state(), Ok(false));
+    let elapsed = {
+        let mut state = STATE.lock().unwrap();
+        let listening = live && state.active_hold_hotkeys.is_empty();
+        speech_timeout_elapsed(
+            &mut state.voice_live_since_ms,
+            listening,
+            voice_now_ms(),
+            VOICE_LAST_SPEECH_MS.load(Ordering::Relaxed),
+            u64::from(settings.after_silence_seconds) * 1000,
+        )
+    };
+    if !elapsed {
+        return;
     }
-    match indicator_mute_state() {
-        Ok(muted) => {
-            let changed = STATE.lock().unwrap().muted != muted;
-            if changed {
-                set_global_mute_state(muted, true);
-            }
-        }
-        Err(err) => {
-            eprintln!("failed to refresh indicator mute state: {err:?}");
-            ensure_audio_notification_registration();
-        }
+    // A call can end between the capture worker's session checks.
+    if settings.speech_only_when_in_use && !default_input_in_use().unwrap_or(false) {
+        STATE.lock().unwrap().voice_live_since_ms = None;
+        return;
     }
-    // The indicator can follow a different device. Speech capture follows the default.
-    evaluate_auto_mute_silence(default_muted);
+    if let Err(err) = set_mute(Some(HOTKEY_TARGET_ALL_MICROPHONES), true) {
+        eprintln!("failed to apply speech-silence auto-mute: {err:?}");
+        return;
+    }
+    set_global_mute_state(indicator_mute_state().ok(), true);
+    if settings.play_sounds {
+        play_auto_mute_sound();
+    }
 }
 
 fn evaluate_auto_mute_inactivity() {
+    if !microphone_module_enabled() {
+        reset_auto_mute_monitoring_state();
+        return;
+    }
     let settings = STATE.lock().unwrap().auto_mute.clone();
     if !auto_mute_monitoring_enabled(&settings) {
         reset_auto_mute_monitoring_state();
         return;
     }
 
-    if STATE.lock().unwrap().auto_muted_by_inactivity && !current_mute_state().unwrap_or(true) {
-        clear_inactivity_auto_mute_flag();
-    }
-
-    if STATE.lock().unwrap().auto_muted_by_inactivity
-        && settings.unmute_on_activity
-        && try_auto_unmute_from_mouse_movement()
-    {
+    let Some(activity) = InputActivity::read() else {
         return;
-    }
-
-    let last_input_tick = get_last_input_tick();
-    if last_input_tick == 0 {
-        return;
+    };
+    let (auto_muted, new_input) = {
+        let state = STATE.lock().unwrap();
+        let new_input = state
+            .last_auto_mute_attempt
+            .as_ref()
+            .is_some_and(|(_, last_activity)| *last_activity != activity);
+        (state.auto_muted_endpoint.clone(), new_input)
+    };
+    if let Some(id) = auto_muted.as_deref() {
+        if capture_endpoint_has_hold(&STATE.lock().unwrap(), id) {
+            return;
+        }
+        let muted = capture_volume_with_id(Some(id))
+            .and_then(|(volume, _)| Ok(unsafe { volume.GetMute()?.as_bool() }));
+        match muted {
+            Ok(true) => {
+                if settings.unmute_on_activity && new_input && set_mute(Some(id), false).is_ok() {
+                    set_global_mute_state(indicator_mute_state().ok(), true);
+                }
+                return;
+            }
+            Ok(false) => {}
+            Err(err) if error_is_missing_endpoint(&err) => {}
+            Err(_) => return,
+        }
+        STATE.lock().unwrap().auto_muted_endpoint = None;
     }
 
     let threshold = Duration::from_secs(u64::from(settings.after_inactivity_minutes) * 60);
-    if get_idle_time(last_input_tick) < threshold {
+    if activity.idle_time() < threshold {
         return;
     }
 
-    {
-        let state = STATE.lock().unwrap();
-        if state.last_auto_mute_input_tick == last_input_tick {
-            return;
-        }
-    }
-
-    STATE.lock().unwrap().last_auto_mute_input_tick = last_input_tick;
-    if let Err(err) = apply_auto_mute(settings.play_sounds, true) {
+    if let Err(err) = apply_auto_mute(settings.play_sounds, Some(activity)) {
         eprintln!("failed to apply inactivity auto-mute: {err:?}");
     }
 }
 
-fn apply_auto_mute(play_sound: bool, from_inactivity: bool) -> Result<()> {
-    let current = current_mute_state().inspect_err(|err| report_mute_failure(Some(true), err))?;
-    if current {
+fn apply_auto_mute(play_sound: bool, idle_activity: Option<InputActivity>) -> Result<()> {
+    let result =
+        (|| -> Result<_> {
+            let (volume, id) = match capture_volume_with_id(None) {
+                Err(err) if idle_activity.is_some() && error_is_missing_endpoint(&err) => {
+                    return Ok(None);
+                }
+                result => result?,
+            };
+            if let Some(activity) = idle_activity {
+                let mut state = STATE.lock().unwrap();
+                if capture_endpoint_has_hold(&state, &id)
+                    || state.last_auto_mute_attempt.as_ref().is_some_and(
+                        |(last_id, last_activity)| last_id == &id && *last_activity == activity,
+                    )
+                {
+                    return Ok(None);
+                }
+                state.last_auto_mute_attempt = Some((id.clone(), activity));
+            }
+            if unsafe { volume.GetMute()?.as_bool() } {
+                return Ok(None);
+            }
+            apply_capture_mute(&volume, &id, true)?;
+            Ok(Some(id))
+        })();
+    let Some(id) = result.inspect_err(|err| report_mute_failure(Some(true), err))? else {
         return Ok(());
-    }
-
-    let target_muted = set_mute(None, true)?;
-    {
-        let mut state = STATE.lock().unwrap();
-        if from_inactivity {
-            state.auto_muted_by_inactivity = true;
-            state.auto_mute_cursor_position = get_cursor_position_or_default();
-        } else {
-            state.auto_muted_by_inactivity = false;
-            state.auto_mute_cursor_position = POINT::default();
-        }
-    }
-    set_global_mute_state(indicator_mute_state().unwrap_or(target_muted), true);
+    };
+    STATE.lock().unwrap().auto_muted_endpoint = idle_activity.map(|_| id);
+    set_global_mute_state(indicator_mute_state().ok(), true);
 
     if play_sound {
         play_auto_mute_sound();
@@ -133,117 +181,57 @@ fn apply_auto_mute(play_sound: bool, from_inactivity: bool) -> Result<()> {
     Ok(())
 }
 
-fn try_auto_unmute_from_mouse_movement() -> bool {
-    let current_position = get_cursor_position_or_default();
-    let initial_position = STATE.lock().unwrap().auto_mute_cursor_position;
-    if current_position.x == initial_position.x && current_position.y == initial_position.y {
-        return false;
-    }
-
-    match set_mute(None, false) {
-        Ok(target_muted) if !target_muted => {
-            clear_inactivity_auto_mute_flag();
-            set_global_mute_state(indicator_mute_state().unwrap_or(false), true);
-            true
-        }
-        Ok(_) => false,
-        Err(err) => {
-            eprintln!("failed to auto-unmute after activity: {err:?}");
-            false
-        }
-    }
-}
-
-fn clear_inactivity_auto_mute_flag() {
-    let mut state = STATE.lock().unwrap();
-    state.auto_muted_by_inactivity = false;
-    state.auto_mute_cursor_position = POINT::default();
-}
-
-fn evaluate_auto_mute_silence(default_muted: bool) {
-    let settings = STATE.lock().unwrap().auto_mute.clone();
-    if !settings.after_silence_enabled {
-        return;
-    }
-    ensure_voice_monitor_started();
-    let live = !default_muted && VOICE_STREAM_ALIVE.load(Ordering::Acquire);
-    let threshold_ms = u64::from(settings.after_silence_seconds.max(1)) * 1000;
-    if !speech_timeout_elapsed(
-        &mut STATE.lock().unwrap().voice_live_since_ms,
-        live,
-        voice_now_ms(),
-        VOICE_LAST_SPEECH_MS.load(Ordering::Relaxed),
-        threshold_ms,
-    ) {
-        return;
-    }
-    if let Err(err) = apply_speech_auto_mute(settings.play_sounds) {
-        eprintln!("failed to apply speech-silence auto-mute: {err:?}");
-    }
-}
-
-fn apply_speech_auto_mute(play_sound: bool) -> Result<()> {
-    if current_mute_state()? {
-        return Ok(());
-    }
-    // All microphones, like the force-mute hotkey target: a pause in
-    // speech should not leave a second mic live in another app.
-    let target_muted = set_mute(Some(HOTKEY_TARGET_ALL_MICROPHONES), true)?;
-    set_global_mute_state(indicator_mute_state().unwrap_or(target_muted), true);
-    if play_sound {
-        play_auto_mute_sound();
-    }
-    Ok(())
+fn capture_endpoint_has_hold(state: &AppState, endpoint: &str) -> bool {
+    state
+        .active_hold_hotkeys
+        .iter()
+        .any(|hold| hold.endpoints.iter().any(|(id, _)| id == endpoint))
 }
 
 fn reset_auto_mute_monitoring_state() {
     let mut state = STATE.lock().unwrap();
-    if !state.auto_muted_by_inactivity && state.last_auto_mute_input_tick == 0 {
-        return;
-    }
-    state.auto_muted_by_inactivity = false;
-    state.last_auto_mute_input_tick = 0;
-    state.auto_mute_cursor_position = POINT::default();
+    state.auto_muted_endpoint = None;
+    state.last_auto_mute_attempt = None;
 }
 
 fn auto_mute_monitoring_enabled(settings: &AutoMuteSettings) -> bool {
     settings.after_inactivity_enabled && settings.after_inactivity_minutes > 0
 }
 
-fn get_cursor_position_or_default() -> POINT {
-    let mut point = POINT::default();
-    if unsafe { GetCursorPos(&mut point) }.is_ok() {
-        point
-    } else {
-        POINT::default()
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputActivity {
+    windows_tick: u32,
+    gamepad_tick: u64,
+}
+
+impl InputActivity {
+    fn read() -> Option<Self> {
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }
+            .as_bool()
+            .then(|| Self {
+                windows_tick: info.dwTime,
+                gamepad_tick: LAST_GAMEPAD_INPUT_TICK.load(Ordering::Relaxed),
+            })
     }
-}
 
-fn get_idle_time(last_input_tick: u32) -> Duration {
-    let current_tick = unsafe { GetTickCount() };
-    Duration::from_millis(u64::from(current_tick.wrapping_sub(last_input_tick)))
-}
-
-fn get_last_input_tick() -> u32 {
-    let mut info = LASTINPUTINFO {
-        cbSize: size_of::<LASTINPUTINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
-        info.dwTime
-    } else {
-        0
+    fn idle_time(self) -> Duration {
+        let now = unsafe { GetTickCount64() };
+        let windows_idle = u64::from((now as u32).wrapping_sub(self.windows_tick));
+        let gamepad_idle = now.saturating_sub(self.gamepad_tick);
+        Duration::from_millis(windows_idle.min(gamepad_idle))
     }
 }
 
 fn reload_config_if_changed() {
     let modified = config_modified_time();
-    let state = STATE.lock().unwrap();
-    if modified == state.config_modified {
+    if modified == STATE.lock().unwrap().config_modified {
         return;
     }
     if let Ok(config) = load_config() {
-        drop(state);
         apply_live_config(&config, modified);
     }
 }
@@ -258,12 +246,28 @@ fn load_config() -> Result<Config> {
 }
 
 fn parse_config_content(content: &str) -> Result<Config> {
-    let mut raw: Value = serde_json::from_str(content)?;
-    let has_hotkeys = raw
-        .as_object()
-        .is_some_and(|object| object.contains_key("hotkeys"));
-    sanitize_unknown_hotkey_actions(&mut raw);
-    let mut config: Config = serde_json::from_value(raw)?;
+    let raw = serde_json::from_str::<serde_json::Value>(&content).ok();
+    let has_key = |key: &str| {
+        raw.as_ref()
+            .and_then(|value| value.as_object())
+            .is_some_and(|object| object.contains_key(key))
+    };
+    let has_hotkeys = has_key("hotkeys");
+    let has_modules = has_key("modules");
+    let mut config: Config = serde_json::from_str(&content)?;
+    // Configs from before the volume module: keep existing output/volume
+    // hotkeys working by turning the volume module on for their owners.
+    if !has_modules
+        && config
+            .hotkeys
+            .iter()
+            .any(|binding| binding.action.module() == HotkeyModule::Volume)
+    {
+        config.modules.volume = true;
+    }
+    if !config.modules.microphone && !config.modules.volume {
+        config.modules.microphone = true;
+    }
     if !has_hotkeys {
         config.hotkeys = vec![HotkeyBinding {
             shortcut: config.shortcut.clone(),
@@ -274,63 +278,14 @@ fn parse_config_content(content: &str) -> Result<Config> {
     migrate_custom_sound_settings(&mut config.sound_settings);
     normalize_overlay_config(&mut config.overlay);
     normalize_tray_icon_config(&mut config.tray_icon);
+    normalize_volume_config(&mut config.volume);
+    merge_volume_custom_sounds(&mut config);
     config.advanced.audio_device_name_display =
         normalize_audio_device_name_display(&config.advanced.audio_device_name_display).to_string();
+    config.auto_mute.after_silence_seconds = config.auto_mute.after_silence_seconds.clamp(1, 120);
     config.auto_mute.after_inactivity_minutes =
         config.auto_mute.after_inactivity_minutes.clamp(1, 1440);
-    config.auto_mute.after_silence_seconds = config.auto_mute.after_silence_seconds.clamp(1, 120);
     Ok(config)
-}
-
-fn is_known_hotkey_action(action: &Value) -> bool {
-    action.is_null() || serde_json::from_value::<HotkeyAction>(action.clone()).is_ok()
-}
-
-fn sanitize_unknown_hotkey_actions(raw: &mut Value) {
-    let Some(root) = raw.as_object_mut() else {
-        return;
-    };
-    if let Some(hotkeys) = root.get_mut("hotkeys").and_then(Value::as_array_mut) {
-        hotkeys.retain(|entry| {
-            entry
-                .as_object()
-                .and_then(|object| object.get("action"))
-                .is_none_or(is_known_hotkey_action)
-        });
-    }
-    if let Some(overlay) = root.get_mut("overlay").and_then(Value::as_object_mut) {
-        for key in [
-            "single_click",
-            "double_click",
-            "middle_click",
-            "right_click",
-            "wheel_up",
-            "wheel_down",
-        ] {
-            if let Some(action) = overlay
-                .get_mut(key)
-                .and_then(Value::as_object_mut)
-                .and_then(|binding| binding.get_mut("action"))
-                && !is_known_hotkey_action(action)
-            {
-                *action = Value::Null;
-            }
-        }
-        for key in [
-            "single_click_action",
-            "double_click_action",
-            "middle_click_action",
-            "right_click_action",
-            "wheel_up_action",
-            "wheel_down_action",
-        ] {
-            if let Some(action) = overlay.get_mut(key)
-                && !is_known_hotkey_action(action)
-            {
-                *action = Value::Null;
-            }
-        }
-    }
 }
 
 pub(crate) fn normalize_tray_icon_config(tray_icon: &mut TrayIconConfig) {
@@ -442,16 +397,90 @@ fn add_migrated_custom_sound(
     id
 }
 
-fn save_config(config: &Config) -> Result<()> {
-    let path = config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_string_pretty(config)?)?;
-    notify_config_changed();
-    Ok(())
+fn config_transaction(
+    update: impl FnOnce(&mut Config) -> Result<()>,
+) -> Result<(Config, Option<SystemTime>)> {
+    write_config_transaction(|| {
+        let mut config = load_config()?;
+        update(&mut config)?;
+        Ok(config)
+    })
 }
 
+fn replace_config(config: Config) -> Result<(Config, Option<SystemTime>)> {
+    write_config_transaction(|| Ok(config))
+}
+
+fn write_config_transaction(
+    build: impl FnOnce() -> Result<Config>,
+) -> Result<(Config, Option<SystemTime>)> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let path = config_path()?;
+    let parent = path
+        .parent()
+        .context("settings file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let lock_path = parent.join("config.lock");
+    let lock = loop {
+        match fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(lock) => break lock,
+            Err(err)
+                if matches!(err.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err).context("lock settings for writing"),
+        }
+    };
+    ensure_v2_config_backup();
+    let config = build()?;
+    write_json_atomically(&path, &config)?;
+    let modified = config_modified_time();
+    drop(lock);
+    notify_config_changed();
+    Ok((config, modified))
+}
+
+fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let id = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
+    let temp = path.with_extension(format!("{id:?}.tmp"));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let written = serde_json::to_writer_pretty(&mut file, value)
+        .context("serialize settings")
+        .and_then(|()| Ok(file.flush()?))
+        .and_then(|()| Ok(file.sync_all()?));
+    drop(file);
+    let result = written.and_then(|()| unsafe {
+        MoveFileExW(
+            PCWSTR(wide_path(&temp).as_ptr()),
+            PCWSTR(wide_path(path).as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .context("replace settings file")
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// Shows a modal save dialog and writes the config there. Blocks until the
+/// dialog closes, so call it off the GPUI thread: the dialog's message loop
+/// re-enters GPUI's window procedure and crashes the settings process.
 pub fn export_settings() -> Result<()> {
     let Some(target) = rfd::FileDialog::new()
         .add_filter("JSON", &["json"])
@@ -466,476 +495,115 @@ pub fn export_settings() -> Result<()> {
     Ok(())
 }
 
-pub fn import_settings() -> Result<()> {
-    let Some(source) = rfd::FileDialog::new()
+/// Shows a modal open dialog for a settings file. Blocks until the dialog
+/// closes, so call it off the GPUI thread (see `export_settings`).
+pub fn choose_settings_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
         .add_filter("JSON", &["json"])
         .pick_file()
-    else {
-        return Ok(());
-    };
+}
 
+pub fn import_settings(source: &Path) -> Result<()> {
     let content = fs::read_to_string(source)?;
     let mut config = parse_config_content(&content)?;
     config.welcome_completed = true;
     config.hotkeys_paused = false;
-    save_config(&config)?;
-    apply_live_config(&config, config_modified_time());
-    Ok(())
-}
-
-pub fn import_v1_settings() -> Result<()> {
-    let content = fs::read_to_string(v1_settings_path()?)?;
-    let settings: Value = serde_json::from_str(&content)?;
-    let mut config = Config::default();
-
-    config.startup.launch_on_startup =
-        value_bool(&settings, "AutoStartEnabled").unwrap_or(config.startup.launch_on_startup);
-    config.sound_settings.enabled =
-        value_bool(&settings, "SoundsEnabled").unwrap_or(config.sound_settings.enabled);
-    config.sound_settings.volume =
-        value_unit_percent(&settings, "SoundVolume").unwrap_or(config.sound_settings.volume);
-    config.sound_settings.mute_theme = v1_sound_selection(
-        &settings,
-        "MuteSoundPreloaded",
-        "MuteSoundCustomPath",
-        "v1-mute",
-    );
-    config.sound_settings.unmute_theme = v1_sound_selection(
-        &settings,
-        "UnmuteSoundPreloaded",
-        "UnmuteSoundCustomPath",
-        "v1-unmute",
-    );
-    config.sound_settings.custom_sounds = v1_custom_sounds(&settings);
-
-    config.hold_to_mute.play_sounds =
-        value_bool(&settings, "HoldPlaySounds").unwrap_or(config.hold_to_mute.play_sounds);
-    config.hold_to_mute.show_overlay =
-        value_bool(&settings, "HoldShowOverlay").unwrap_or(config.hold_to_mute.show_overlay);
-    config.hold_to_mute.volume_override = value_unit_percent(&settings, "HoldSoundVolume");
-    config.hold_to_mute.mute_theme_override = v1_optional_sound_selection(
-        &settings,
-        "HoldMuteSoundPreloaded",
-        "HoldMuteSoundCustomPath",
-    );
-    config.hold_to_mute.unmute_theme_override = v1_optional_sound_selection(
-        &settings,
-        "HoldUnmuteSoundPreloaded",
-        "HoldUnmuteSoundCustomPath",
-    );
-
-    config.auto_mute.mute_on_startup =
-        value_bool(&settings, "AutoMuteOnStartup").unwrap_or(config.auto_mute.mute_on_startup);
-    config.auto_mute.after_inactivity_enabled =
-        value_bool(&settings, "AutoMuteAfterInactivityEnabled")
-            .unwrap_or(config.auto_mute.after_inactivity_enabled);
-    config.auto_mute.after_inactivity_minutes =
-        value_u16(&settings, "AutoMuteAfterInactivityMinutes")
-            .unwrap_or(config.auto_mute.after_inactivity_minutes)
-            .clamp(1, 1440);
-    config.auto_mute.unmute_on_activity = value_bool(&settings, "AutoUnmuteOnActivity")
-        .unwrap_or(config.auto_mute.unmute_on_activity);
-    config.auto_mute.play_sounds =
-        value_bool(&settings, "AutoMutePlaySounds").unwrap_or(config.auto_mute.play_sounds);
-    config.auto_mute.after_silence_enabled =
-        value_bool(&settings, "AutoMuteAfterSilenceEnabled")
-            .unwrap_or(config.auto_mute.after_silence_enabled);
-    config.auto_mute.after_silence_seconds =
-        value_u16(&settings, "AutoMuteAfterSilenceSeconds")
-            .unwrap_or(config.auto_mute.after_silence_seconds)
-            .clamp(1, 120);
-
-    config.overlay.enabled =
-        value_bool(&settings, "OverlayEnabled").unwrap_or(config.overlay.enabled);
-    config.overlay.visibility =
-        value_string(&settings, "OverlayVisibilityMode").unwrap_or(config.overlay.visibility);
-    config.overlay.position_x =
-        value_f64(&settings, "OverlayPositionX").unwrap_or(config.overlay.position_x);
-    config.overlay.position_y =
-        value_f64(&settings, "OverlayPositionY").unwrap_or(config.overlay.position_y);
-    config.overlay.duration_secs =
-        value_f64(&settings, "OverlayShowDuration").unwrap_or(config.overlay.duration_secs);
-    config.overlay.scale = value_u32(&settings, "OverlayScale").unwrap_or(config.overlay.scale);
-    config.overlay.show_text =
-        value_bool(&settings, "OverlayShowText").unwrap_or(config.overlay.show_text);
-    config.overlay.variant =
-        value_string(&settings, "OverlayVariant").unwrap_or(config.overlay.variant);
-    config.overlay.icon_style =
-        value_string(&settings, "OverlayIconStyle").unwrap_or(config.overlay.icon_style);
-    config.overlay.background_style = value_string(&settings, "OverlayBackgroundStyle")
-        .unwrap_or(config.overlay.background_style);
-    config.overlay.background_opacity = value_u8(&settings, "OverlayOpacity")
-        .unwrap_or(config.overlay.background_opacity)
-        .min(100);
-    config.overlay.content_opacity = value_u8(&settings, "OverlayContentOpacity")
-        .unwrap_or(config.overlay.content_opacity)
-        .clamp(20, 100);
-    config.overlay.border_radius = value_u8(&settings, "OverlayBorderRadius")
-        .unwrap_or(config.overlay.border_radius)
-        .min(24);
-    config.overlay.show_border =
-        value_bool(&settings, "OverlayShowBorder").unwrap_or(config.overlay.show_border);
-    normalize_overlay_config(&mut config.overlay);
-
-    config.tray_icon.variant = match value_string(&settings, "TrayIconStyle").as_deref() {
-        Some("FilledCircle") => "ColorDot".to_string(),
-        Some("Dot") => "ColorDot".to_string(),
-        Some("Standard") => "StatusMic".to_string(),
-        _ => config.tray_icon.variant,
-    };
-
-    config.hotkeys = v1_hotkeys(&settings);
-    config.shortcut = config
-        .hotkeys
-        .iter()
-        .find(|binding| binding.action == HotkeyAction::ToggleMute && binding.gamepad.is_none())
-        .map(|binding| binding.shortcut.clone())
-        .unwrap_or_default();
-    normalize_hotkeys(&mut config.hotkeys);
-
-    save_config(&config)?;
+    config.welcome_hotkey_trial = false;
     sync_startup_registration(config.startup.launch_on_startup)?;
-    apply_live_config(&config, config_modified_time());
+    let (config, modified) = replace_config(config)?;
+    apply_live_config(&config, modified);
     Ok(())
 }
 
-/// The settings window pauses hotkeys in the config while its hotkey editor is
-/// open. If that process dies mid-edit the flag would stick forever, so clear it
-/// whenever no editor can be open (tray startup without a settings window,
-/// settings startup).
-pub(crate) fn clear_stale_hotkey_pause() -> Result<()> {
-    let mut config = load_config()?;
-    if !config.hotkeys_paused {
+fn recover_hotkeys_after_settings_exit() {
+    let paused = STATE.lock().unwrap().hotkeys_paused;
+    if paused && let Err(err) = clear_stale_hotkey_pause(false) {
+        eprintln!("failed to clear stale hotkey pause: {err:?}");
+    }
+}
+
+fn settings_process_has_exited() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, SETTINGS_INSTANCE_MUTEX) } {
+        Ok(mutex) => {
+            let _ = unsafe { CloseHandle(mutex) };
+            false
+        }
+        Err(err) => err.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+    }
+}
+
+/// A recorder can only be open while the settings process is running. At
+/// settings startup the process already owns its mutex but no editor is open.
+pub(crate) fn clear_stale_hotkey_pause(settings_startup: bool) -> Result<()> {
+    let may_clear = || settings_startup || settings_process_has_exited();
+    if !may_clear() || !load_config()?.hotkeys_paused {
         return Ok(());
     }
-    config.hotkeys_paused = false;
-    save_config(&config)?;
-    apply_live_config(&config, config_modified_time());
+    let (config, modified) = config_transaction(|config| {
+        if may_clear() {
+            config.hotkeys_paused = false;
+        }
+        Ok(())
+    })?;
+    apply_live_config(&config, modified);
     Ok(())
 }
 
 pub fn complete_welcome() -> Result<()> {
-    let mut config = load_config().unwrap_or_default();
-    config.welcome_completed = true;
-    config.hotkeys_paused = false;
-    save_config(&config)?;
-    apply_live_config(&config, config_modified_time());
+    let (config, modified) = config_transaction(|config| {
+        config.welcome_completed = true;
+        config.hotkeys_paused = false;
+        config.welcome_hotkey_trial = false;
+        Ok(())
+    })?;
+    apply_live_config(&config, modified);
     Ok(())
 }
 
 pub fn set_welcome_toggle_shortcut(shortcut: Shortcut) -> Result<()> {
-    let mut config = load_config().unwrap_or_default();
-    let shortcut = shortcut.normalized();
-    if let Some(binding) = config
-        .hotkeys
-        .iter_mut()
-        .find(|binding| binding.action == HotkeyAction::ToggleMute && binding.gamepad.is_none())
-    {
-        binding.shortcut = shortcut.clone();
-        binding.gamepad = None;
-        binding.target = None;
-        binding.target_name = None;
-        binding.target_2 = None;
-        binding.target_2_name = None;
-    } else {
-        config.hotkeys.insert(
-            0,
-            HotkeyBinding {
-                action: HotkeyAction::ToggleMute,
-                shortcut: shortcut.clone(),
-                gamepad: None,
-                target: None,
-                target_name: None,
-                target_2: None,
-                target_2_name: None,
-                ..HotkeyBinding::default()
-            },
-        );
-    }
-    config.shortcut = shortcut;
-    normalize_hotkeys(&mut config.hotkeys);
-    save_config(&config)?;
-    apply_live_config(&config, config_modified_time());
+    let (config, modified) =
+        config_transaction(|config| {
+            let shortcut = shortcut.normalized();
+            if let Some(binding) = config.hotkeys.iter_mut().find(|binding| {
+                binding.action == HotkeyAction::ToggleMute && binding.gamepad.is_none()
+            }) {
+                binding.shortcut = shortcut.clone();
+                binding.gamepad = None;
+                binding.target = None;
+                binding.target_name = None;
+                binding.target_2 = None;
+                binding.target_2_name = None;
+            } else {
+                config.hotkeys.insert(
+                    0,
+                    HotkeyBinding {
+                        action: HotkeyAction::ToggleMute,
+                        shortcut: shortcut.clone(),
+                        gamepad: None,
+                        target: None,
+                        target_name: None,
+                        target_2: None,
+                        target_2_name: None,
+                        ..HotkeyBinding::default()
+                    },
+                );
+            }
+            config.shortcut = shortcut;
+            normalize_hotkeys(&mut config.hotkeys);
+            Ok(())
+        })?;
+    apply_live_config(&config, modified);
     Ok(())
 }
 
 pub fn reset_settings() -> Result<()> {
     let config = Config::default();
-    save_config(&config)?;
-    apply_live_config(&config, config_modified_time());
+    sync_startup_registration(config.startup.launch_on_startup)?;
+    let (config, modified) = replace_config(config)?;
+    apply_live_config(&config, modified);
     Ok(())
-}
-
-fn v1_settings_path() -> Result<PathBuf> {
-    let local_appdata = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(local_appdata)
-        .join("silence")
-        .join("settings.json"))
-}
-
-fn value_bool(value: &Value, key: &str) -> Option<bool> {
-    value.get(key)?.as_bool()
-}
-
-fn value_string(value: &Value, key: &str) -> Option<String> {
-    value.get(key)?.as_str().map(str::to_string)
-}
-
-fn value_f64(value: &Value, key: &str) -> Option<f64> {
-    value.get(key)?.as_f64()
-}
-
-fn value_u8(value: &Value, key: &str) -> Option<u8> {
-    let number = value.get(key)?.as_u64()?;
-    u8::try_from(number).ok()
-}
-
-fn value_u16(value: &Value, key: &str) -> Option<u16> {
-    let number = value.get(key)?.as_u64()?;
-    u16::try_from(number).ok()
-}
-
-fn value_u32(value: &Value, key: &str) -> Option<u32> {
-    let number = value.get(key)?.as_u64()?;
-    u32::try_from(number).ok()
-}
-
-fn value_unit_percent(value: &Value, key: &str) -> Option<u8> {
-    let percent = (value.get(key)?.as_f64()? * 100.0).round();
-    Some(percent.clamp(0.0, 100.0) as u8)
-}
-
-fn v1_custom_sounds(settings: &Value) -> Vec<CustomSound> {
-    [
-        ("MuteSoundCustomPath", "v1-mute"),
-        ("UnmuteSoundCustomPath", "v1-unmute"),
-        ("HoldMuteSoundCustomPath", "v1-hold-mute"),
-        ("HoldUnmuteSoundCustomPath", "v1-hold-unmute"),
-    ]
-    .into_iter()
-    .filter_map(|(key, id)| {
-        let path = value_string(settings, key)?;
-        let path = PathBuf::from(path);
-        let original_file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("custom sound")
-            .to_string();
-        Some(CustomSound {
-            id: id.to_string(),
-            path,
-            original_file_name,
-        })
-    })
-    .collect()
-}
-
-fn v1_optional_sound_selection(
-    settings: &Value,
-    preloaded_key: &str,
-    custom_path_key: &str,
-) -> Option<String> {
-    if value_string(settings, custom_path_key).is_some() {
-        return Some(custom_sound_value(match custom_path_key {
-            "HoldMuteSoundCustomPath" => "v1-hold-mute",
-            "HoldUnmuteSoundCustomPath" => "v1-hold-unmute",
-            _ => "v1-custom",
-        }));
-    }
-    value_string(settings, preloaded_key).map(|theme| v1_sound_theme(&theme).to_string())
-}
-
-fn v1_sound_selection(
-    settings: &Value,
-    preloaded_key: &str,
-    custom_path_key: &str,
-    custom_id: &str,
-) -> String {
-    if value_string(settings, custom_path_key).is_some() {
-        return custom_sound_value(custom_id);
-    }
-    value_string(settings, preloaded_key)
-        .map(|theme| v1_sound_theme(&theme).to_string())
-        .unwrap_or_else(default_sound_theme)
-}
-
-fn v1_sound_theme(theme: &str) -> &'static str {
-    match theme {
-        "blob" => "blob",
-        "digital" => "digital",
-        "discord" => "discord",
-        "pop" => "pop",
-        "punchy" => "punchy",
-        "scifi" => "scifi",
-        "vibrant" => "vibrant",
-        "8bit" => "8bit",
-        "sifi" => "scifi",
-        _ => default_sound_theme_static(),
-    }
-}
-
-fn default_sound_theme_static() -> &'static str {
-    "8bit"
-}
-
-fn v1_hotkeys(settings: &Value) -> Vec<HotkeyBinding> {
-    let mut hotkeys = Vec::new();
-    if let Some(bindings) = settings.get("HotkeyBindings").and_then(Value::as_array) {
-        hotkeys.extend(bindings.iter().filter_map(v1_hotkey_binding));
-    }
-    if let Some(bindings) = settings.get("HoldHotkeyBindings").and_then(Value::as_array) {
-        let action = match value_string(settings, "HoldAction").as_deref() {
-            Some("HoldToMute") => HotkeyAction::HoldToMute,
-            Some("HoldToUnmute") => HotkeyAction::HoldToUnmute,
-            _ => HotkeyAction::HoldToToggle,
-        };
-        hotkeys.extend(bindings.iter().filter_map(|binding| {
-            let mut hotkey = v1_base_hotkey_binding(binding, action)?;
-            hotkey.ignore_modifiers = value_bool(settings, "IgnoreHoldModifiers").unwrap_or(false);
-            Some(hotkey)
-        }));
-    }
-    if hotkeys.is_empty() {
-        let mut hotkey = HotkeyBinding::default();
-        hotkey.shortcut = Shortcut {
-            ctrl: v1_modifier_enabled(settings, "HotkeyModifiers", 2),
-            alt: v1_modifier_enabled(settings, "HotkeyModifiers", 4),
-            shift: v1_modifier_enabled(settings, "HotkeyModifiers", 1),
-            win: v1_modifier_enabled(settings, "HotkeyModifiers", 8),
-            vk: value_u32(settings, "HotkeyCode").unwrap_or_default(),
-            mouse_buttons: Vec::new(),
-        };
-        hotkey.ignore_modifiers = value_bool(settings, "IgnoreModifiers").unwrap_or(false);
-        hotkeys.push(hotkey);
-    }
-    if hotkeys.is_empty() {
-        hotkeys.push(HotkeyBinding::default());
-    }
-    hotkeys
-}
-
-fn v1_hotkey_binding(binding: &Value) -> Option<HotkeyBinding> {
-    let action = match value_string(binding, "Action").as_deref() {
-        Some("Mute") => HotkeyAction::Mute,
-        Some("Unmute") => HotkeyAction::Unmute,
-        _ => HotkeyAction::ToggleMute,
-    };
-    let mut hotkey = v1_base_hotkey_binding(binding, action)?;
-    hotkey.ignore_modifiers = value_bool(binding, "IgnoreModifiers").unwrap_or(false);
-    Some(hotkey)
-}
-
-fn v1_base_hotkey_binding(binding: &Value, action: HotkeyAction) -> Option<HotkeyBinding> {
-    let mut hotkey = HotkeyBinding {
-        id: value_string(binding, "Id")
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(default_hotkey_id),
-        action,
-        shortcut: Shortcut {
-            ctrl: v1_modifier_enabled(binding, "Modifiers", 2),
-            alt: v1_modifier_enabled(binding, "Modifiers", 4),
-            shift: v1_modifier_enabled(binding, "Modifiers", 1),
-            win: v1_modifier_enabled(binding, "Modifiers", 8),
-            vk: value_u32(binding, "KeyCode").unwrap_or_default(),
-            mouse_buttons: value_u32_array(binding, "ChordKeyCodes")
-                .into_iter()
-                .filter(|code| is_supported_mouse_button(*code))
-                .collect(),
-        },
-        gamepad: None,
-        ignore_modifiers: false,
-        target: None,
-        target_name: None,
-        target_2: None,
-        target_2_name: None,
-    };
-    if v1_input_device_is_gamepad(binding) {
-        hotkey.shortcut = Shortcut::default();
-        hotkey.gamepad = Some(GamepadShortcut {
-            inputs: v1_gamepad_inputs(binding),
-        });
-    }
-    Some(hotkey)
-}
-
-fn v1_input_device_is_gamepad(value: &Value) -> bool {
-    match value.get("DeviceKind") {
-        Some(Value::Number(number)) => number.as_u64() == Some(1),
-        Some(Value::String(kind)) => kind == "Gamepad",
-        _ => false,
-    }
-}
-
-fn v1_modifier_enabled(value: &Value, key: &str, flag: u64) -> bool {
-    match value.get(key) {
-        Some(Value::Number(number)) => number.as_u64().is_some_and(|bits| bits & flag != 0),
-        Some(Value::String(text)) => text.split(", ").any(|part| {
-            matches!(
-                (part, flag),
-                ("Shift", 1) | ("Ctrl", 2) | ("Alt", 4) | ("Win", 8)
-            )
-        }),
-        _ => false,
-    }
-}
-
-fn value_u32_array(value: &Value, key: &str) -> Vec<u32> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_u64().and_then(|number| u32::try_from(number).ok()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn v1_gamepad_inputs(binding: &Value) -> Vec<GamepadInput> {
-    let mask = binding
-        .get("GamepadButtonsMask")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let mut inputs = (0..16)
-        .filter(|index| mask & (1 << index) != 0)
-        .filter_map(|index| v1_gamepad_button_id(index + 1))
-        .collect::<Vec<_>>();
-    if inputs.is_empty() {
-        if let Some(button) = binding
-            .get("GamepadButton")
-            .and_then(Value::as_u64)
-            .and_then(v1_gamepad_button_id)
-        {
-            inputs.push(button);
-        }
-    }
-    inputs
-        .into_iter()
-        .map(|button| GamepadInput::Button { button })
-        .collect()
-}
-
-fn v1_gamepad_button_id(id: u64) -> Option<GamepadButton> {
-    Some(match id {
-        1 => GamepadButton::South,
-        2 => GamepadButton::East,
-        3 => GamepadButton::West,
-        4 => GamepadButton::North,
-        5 => GamepadButton::LeftTrigger,
-        6 => GamepadButton::RightTrigger,
-        7 => GamepadButton::LeftTrigger2,
-        8 => GamepadButton::RightTrigger2,
-        9 => GamepadButton::Select,
-        10 => GamepadButton::Start,
-        11 => GamepadButton::DPadUp,
-        12 => GamepadButton::DPadDown,
-        13 => GamepadButton::DPadLeft,
-        14 => GamepadButton::DPadRight,
-        15 => GamepadButton::LeftThumb,
-        16 => GamepadButton::RightThumb,
-        _ => return None,
-    })
 }
 
 pub fn open_external(target: &str) -> Result<()> {
@@ -950,46 +618,99 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     let mut state = STATE.lock().unwrap();
     let volume_zero_mute_changed =
         state.advanced.set_mic_volume_to_zero_on_mute != config.advanced.set_mic_volume_to_zero_on_mute;
+    let handsfree_block_changed =
+        state.advanced.block_bluetooth_handsfree != config.advanced.block_bluetooth_handsfree;
     let indicator_device_changed =
         indicator_device_id(&state.advanced.indicator_device, &state.hotkeys)
             != indicator_device_id(&config.advanced.indicator_device, &config.hotkeys);
+    let microphone_was_enabled = state.modules.microphone;
+    let mut holds_to_release = Vec::new();
+    // Keep active holds and their key-up tracking across unrelated edits or a recorder pause.
+    if state.hotkeys != config.hotkeys {
+        let unchanged: HashSet<_> = state
+            .hotkeys
+            .iter()
+            .filter(|old| {
+                config
+                    .hotkeys
+                    .iter()
+                    .any(|new| old.same_action_and_input(new))
+            })
+            .map(|binding| binding.id.clone())
+            .collect();
+        state.hotkeys_down.retain(|id| unchanged.contains(id));
+        state
+            .keyboard_holds_released
+            .retain(|id| unchanged.contains(id));
+        state
+            .gamepad_hotkeys_down
+            .retain(|id| unchanged.contains(id));
+        holds_to_release.extend(
+            state
+                .active_hold_hotkeys
+                .iter()
+                .rev()
+                .filter(|hold| !unchanged.contains(&hold.id))
+                .map(|hold| hold.id.clone()),
+        );
+    }
     state.shortcut = config.shortcut.clone();
     state.hotkeys = config.hotkeys.clone();
     state.hotkeys_paused = config.hotkeys_paused;
     state.sound_settings = config.sound_settings.clone();
     state.hold_to_mute = config.hold_to_mute.clone();
+    if !config.modules.microphone
+        || !config.auto_mute.after_silence_enabled
+        || state.auto_mute.speech_only_when_in_use != config.auto_mute.speech_only_when_in_use
+    {
+        state.voice_live_since_ms = None;
+    }
     state.auto_mute = config.auto_mute.clone();
     state.overlay = config.overlay.clone();
+    if indicator_device_changed
+        || !state.overlay.enabled
+        || state.overlay.visibility != "AfterToggle"
+    {
+        state.overlay_visible_until = None;
+    }
     state.tray_icon = config.tray_icon.clone();
     state.advanced = config.advanced.clone();
+    state.modules = config.modules.clone();
+    state.volume = config.volume.clone();
     state.welcome_completed = config.welcome_completed;
-    state.modifiers = ModifierState::default();
+    state.welcome_hotkey_trial = config.welcome_hotkey_trial;
     state.config_modified = modified;
-    state.shortcut_down = false;
-    state.hotkeys_down.clear();
-    state.gamepad_inputs_down.clear();
-    state.gamepad_hotkeys_down.clear();
     if !auto_mute_monitoring_enabled(&state.auto_mute) {
-        state.last_auto_mute_input_tick = 0;
-        state.auto_muted_by_inactivity = false;
-        state.auto_mute_cursor_position = POINT::default();
-    }
-    if !state.auto_mute.after_silence_enabled {
-        state.voice_live_since_ms = None;
+        state.last_auto_mute_attempt = None;
+        state.auto_muted_endpoint = None;
     }
     let hwnd = state.hwnd;
     drop(state);
-    if indicator_device_changed {
+    for id in holds_to_release {
+        release_hold_hotkey(&id);
+    }
+    if indicator_device_changed && !hwnd.0.is_null() {
+        set_global_mute_state(indicator_mute_state().ok(), false);
         // Rebind mute notifications and republish the state on the tray thread.
         post_audio_window_message(hwnd, WM_AUDIO_ENDPOINT_CHANGED);
     }
-    if gamepad_monitoring_needed(true) {
+    if !hwnd.0.is_null() && gamepad_monitoring_needed(true) {
         ensure_gamepad_monitors(true);
     }
-    refresh_tray_icon();
-    apply_overlay_visibility();
+    sync_microphone_module(microphone_was_enabled);
+    if !hwnd.0.is_null() {
+        // Tray process only; the settings process has no OSD.
+        apply_volume_osd_config(config);
+        if handsfree_block_changed {
+            queue_bluetooth_handsfree_sync();
+        }
+    }
+    sync_volume_tray_icon();
     prime_sound_assets(&config.sound_settings);
-    if volume_zero_mute_changed
+    sync_volume_input_runtime();
+    if !hwnd.0.is_null()
+        && volume_zero_mute_changed
+        && config.modules.microphone
         && let Err(err) = sync_capture_volume_zero_mute_setting(
             config.advanced.set_mic_volume_to_zero_on_mute,
         )
@@ -999,7 +720,129 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
 }
 
 fn hotkeys_blocked(state: &AppState) -> bool {
-    state.hotkeys_paused || !state.welcome_completed
+    state.hotkeys_paused || !(state.welcome_completed || state.welcome_hotkey_trial)
+}
+
+fn sync_microphone_module(was_enabled: bool) {
+    let enabled = microphone_module_enabled();
+    if was_enabled && !enabled {
+        let auto_muted = STATE.lock().unwrap().auto_muted_endpoint.clone();
+        release_all_hold_hotkeys();
+        if let Some(id) = auto_muted {
+            match set_mute(Some(&id), false) {
+                Ok(_) => {
+                    let muted = indicator_mute_state().ok();
+                    STATE.lock().unwrap().muted = muted;
+                }
+                Err(err) => eprintln!(
+                    "failed to clear inactivity auto-mute while disabling the microphone: {err:?}"
+                ),
+            }
+        }
+        reset_auto_mute_monitoring_state();
+        let _ = restore_all_premute_capture_volumes();
+    }
+
+    let hwnd = STATE.lock().unwrap().hwnd;
+    if !hwnd.0.is_null() {
+        if enabled {
+            let _ = add_tray_icon(hwnd);
+            refresh_tray_icon();
+            if !was_enabled {
+                refresh_mute_state();
+                refresh_mic_in_use_state();
+            }
+        } else {
+            remove_tray_icon();
+        }
+    }
+    apply_overlay_visibility();
+}
+
+fn normalize_volume_config(volume: &mut VolumeConfig) {
+    volume.wheel.step_percent = volume.wheel.step_percent.clamp(1, 100);
+    volume.tray_icon.custom_color = normalize_hex_color(&volume.tray_icon.custom_color)
+        .unwrap_or_else(default_volume_tray_color);
+    if !gpui_overlay::theme::THEMES
+        .iter()
+        .any(|(id, _)| *id == volume.osd.theme)
+    {
+        volume.osd.theme = default_volume_osd_theme();
+    }
+    volume.osd.display = volume.osd.display.trim().to_string();
+    if volume.osd.display.is_empty() {
+        volume.osd.display = default_volume_osd_display();
+    }
+    volume.osd.position_x = volume.osd.position_x.clamp(0.0, 100.0);
+    volume.osd.position_y = volume.osd.position_y.clamp(0.0, 100.0);
+    volume.osd.duration_ms = volume.osd.duration_ms.min(60_000);
+    volume.music.duration_ms = volume.music.duration_ms.clamp(1_000, 10_000);
+    volume.osd.scale = volume.osd.scale.clamp(10, 400);
+    volume.osd.text_font_weight = volume.osd.text_font_weight.clamp(100, 900);
+    volume.osd.background_opacity = volume.osd.background_opacity.min(100);
+    volume.osd.content_opacity = volume.osd.content_opacity.clamp(20, 100);
+    for radius in volume.osd.corner_radii.values_mut() {
+        *radius = (*radius).min(32);
+    }
+    migrate_custom_sound_settings(&mut volume.sound);
+    volume.sound.mute_theme = remap_volume_tick_id(&volume.sound.mute_theme).to_string();
+    volume.sound.unmute_theme = remap_volume_tick_id(&volume.sound.unmute_theme).to_string();
+    volume.sound.volume = volume.sound.volume.min(100);
+
+    let mut seen = HashSet::new();
+    volume.favorite_output_devices = volume
+        .favorite_output_devices
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect();
+}
+
+/// Custom files live in one library, `sound_settings.custom_sounds`. Files
+/// added on the old Volume → Sounds page move there.
+pub(crate) fn merge_volume_custom_sounds(config: &mut Config) {
+    for sound in std::mem::take(&mut config.volume.sound.custom_sounds) {
+        if !config
+            .sound_settings
+            .custom_sounds
+            .iter()
+            .any(|existing| existing.id == sound.id)
+        {
+            config.sound_settings.custom_sounds.push(sound);
+        }
+    }
+}
+
+/// The volume tick resolves `custom:` ids against the shared library.
+fn volume_sound_settings(state: &AppState) -> SoundSettings {
+    let mut settings = state.volume.sound.clone();
+    settings.custom_sounds = state.sound_settings.custom_sounds.clone();
+    settings
+}
+
+fn remap_volume_tick_id(id: &str) -> &str {
+    match id {
+        "win31" => "square",
+        "win95" => "twang",
+        "win98" => "dual",
+        "win2000" => "ding",
+        "winxp" => "sparkle",
+        "winvista" => "crystal",
+        "win7" => "warm",
+        "win8" => "ping",
+        "win10" => "pure",
+        "win11" => "soft",
+        other => other,
+    }
+}
+
+fn normalize_hex_color(value: &str) -> Option<String> {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        Some(format!("#{hex}").to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 fn normalize_hotkeys(hotkeys: &mut [HotkeyBinding]) {
@@ -1016,8 +859,69 @@ fn normalize_hotkeys(hotkeys: &mut [HotkeyBinding]) {
     }
 }
 
+const V2_CONFIG_BACKUP_FILE: &str = "config.v2.backup.json";
+
 fn config_path() -> Result<PathBuf> {
     Ok(app_config_dir()?.join("config.json"))
+}
+
+fn v2_config_backup_path() -> Result<PathBuf> {
+    Ok(app_config_dir()?.join(V2_CONFIG_BACKUP_FILE))
+}
+
+pub(crate) fn has_v2_config_backup() -> bool {
+    v2_config_backup_path().is_ok_and(|path| path.is_file())
+}
+
+fn is_v2_config_json(content: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    value.as_object().is_some_and(|object| {
+        !object.contains_key("modules") && !object.contains_key("volume")
+    })
+}
+
+fn backup_v2_config_if_needed(config_path: &Path, backup_path: &Path) -> Result<bool> {
+    use std::io::{ErrorKind, Write};
+
+    if backup_path.exists() || !config_path.exists() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(config_path).context("read v2 config for backup")?;
+    if !is_v2_config_json(&content) {
+        return Ok(false);
+    }
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => return Err(err).context("create v2 config backup"),
+    };
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(backup_path);
+        return Err(err).context("write v2 config backup");
+    }
+    Ok(true)
+}
+
+pub(crate) fn ensure_v2_config_backup() {
+    if !updater::is_prerelease_build() {
+        return;
+    }
+    let (Ok(config), Ok(backup)) = (config_path(), v2_config_backup_path()) else {
+        return;
+    };
+    if let Err(err) = backup_v2_config_if_needed(&config, &backup) {
+        eprintln!("failed to back up v2 config: {err:#}");
+    }
 }
 
 fn app_config_dir() -> Result<PathBuf> {
@@ -1029,77 +933,61 @@ fn config_modified_time() -> Option<SystemTime> {
     config_path().ok()?.metadata().ok()?.modified().ok()
 }
 
-pub(crate) fn sync_startup_registration(enabled: bool) -> Result<()> {
-    let subkey = wide(STARTUP_RUN_SUBKEY);
-    let value_name = wide(STARTUP_RUN_VALUE);
-
-    if enabled {
-        let command = format!(
-            "\"{}\"",
-            std::env::current_exe()
-                .context("locate current executable for startup registration")?
-                .display()
-        );
-        let command_wide = wide(&command);
-        let status = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                PCWSTR(value_name.as_ptr()),
-                REG_SZ.0,
-                Some(command_wide.as_ptr() as *const c_void),
-                (command_wide.len() * size_of::<u16>()) as u32,
-            )
-        };
-        anyhow::ensure!(
-            status == ERROR_SUCCESS,
-            "startup registration failed with status {status:?}"
-        );
-        return Ok(());
-    }
-
-    let status = unsafe {
-        RegDeleteKeyValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(value_name.as_ptr()),
-        )
-    };
-    anyhow::ensure!(
-        status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND,
-        "startup registration removal failed with status {status:?}"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
-mod runtime_config_compat_tests {
+mod runtime_config_backup_tests {
     use super::*;
 
-    #[test]
-    fn ignores_unknown_v3_hotkey_actions_on_rollback() {
-        let v3_json = r#"{
-            "welcome_completed": true,
-            "modules": { "microphone": true, "volume": true },
-            "volume": { "wheel": { "step_percent": 4 } },
-            "hotkeys": [
-                { "id": "keep", "action": "ToggleMute", "shortcut": { "ctrl": false, "alt": false, "shift": false, "win": false, "vk": 112 } },
-                { "id": "drop", "action": "ToggleOutputMute", "shortcut": { "ctrl": false, "alt": false, "shift": false, "win": false, "vk": 113 } }
-            ],
-            "overlay": {
-                "single_click": { "action": "OpenDevices" },
-                "double_click": { "action": "OpenSettings" }
-            }
-        }"#;
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 
-        let config = parse_config_content(v3_json).unwrap();
-        assert_eq!(config.hotkeys.len(), 1);
-        assert_eq!(config.hotkeys[0].id, "keep");
-        assert_eq!(config.hotkeys[0].action, HotkeyAction::ToggleMute);
-        assert_eq!(config.overlay.single_click.action, None);
-        assert_eq!(
-            config.overlay.double_click.action,
-            Some(HotkeyAction::OpenSettings)
-        );
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("silence-v2-backup-test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn backs_up_v2_config_once_without_overwriting() {
+        let dir = TempDir::new();
+        let config = dir.path.join("config.json");
+        let backup = dir.path.join(V2_CONFIG_BACKUP_FILE);
+        let v2_json = r#"{"welcome_completed":true,"hotkeys":[]}"#;
+
+        fs::write(&config, v2_json).unwrap();
+        assert!(backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v2_json);
+
+        fs::write(&config, r#"{"welcome_completed":false,"hotkeys":[]}"#).unwrap();
+        assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v2_json);
+    }
+
+    #[test]
+    fn skips_v3_configs_with_modules_or_volume() {
+        let dir = TempDir::new();
+        let config = dir.path.join("config.json");
+        let backup = dir.path.join(V2_CONFIG_BACKUP_FILE);
+
+        fs::write(&config, r#"{"modules":{"microphone":true}}"#).unwrap();
+        assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert!(!backup.exists());
+
+        fs::write(&config, r#"{"volume":{"osd":{}}}"#).unwrap();
+        assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
+        assert!(!backup.exists());
     }
 }
+

@@ -71,8 +71,8 @@
 
 - Start with Windows
 - Mute microphone on app launch
-- Auto-mute after keyboard and mouse inactivity
-- Auto-mute after a pause in speech (default 5 s; typing and keyboard noise do not count as speech, unmute with your hotkey)
+- Auto-mute after keyboard, mouse, and gamepad inactivity
+- Optional speech-based auto-mute (off by default). After 1?120 seconds without speech, all microphones are muted. Audio is analyzed locally on the Windows default input, by default only while another app uses that input. Turning off the usage restriction keeps analysis running even between calls.
 - Optional unmute on activity
 - Optional sounds on auto-mute
 - Double-click tray icon to open Settings, or disable that delay for faster single-click muting
@@ -157,9 +157,7 @@ The packaging script builds `x64`, `x86`, and `arm64` portable archives and NSIS
 
 ### GitHub Actions
 
-Pull requests run **CI**: `cargo test --locked` on a Windows runner.
-
-Pushes to `main` run **Build Windows app and draft release**, which builds all six packages. Packages and `SHA256SUMS.txt` are available as a workflow artifact for 14 days.
+The **Build Windows app and draft release** workflow builds all six packages on pushes to `main` and pull requests targeting `main`. Packages and `SHA256SUMS.txt` are available as a workflow artifact for 14 days.
 
 To prepare a release, update the version in `Cargo.toml` and `Cargo.lock`, then push a matching tag (for example, `v2.3.4`). Alternatively, run the workflow from the Actions tab with **Create or update a draft release** enabled; it uses the version from `Cargo.toml` and the selected commit. Disable that option for a manual build without a release.
 

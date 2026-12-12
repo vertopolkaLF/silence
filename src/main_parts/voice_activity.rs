@@ -280,11 +280,45 @@ fn reset_voice_speech_timer() {
     VOICE_LAST_SPEECH_MS.store(voice_now_ms(), Ordering::Relaxed);
 }
 
-fn speech_auto_mute_enabled() -> bool {
-    STATE
-        .lock()
-        .map(|state| state.auto_mute.after_silence_enabled)
-        .unwrap_or(false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceCaptureMode {
+    Off,
+    WhileInUse,
+    Always,
+}
+
+impl VoiceCaptureMode {
+    fn from_settings(microphone: bool, settings: &AutoMuteSettings) -> Self {
+        if !microphone || !settings.after_silence_enabled {
+            Self::Off
+        } else if settings.speech_only_when_in_use {
+            Self::WhileInUse
+        } else {
+            Self::Always
+        }
+    }
+
+    fn allows(self, device: &IMMDevice) -> Result<bool> {
+        match self {
+            Self::Off => Ok(false),
+            Self::Always => Ok(true),
+            Self::WhileInUse => {
+                let mut pids = unsafe { capture_device_active_session_process_ids(device)? };
+                retain_external_capture_sessions(&mut pids);
+                Ok(!pids.is_empty())
+            }
+        }
+    }
+}
+
+fn voice_capture_mode() -> VoiceCaptureMode {
+    let state = STATE.lock().unwrap();
+    VoiceCaptureMode::from_settings(state.modules.microphone, &state.auto_mute)
+}
+
+fn default_input_in_use() -> Result<bool> {
+    let device = unsafe { capture_device(&audio_device_enumerator()?, None)? };
+    VoiceCaptureMode::WhileInUse.allows(&device)
 }
 
 fn ensure_voice_monitor_started() {
@@ -299,11 +333,12 @@ fn voice_monitor_loop() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     loop {
-        if !speech_auto_mute_enabled() {
+        let mode = voice_capture_mode();
+        if mode == VoiceCaptureMode::Off {
             thread::sleep(Duration::from_millis(250));
             continue;
         }
-        match run_voice_capture_session() {
+        match run_voice_capture_session(mode) {
             Ok(()) => {}
             Err(err) => {
                 eprintln!("speech auto-mute capture unavailable: {err:?}");
@@ -314,12 +349,19 @@ fn voice_monitor_loop() {
     }
 }
 
-fn run_voice_capture_session() -> Result<()> {
+fn run_voice_capture_session(mode: VoiceCaptureMode) -> Result<()> {
     unsafe {
         let enumerator = audio_device_enumerator()?;
         let device = enumerator
             .GetDefaultAudioEndpoint(eCapture, eConsole)
             .context("get default capture endpoint for speech detection")?;
+        // Inspect sessions before opening a stream. A call on a different
+        // input must never activate the default microphone.
+        if !mode.allows(&device)? {
+            thread::sleep(Duration::from_millis(250));
+            return Ok(());
+        }
+        let device_id = endpoint_device_id(&device)?;
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .context("activate capture client for speech detection")?;
@@ -361,10 +403,18 @@ fn run_voice_capture_session() -> Result<()> {
         let mut frame_buffer: Vec<f32> = Vec::with_capacity(VOICE_FRAME_SAMPLES * 2);
         let mut resampled: Vec<f32> = Vec::new();
 
+        let mut last_check = Instant::now();
         let session = (|| -> Result<()> {
             loop {
-                if !speech_auto_mute_enabled() {
+                if voice_capture_mode() != mode {
                     break;
+                }
+                if last_check.elapsed() >= Duration::from_millis(250) {
+                    let default = capture_device(&enumerator, None)?;
+                    if endpoint_device_id(&default)? != device_id || !mode.allows(&device)? {
+                        break;
+                    }
+                    last_check = Instant::now();
                 }
                 let mut packet_size = capture.GetNextPacketSize()?;
                 if packet_size == 0 {
@@ -503,6 +553,30 @@ mod voice_activity_tests {
             resampler.process(packet, &mut out);
         }
         assert_eq!(out, input.into_iter().step_by(3).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn speech_capture_is_opt_in_and_defaults_to_external_sessions() {
+        let mut settings: AutoMuteSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings, AutoMuteSettings::default());
+        assert_eq!(
+            VoiceCaptureMode::from_settings(true, &settings),
+            VoiceCaptureMode::Off
+        );
+        settings.after_silence_enabled = true;
+        assert_eq!(
+            VoiceCaptureMode::from_settings(true, &settings),
+            VoiceCaptureMode::WhileInUse
+        );
+        settings.speech_only_when_in_use = false;
+        assert_eq!(
+            VoiceCaptureMode::from_settings(true, &settings),
+            VoiceCaptureMode::Always
+        );
+        assert_eq!(
+            VoiceCaptureMode::from_settings(false, &settings),
+            VoiceCaptureMode::Off
+        );
     }
 
     struct XorShift(u64);
