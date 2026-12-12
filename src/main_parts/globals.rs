@@ -17,6 +17,11 @@ thread_local! {
     static AUDIO_NOTIFICATION_REGISTRATION: RefCell<Option<AudioNotificationRegistration>> =
         const { RefCell::new(None) };
 }
+static VOICE_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
+static VOICE_STREAM_ALIVE: AtomicBool = AtomicBool::new(false);
+/// GetTickCount64 time (ms) of the last confirmed speech, published
+/// by the voice capture thread (voice_activity.rs).
+static VOICE_LAST_SPEECH_MS: AtomicU64 = AtomicU64::new(0);
 static SETTINGS_GAMEPAD_HELD: Lazy<Mutex<HashSet<GamepadInput>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
 static SETTINGS_MOUSE_HELD: Lazy<Mutex<Vec<u32>>> = Lazy::new(|| Mutex::new(Vec::new()));

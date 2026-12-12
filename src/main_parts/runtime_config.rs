@@ -4,6 +4,7 @@ fn refresh_runtime_state() {
     recover_hotkeys_after_settings_exit();
     evaluate_auto_mute_inactivity();
     refresh_mute_state();
+    evaluate_auto_mute_silence();
     // "Microphone in use" is polled by the audio worker (`background.rs`).
 }
 
@@ -46,6 +47,46 @@ fn refresh_mute_state() {
     let changed = STATE.lock().unwrap().muted != muted;
     if changed {
         set_global_mute_state(muted, false);
+    }
+}
+
+fn evaluate_auto_mute_silence() {
+    let settings = {
+        let state = STATE.lock().unwrap();
+        if !state.modules.microphone || !state.auto_mute.after_silence_enabled {
+            return;
+        }
+        state.auto_mute.clone()
+    };
+    ensure_voice_monitor_started();
+    let live = VOICE_STREAM_ALIVE.load(Ordering::Acquire)
+        && matches!(current_mute_state(), Ok(false));
+    let elapsed = {
+        let mut state = STATE.lock().unwrap();
+        let listening = live && state.active_hold_hotkeys.is_empty();
+        speech_timeout_elapsed(
+            &mut state.voice_live_since_ms,
+            listening,
+            voice_now_ms(),
+            VOICE_LAST_SPEECH_MS.load(Ordering::Relaxed),
+            u64::from(settings.after_silence_seconds) * 1000,
+        )
+    };
+    if !elapsed {
+        return;
+    }
+    // A call can end between the capture worker's session checks.
+    if settings.speech_only_when_in_use && !default_input_in_use().unwrap_or(false) {
+        STATE.lock().unwrap().voice_live_since_ms = None;
+        return;
+    }
+    if let Err(err) = set_mute(Some(HOTKEY_TARGET_ALL_MICROPHONES), true) {
+        eprintln!("failed to apply speech-silence auto-mute: {err:?}");
+        return;
+    }
+    set_global_mute_state(indicator_mute_state().ok(), true);
+    if settings.play_sounds {
+        play_auto_mute_sound();
     }
 }
 
@@ -241,6 +282,7 @@ fn parse_config_content(content: &str) -> Result<Config> {
     merge_volume_custom_sounds(&mut config);
     config.advanced.audio_device_name_display =
         normalize_audio_device_name_display(&config.advanced.audio_device_name_display).to_string();
+    config.auto_mute.after_silence_seconds = config.auto_mute.after_silence_seconds.clamp(1, 120);
     config.auto_mute.after_inactivity_minutes =
         config.auto_mute.after_inactivity_minutes.clamp(1, 1440);
     Ok(config)
@@ -617,6 +659,12 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     state.hotkeys_paused = config.hotkeys_paused;
     state.sound_settings = config.sound_settings.clone();
     state.hold_to_mute = config.hold_to_mute.clone();
+    if !config.modules.microphone
+        || !config.auto_mute.after_silence_enabled
+        || state.auto_mute.speech_only_when_in_use != config.auto_mute.speech_only_when_in_use
+    {
+        state.voice_live_since_ms = None;
+    }
     state.auto_mute = config.auto_mute.clone();
     state.overlay = config.overlay.clone();
     if indicator_device_changed

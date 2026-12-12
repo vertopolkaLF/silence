@@ -921,6 +921,7 @@ struct AppState {
     pending_hold_remutes: HashSet<String>,
     last_auto_mute_attempt: Option<(String, InputActivity)>,
     auto_muted_endpoint: Option<String>,
+    voice_live_since_ms: Option<u64>,
     config_modified: Option<SystemTime>,
     mic_in_use: bool,
     available_update: Option<updater::UpdateInfo>,
@@ -2201,6 +2202,12 @@ pub struct AutoMuteSettings {
     #[serde(default = "default_auto_mute_after_inactivity_minutes")]
     pub after_inactivity_minutes: u16,
     #[serde(default)]
+    pub after_silence_enabled: bool,
+    #[serde(default = "default_silence_seconds")]
+    pub after_silence_seconds: u16,
+    #[serde(default = "default_true")]
+    pub speech_only_when_in_use: bool,
+    #[serde(default)]
     pub unmute_on_activity: bool,
     #[serde(default = "default_auto_mute_play_sounds")]
     pub play_sounds: bool,
@@ -2212,10 +2219,17 @@ impl Default for AutoMuteSettings {
             mute_on_startup: false,
             after_inactivity_enabled: false,
             after_inactivity_minutes: default_auto_mute_after_inactivity_minutes(),
+            after_silence_enabled: false,
+            after_silence_seconds: default_silence_seconds(),
+            speech_only_when_in_use: true,
             unmute_on_activity: false,
             play_sounds: default_auto_mute_play_sounds(),
         }
     }
+}
+
+fn default_silence_seconds() -> u16 {
+    5
 }
 
 fn default_auto_mute_after_inactivity_minutes() -> u16 {
@@ -2421,6 +2435,7 @@ impl Default for AppState {
             pending_hold_remutes: HashSet::new(),
             last_auto_mute_attempt: None,
             auto_muted_endpoint: None,
+            voice_live_since_ms: None,
             config_modified: config_modified_time(),
             mic_in_use: false,
             available_update: None,

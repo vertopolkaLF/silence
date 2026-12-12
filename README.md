@@ -72,6 +72,7 @@
 - Start with Windows
 - Mute microphone on app launch
 - Auto-mute after keyboard, mouse, and gamepad inactivity
+- Optional speech-based auto-mute (off by default). After 1?120 seconds without speech, all microphones are muted. Audio is analyzed locally on the Windows default input, by default only while another app uses that input. Turning off the usage restriction keeps analysis running even between calls.
 - Optional unmute on activity
 - Optional sounds on auto-mute
 - Double-click tray icon to open Settings, or disable that delay for faster single-click muting

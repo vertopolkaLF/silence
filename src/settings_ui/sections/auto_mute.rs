@@ -185,6 +185,38 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.unmute_on_activity = value),
     );
+    let speech = controls::toggle(
+        "auto-mute-speech",
+        config.after_silence_enabled,
+        window,
+        cx,
+        |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.after_silence_enabled = value),
+    );
+    let only_in_use = controls::toggle(
+        "auto-mute-speech-in-use",
+        config.speech_only_when_in_use,
+        window,
+        cx,
+        |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.speech_only_when_in_use = value),
+    );
+    let seconds = config.after_silence_seconds.clamp(1, 120);
+    let timeout = controls::range_row(
+        "auto-mute-speech-timeout",
+        f64::from(seconds),
+        controls::RangeOptions {
+            min: 1.,
+            max: 120.,
+            step: 1.,
+            label: "Time without speech".into(),
+            value_label: format!("{seconds} s").into(),
+            icon: None,
+        },
+        window,
+        cx,
+        |app, value, _, cx| {
+            app.update_config(cx, |c| c.auto_mute.after_silence_seconds = value.round() as u16)
+        },
+    );
     let sounds = controls::toggle(
         "auto-mute-sounds",
         config.play_sounds,
@@ -235,6 +267,32 @@ pub(crate) fn render(
                         "auto-mute-dependent",
                         enabled,
                         form::setting_row("Unmute on activity", None, unmute, cx).pl(px(22.)),
+                        window,
+                        cx,
+                    )
+                    .row(form::setting_row(
+                        "Mute all microphones after silence",
+                        Some("Detect speech locally on the default microphone."),
+                        speech,
+                        cx,
+                    ))
+                    .reveal(
+                        "auto-mute-speech-timeout-row",
+                        config.after_silence_enabled,
+                        timeout.pl(px(22.)),
+                        window,
+                        cx,
+                    )
+                    .reveal(
+                        "auto-mute-speech-in-use-row",
+                        config.after_silence_enabled,
+                        form::setting_row(
+                            "Only while another app uses the mic",
+                            Some("Stop listening when the app releases the default microphone."),
+                            only_in_use,
+                            cx,
+                        )
+                        .pl(px(22.)),
                         window,
                         cx,
                     )

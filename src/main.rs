@@ -51,9 +51,11 @@ use windows::{
             },
         },
         Media::Audio::{
-            AUDIO_VOLUME_NOTIFICATION_DATA, AUDCLNT_E_DEVICE_INVALIDATED, AudioSessionStateActive,
+            AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDIO_VOLUME_NOTIFICATION_DATA,
+            AudioSessionStateActive,
             DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback},
+            IAudioCaptureClient, IAudioClient, WAVEFORMATEX,
             IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
             IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, eCapture, eConsole,
             eRender,
@@ -154,6 +156,7 @@ include!("main_parts/hotkeys_mute.rs");
 include!("main_parts/updates_overlay.rs");
 include!("main_parts/mute_feedback.rs");
 include!("main_parts/audio.rs");
+include!("main_parts/voice_activity.rs");
 include!("main_parts/bt_handsfree.rs");
 include!("main_parts/volume.rs");
 include!("main_parts/volume_input.rs");
