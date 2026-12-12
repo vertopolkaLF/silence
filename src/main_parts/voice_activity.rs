@@ -43,6 +43,7 @@ struct VoiceFrameFeatures {
     rms_db: f64,
     autocorr: f64,
     hf_ratio: f64,
+    narrowband: bool,
 }
 
 fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
@@ -64,6 +65,7 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
             rms_db,
             autocorr: 0.0,
             hf_ratio: 0.0,
+            narrowband: false,
         };
     }
 
@@ -116,6 +118,10 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
     let roots = &*ROOTS;
     let mut total_power = 1e-18f64;
     let mut hf_power = 0f64;
+    // A Hann-windowed sinusoid spreads across adjacent bins, especially
+    // between bin centers. Track the strongest three-bin band in one pass.
+    let mut previous = [0.0; 2];
+    let mut peak_band = 0.0_f64;
     for bin in 2usize..198 {
         let (mut re, mut im) = (0f64, 0f64);
         for (i, value) in buf.iter().enumerate() {
@@ -124,6 +130,8 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
             im -= value * sin;
         }
         let power = re * re + im * im;
+        peak_band = peak_band.max(previous[0] + previous[1] + power);
+        previous = [previous[1], power];
         total_power += power;
         if bin * 40 > 5000 {
             hf_power += power;
@@ -134,6 +142,7 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
         rms_db,
         autocorr: autocorr_peak,
         hf_ratio: hf_power / total_power,
+        narrowband: peak_band >= 0.98 * total_power,
     }
 }
 
@@ -165,6 +174,7 @@ impl SpeechDetector {
         let features = voice_frame_features(samples);
         let gate_db = VOICE_ABS_MIN_DB.max(self.floor_db + VOICE_ABOVE_FLOOR_DB);
         let voiced = features.rms_db > gate_db
+            && !features.narrowband
             && features.autocorr >= VOICE_AUTOCORR_MIN
             && features.hf_ratio <= VOICE_HF_RATIO_MAX;
         if features.rms_db < self.floor_db {
@@ -586,6 +596,34 @@ mod voice_activity_tests {
         detector.reset(0);
         feed(&mut detector, &voiced_speech(80), 0);
         assert!(detector.confirmed_frames > 20);
+    }
+
+    #[test]
+    fn steady_hum_times_out_but_speech_over_it_still_confirms() {
+        let amplitude = 10f64.powf(-35.0 / 20.0) * std::f64::consts::SQRT_2;
+        for hz in [120.0, 137.0] {
+            let hum: Vec<f32> = (0..VOICE_SAMPLE_RATE)
+                .map(|i| {
+                    (amplitude
+                        * (std::f64::consts::TAU * hz * i as f64 / VOICE_SAMPLE_RATE as f64).sin())
+                        as f32
+                })
+                .collect();
+            let mut detector = SpeechDetector::new();
+            detector.reset(0);
+            let mut now = 0;
+            for _ in 0..60 {
+                now = feed(&mut detector, &hum, now);
+            }
+            assert!(detector.silence_ms(now).unwrap() >= 5000, "{hz} Hz");
+            let mixed: Vec<_> = voiced_speech(40)
+                .iter()
+                .zip(&hum)
+                .map(|(v, h)| v + h)
+                .collect();
+            now = feed(&mut detector, &mixed, now);
+            assert!(detector.silence_ms(now).unwrap() < 200, "{hz} Hz");
+        }
     }
 
     #[test]
