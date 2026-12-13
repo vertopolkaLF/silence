@@ -405,6 +405,7 @@ pub(crate) fn render(
             "Notify when a new version is found",
             Some("Update checks still run when this is off"),
             notify_toggle,
+            window,
             cx,
         ));
     let updates_card = if is_prerelease {
@@ -521,7 +522,6 @@ fn resource(
             .rounded(px(14.))
             .bg(lerp(p.surface_2, p.surface_hover, hover * 0.6).hsla())
             .shadow(vec![shadow(p.shadow_faint.opacity(hover).hsla(), 8., 20.)])
-            .cursor_pointer()
             .child(
                 div()
                     .size(px(40.))

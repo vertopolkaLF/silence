@@ -179,7 +179,6 @@ pub(crate) fn off_banner(
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .font_weight(FontWeight(650.))
                             .text_color(palette.accent_text.hsla())
                             .bg(lerp(TRANSPARENT, palette.accent, 0.2 * hover).hsla())

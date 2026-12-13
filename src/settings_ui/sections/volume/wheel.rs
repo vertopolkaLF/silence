@@ -164,6 +164,7 @@ pub(crate) fn render(
                         "Per-app volume on the taskbar",
                         Some("Scroll over an app's taskbar button to change only that app's volume."),
                         app_buttons,
+                        window,
                         cx,
                     )),
             ),

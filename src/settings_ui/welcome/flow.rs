@@ -536,7 +536,6 @@ fn modules_next(
             mouse_focus.focus(window, cx)
         })
         .when(closing, |this| this.cursor_default())
-        .when(!closing && ready, |this| this.cursor_pointer())
         .when(!closing && !ready, |this| this.cursor_not_allowed())
         .child(
             div()
@@ -1198,7 +1197,6 @@ fn pickable(
     let enter = on_pick.clone();
     let space = on_pick.clone();
     element
-        .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| on_pick(app, cx)))
         .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, _, cx| {
             if event.keystroke.key == "enter" && app.welcome.closing.is_none() {

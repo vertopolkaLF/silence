@@ -112,18 +112,21 @@ pub(crate) fn render(
                             "Play and pause",
                             Some("A media key that plays or pauses shows the track."),
                             play_pause,
+                            window,
                             cx,
                         ))
                         .row(form::setting_row(
                             "Next and previous",
                             Some("A media key that skips shows the track it switched to."),
                             skip,
+                            window,
                             cx,
                         ))
                         .row(form::setting_row(
                             "Up next",
                             Some("Shows the next song when the playlist moves on by itself."),
                             up_next,
+                            window,
                             cx,
                         ))
                         .row(duration),
@@ -136,6 +139,7 @@ pub(crate) fn render(
                     "Show the track on volume change",
                     Some("Cover, title and artist above the volume bar while something plays."),
                     on_volume,
+                    window,
                     cx,
                 ))),
         );

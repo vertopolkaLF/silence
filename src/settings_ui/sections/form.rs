@@ -2,7 +2,7 @@
 use crate::settings_ui::{
     SettingsApp, anim,
     assets::icon,
-    color::{gray, lerp},
+    color::{TRANSPARENT, gray, lerp},
     controls::{self, RangeOptions},
     style,
     theme::Tint,
@@ -156,7 +156,8 @@ pub(crate) fn setting_row(
     title: impl Into<SharedString>,
     description: Option<&'static str>,
     trailing: impl RowControl,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
 ) -> Div {
     setting_row_with(
         div()
@@ -168,13 +169,20 @@ pub(crate) fn setting_row(
             .child(style::label(title))
             .children(description.map(|text| style::desc(text, cx))),
         trailing,
+        window,
+        cx,
     )
 }
 
 /// [`setting_row`] with a free-form text column (status notes, links under
 /// the description). Clickable children of `text` must stop propagation, or
 /// they also flip the row's switch.
-pub(crate) fn setting_row_with(text: Div, trailing: impl RowControl) -> Div {
+pub(crate) fn setting_row_with(
+    text: Div,
+    trailing: impl RowControl,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
     let (control, flip) = trailing.into_row_control();
     let row = div()
         .flex()
@@ -184,16 +192,32 @@ pub(crate) fn setting_row_with(text: Div, trailing: impl RowControl) -> Div {
         .min_h(px(ROW_HEIGHT))
         .px(px(ROW_PAD))
         .py(px(10.))
-        .flex_shrink_0()
-        .child(text)
-        .child(control);
+        .flex_shrink_0();
     match flip {
-        None => row,
-        Some((id, flip)) => div().flex_shrink_0().child(
-            row.id(ElementId::from((id, SharedString::from("row"))))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| flip(window, cx)),
-        ),
+        None => row.child(text).child(control),
+        Some((id, flip)) => {
+            // Inset wash: a full-bleed fill would square off the card's corners.
+            let row_id = ElementId::from((id, SharedString::from("row")));
+            let (pointer, hover, _) = controls::hover_tween(row_id.clone(), window, cx);
+            let p = style::palette(cx);
+            let wash = div()
+                .absolute()
+                .top(px(4.))
+                .bottom(px(4.))
+                .left(px(8.))
+                .right(px(8.))
+                .rounded(px(10.))
+                .bg(lerp(TRANSPARENT, p.surface_3, hover).hsla());
+            div().flex_shrink_0().child(controls::track_pointer(
+                row.id(row_id)
+                    .relative()
+                    .child(wash)
+                    .child(text)
+                    .child(control)
+                    .on_click(move |_, window, cx| flip(window, cx)),
+                pointer,
+            ))
+        }
     }
 }
 
@@ -223,52 +247,56 @@ pub(crate) fn master_switch(
     cx: &mut Context<SettingsApp>,
 ) -> Stateful<Div> {
     let p = style::palette(cx);
+    let strip_id = ElementId::from((ElementId::from(id), SharedString::from("strip")));
+    let (pointer, hover, _) = controls::hover_tween(strip_id.clone(), window, cx);
     let t = anim::tween(window, cx, (ElementId::from(id), "master"), on as u8 as f32, anim::UI);
     let (_, pill, flip) = toggle.into_parts();
-    div()
-        .id(ElementId::from((ElementId::from(id), SharedString::from("strip"))))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| flip(window, cx))
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .flex_shrink_0()
-        .px(px(14.))
-        .py(px(12.))
-        .rounded(px(14.))
-        // The strip stays card-colored: the accent disc and "On" carry the
-        // state, so an enabled page is not one big orange block.
-        .bg(p.surface_2.hsla())
-        .child(
-            div()
-                .size(px(34.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(lerp(p.surface_3, p.accent, t).hsla())
-                .child(
-                    svg()
-                        .path(icon(icon_name))
-                        .size(px(18.))
-                        .text_color(lerp(p.muted, p.on_accent, t).hsla()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .min_w_0()
-                .flex_1()
-                .child(style::label(title))
-                .child(
-                    style::desc(if on { "On" } else { "Off" }, cx)
-                        .text_color(lerp(p.muted, p.accent_text, t).hsla()),
-                ),
-        )
-        .child(pill)
+    controls::track_pointer(
+        div()
+            .id(strip_id)
+            .on_click(move |_, window, cx| flip(window, cx))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .flex_shrink_0()
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(14.))
+            // The strip stays card-colored: the accent disc and "On" carry the
+            // state, so an enabled page is not one big orange block.
+            .bg(lerp(p.surface_2, p.surface_hover, hover).hsla())
+            .child(
+                div()
+                    .size(px(34.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(lerp(p.surface_3, p.accent, t).hsla())
+                    .child(
+                        svg()
+                            .path(icon(icon_name))
+                            .size(px(18.))
+                            .text_color(lerp(p.muted, p.on_accent, t).hsla()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(style::label(title))
+                    .child(
+                        style::desc(if on { "On" } else { "Off" }, cx)
+                            .text_color(lerp(p.muted, p.accent_text, t).hsla()),
+                    ),
+            )
+            .child(pill),
+        pointer,
+    )
 }
 
 /// Opacity for everything a master switch governs: it fades while the
@@ -489,7 +517,6 @@ pub(crate) fn choice_card(
             )
             .hsla())
             .shadow(selected_lift(active, p))
-            .cursor_pointer()
             .child(
                 div()
                     .max_w_full()
@@ -597,7 +624,6 @@ fn icon_tile(
             )
             .hsla())
             .shadow(selected_lift(active, p))
-            .cursor_pointer()
             .child(preview),
         pointer,
     )
@@ -697,7 +723,6 @@ pub(crate) fn mic_icon_picker(
             .items_center()
             .gap(px(4.))
             .flex_shrink_0()
-            .cursor_pointer()
             .text_size(px(13.))
             .font_weight(FontWeight(600.))
             .text_color(link_color)

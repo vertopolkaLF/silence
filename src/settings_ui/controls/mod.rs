@@ -205,7 +205,6 @@ impl IntoElement for Toggle {
     fn into_element(self) -> Stateful<Div> {
         let flip = self.flip;
         self.pill
-            .cursor_pointer()
             .on_click(move |_, window, cx| flip(window, cx))
     }
 }
@@ -313,7 +312,6 @@ pub(crate) fn checkbox(
         .text_size(px(14.))
         .font_weight(FontWeight(500.))
         .text_color(fg.hsla())
-        .when(!disabled, |this| this.cursor_pointer())
         .when(disabled, |this| this.cursor_not_allowed())
         .child(
             div()
@@ -437,7 +435,6 @@ pub(crate) fn button(
                 inset: false,
             }])
         })
-        .when(!disabled, |this| this.cursor_pointer())
         .when_some(icon_name, |this, name| {
             this.child(
                 svg()
@@ -495,7 +492,6 @@ pub(crate) fn stepper(
             .justify_center()
             .rounded(px(6.))
             .bg(lerp(TRANSPARENT, p.surface_hover, lit).hsla())
-            .when(enabled, |this| this.cursor_pointer())
             .child(
                 svg()
                     .path(icon(if up { "plus-linear" } else { "minus-linear" }))

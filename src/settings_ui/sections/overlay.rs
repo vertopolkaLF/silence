@@ -245,6 +245,7 @@ pub(crate) fn render(
                                     "Fade out on hover",
                                     Some("Turns see-through while the pointer is over it. Not in Button mode."),
                                     fade_on_hover,
+                                    window,
                                     cx,
                                 )),
                         ),
@@ -261,6 +262,7 @@ pub(crate) fn render(
                                     "Move overlay",
                                     Some("Shows the overlay until this is turned off."),
                                     positioning,
+                                    window,
                                     cx,
                                 )),
                         ),
@@ -485,6 +487,7 @@ pub(crate) fn render(
         controls::toggle("overlay-border", o.show_border, window, cx, |app, v, _, cx| {
             app.update_config(cx, |c| c.overlay.show_border = v)
         }),
+        window,
         cx,
     );
     let background_opacity = slider(
@@ -1214,7 +1217,6 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
             .justify_center()
             .gap(px(8.))
             .rounded(px(8.))
-            .cursor_pointer()
             .bg(add_bg.hsla())
             .text_size(px(14.))
             .font_weight(FontWeight(500.))
@@ -1716,7 +1718,6 @@ fn picker(
                             .hsla())
                             .relative()
                             .top(px(-h.max(active)))
-                            .cursor_pointer()
                             .shadow(vec![BoxShadow {
                                 color: p.shadow_faint.opacity(h.max(active)).hsla(),
                                 offset: point(px(0.), px(8.)),

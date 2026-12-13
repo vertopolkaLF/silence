@@ -179,6 +179,7 @@ pub(crate) fn render(
                             "Double-click the icon to open settings",
                             Some("Turn off to mute on a single click with no delay."),
                             double_click,
+                            window,
                             cx,
                         )),
                 )
@@ -284,12 +285,14 @@ pub(crate) fn render(
                     "Show when mic is in use by an app",
                     None,
                     show,
+                    window,
                     cx,
                 ))
                 .row(form::setting_row(
                     "Hide blacklisted apps from tray menu",
                     None,
                     hide,
+                    window,
                     cx,
                 )),
         )
@@ -368,7 +371,6 @@ fn app_row(
             .text_color(lerp(lerp(p.muted, p.text, hover), p.accent_text, active).hsla())
             .text_size(px(12.))
             .font_weight(FontWeight(760.))
-            .cursor_pointer()
             .child(if ignored { "Include" } else { "Ignore" }),
         pointer,
     )

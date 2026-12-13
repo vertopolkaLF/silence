@@ -196,18 +196,21 @@ pub(crate) fn render(
                                     "Show when the default device changes",
                                     Some("Speakers, headphones or microphone: shows the new device's name."),
                                     on_device,
+                                    window,
                                     cx,
                                 ))
                                 .row(form::setting_row(
                                     "Show Caps, Num and Scroll Lock",
                                     Some("Shows whether the key just turned on or off."),
                                     on_lock_keys,
+                                    window,
                                     cx,
                                 ))
                                 .row(form::setting_row(
                                     "Fade out on hover",
                                     Some("Turns see-through while the pointer is over it."),
                                     fade_on_hover,
+                                    window,
                                     cx,
                                 )),
                         ),
@@ -224,6 +227,7 @@ pub(crate) fn render(
                                     "Move OSD",
                                     Some("Shows the OSD so you can drag it into place, until this is turned off."),
                                     positioning,
+                                    window,
                                     cx,
                                 )),
                         ),
@@ -402,6 +406,7 @@ fn appearance(
             cx,
             |app, value, _, cx| update_and_preview(app, cx, |osd| osd.show_border = value),
         ),
+        window,
         cx,
     );
     let opacity = osd_slider(

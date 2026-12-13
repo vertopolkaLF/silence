@@ -85,7 +85,6 @@ pub(crate) fn render(
                 .flex_shrink_0()
                 .bg(close_bg.hsla())
                 .text_color(close_fg.hsla())
-                .cursor_pointer()
                 .on_hover({
                     let close_pointer = close_pointer.clone();
                     move |hovered, _, cx| anim::set_hovered(&close_pointer, *hovered, cx)
@@ -129,7 +128,6 @@ fn update_pill(window: &mut Window, cx: &mut Context<SettingsApp>) -> impl IntoE
         .font_family(crate::settings_ui::theme::FONT_TEXT)
         .text_size(px(11.))
         .font_weight(FontWeight(760.))
-        .cursor_pointer()
         .relative()
         .top(px(-hover))
         .shadow(vec![BoxShadow {

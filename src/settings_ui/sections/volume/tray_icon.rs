@@ -207,12 +207,14 @@ fn tray_popup_panel(
                     "Device name header",
                     Some("Shows the output device's name above its slider."),
                     header,
+                    window,
                     cx,
                 ))
                 .row(form::setting_row(
                     "Device at the bottom",
                     Some("Puts the output slider under the app list."),
                     device_at_bottom,
+                    window,
                     cx,
                 )),
         )

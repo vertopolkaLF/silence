@@ -376,7 +376,6 @@ fn tile(
                 active * 0.6,
             )
             .hsla())
-            .cursor_pointer()
             .child(stage)
             .child(footer),
         pointer,

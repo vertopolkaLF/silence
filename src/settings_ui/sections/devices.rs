@@ -676,7 +676,6 @@ fn render_list_view(
             .flex()
             .items_center()
             .gap(px(6.))
-            .cursor_pointer()
             .bg(lerp(
                 lerp(p.tint(p.text, Tint::Wash, TRANSPARENT), p.surface_3, win_hover),
                 p.surface_2,
@@ -721,24 +720,28 @@ fn render_list_view(
                             "Show disabled devices",
                             Some("Include manually disabled devices so you can re-enable them here"),
                             show_disabled_toggle,
+                            window,
                             cx,
                         ))
                         .row(super::form::setting_row(
                             "Show disconnected devices",
                             Some("Include unplugged ports and offline Bluetooth devices"),
                             show_disconnected_toggle,
+                            window,
                             cx,
                         ))
                         .row(super::form::setting_row(
                             "Separate communication device",
                             Some("Set default audio and default communications devices independently"),
                             split_comm_toggle,
+                            window,
                             cx,
                         ))
                         .row(super::form::setting_row(
                             "Ungroup devices in tray menu",
                             None,
                             ungroup_toggle,
+                            window,
                             cx,
                         )),
                 ),
@@ -754,6 +757,7 @@ fn render_list_view(
                             "Keep Bluetooth headphones in high quality",
                             Some("Turns off hands-free mode, so calls can't drop sound to mono. The headset's own mic stops working"),
                             handsfree_toggle,
+                            window,
                             cx,
                         )),
                 ),
@@ -1119,7 +1123,6 @@ fn device_row(
                         .items_center()
                         .rounded_full()
                         .opacity(1. - active_t)
-                        .cursor_pointer()
                         .bg(lerp(
                             p.tint(p.text, Tint::Wash, TRANSPARENT),
                             p.surface_3,
@@ -1250,7 +1253,6 @@ fn device_row(
                 .rounded_full()
                 .flex()
                 .items_center()
-                .cursor_pointer()
                 .bg(lerp(p.surface_3, p.accent_soft, en_hover).hsla())
                 .text_size(px(12.5))
                 .font_weight(FontWeight(620.))
@@ -1332,7 +1334,6 @@ fn device_row(
             .py(px(10.))
             .flex_shrink_0()
             .bg(row_bg.hsla())
-            .when(can_open_props, |this| this.cursor_pointer())
             .when(is_first, |this| this.rounded_tl(px(14.)).rounded_tr(px(14.)))
             .when(is_last, |this| this.rounded_bl(px(14.)).rounded_br(px(14.)))
             .when(edit_t > 0., |this| {
@@ -1821,7 +1822,6 @@ fn ctx_item(
             .flex()
             .items_center()
             .gap(px(10.))
-            .cursor_pointer()
             .bg(bg.hsla())
             .text_size(px(13.))
             .font_weight(FontWeight(560.))
@@ -1941,7 +1941,7 @@ fn action(
             .rounded(px(if inline { 6. * scale } else { 8. }))
             .bg(bg.hsla())
             .when(!disabled, |this| {
-                this.cursor_pointer()
+                this
                     .track_focus(&focus)
                     .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                     .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {

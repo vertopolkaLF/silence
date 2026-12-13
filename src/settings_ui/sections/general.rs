@@ -206,12 +206,14 @@ pub(crate) fn render(
                             "Export settings",
                             Some("Saves hotkeys, sounds and appearance to a file."),
                             export,
+                            window,
                             cx,
                         ))
                         .row(form::setting_row(
                             "Import settings",
                             Some("Replaces the current settings with a saved file."),
                             import,
+                            window,
                             cx,
                         ))
                         .reveal("general-import-error", error.is_some(), error_row, window, cx),
@@ -303,7 +305,7 @@ fn admin_card(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Setti
             this.child(style::desc("Waiting for Windows permission…", cx))
         })
         .when_some(restart_link, |this, link| this.child(link));
-    form::setting_row_with(text, toggle)
+    form::setting_row_with(text, toggle, window, cx)
 }
 
 fn admin_link(
@@ -318,7 +320,6 @@ fn admin_link(
     controls::track_pointer(
         div()
             .id(id)
-            .cursor_pointer()
             .text_size(px(13.))
             .font_weight(FontWeight(600.))
             .text_color(lerp(palette.accent_text, palette.accent_strong, hover).hsla())
@@ -465,7 +466,7 @@ fn toggle_card(
     on_change: impl Fn(&mut SettingsApp, bool, &mut Window, &mut Context<SettingsApp>) + 'static,
 ) -> Div {
     let toggle = controls::toggle(id, checked, window, cx, on_change);
-    form::setting_row(title, description, toggle, cx)
+    form::setting_row(title, description, toggle, window, cx)
 }
 
 /// A row whose button opens a confirmation. The reset's button is tinted as
@@ -514,7 +515,6 @@ fn action_card(
                 spread_radius: px(0.),
                 inset: false,
             }])
-            .cursor_pointer()
             .child(label),
         pointer,
     )
@@ -523,7 +523,7 @@ fn action_card(
         app.sections.general.confirm_closing = None;
         cx.notify();
     }));
-    form::setting_row(title, description, button, cx)
+    form::setting_row(title, description, button, window, cx)
 }
 
 fn close_confirm(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
@@ -740,7 +740,6 @@ fn confirm_dialog(
             .text_color(lerp(palette.danger, palette.danger_hover, hover).hsla())
             .text_size(px(14.))
             .font_weight(FontWeight(500.))
-            .cursor_pointer()
             .child(confirm_label),
         pointer,
     )

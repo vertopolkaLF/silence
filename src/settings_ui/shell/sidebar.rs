@@ -163,7 +163,6 @@ fn module_header(
         .text_color(fg.hsla())
         .text_size(px(14.))
         .font_weight(FontWeight(600.))
-        .cursor_pointer()
         .on_hover(move |hovered, _, cx| anim::set_hovered(&pointer, *hovered, cx))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.nav.toggle_module_group(module);
@@ -238,8 +237,11 @@ fn module_switch(
         UI,
     );
     // The standard settings toggle (`controls::toggle`) scaled down.
-    let track = lerp(palette.surface_3, palette.accent, on);
-    let _ = hover;
+    let track = lerp(
+        lerp(palette.surface_3, palette.surface_hover, hover),
+        lerp(palette.accent, palette.accent_strong, hover),
+        on,
+    );
     div()
         .id(("nav-module-switch", module.index()))
         .flex_shrink_0()
@@ -248,7 +250,6 @@ fn module_switch(
         .flex()
         .items_center()
         .justify_center()
-        .when(!locked, |this| this.cursor_pointer())
         .when(locked, |this| {
             this.tooltip(|_, cx| {
                 controls::tooltip("At least one module has to stay on.", cx)
@@ -353,7 +354,6 @@ fn nav_item(
             FontWeight(500.)
         })
         .opacity(if nested { 0.5 + 0.5 * dim } else { 1. })
-        .cursor_pointer()
         .on_hover(move |hovered, _, cx| anim::set_hovered(&pointer, *hovered, cx))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.nav.select(tab);

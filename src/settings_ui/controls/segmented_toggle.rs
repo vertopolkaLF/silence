@@ -60,7 +60,7 @@ pub(crate) fn segmented_toggle(
                 (value == option.value) as u8 as f32,
                 anim::UI,
             );
-            let (pointer, _, _) = hover_tween(key.clone(), window, cx);
+            let (pointer, hover, _) = hover_tween(key.clone(), window, cx);
             let callback = callback.clone();
             let focus = window
                 .use_keyed_state((key.clone(), "focus"), cx, |_, cx| cx.focus_handle())
@@ -81,11 +81,15 @@ pub(crate) fn segmented_toggle(
                     .justify_center()
                     .gap(px(8.))
                     .rounded(px(12.))
-                    .cursor_pointer()
                     .text_size(px(13.))
                     .font_weight(FontWeight(650.))
-                    .bg(lerp(TRANSPARENT, p.surface_color[3], active).hsla())
-                    .text_color(lerp(p.muted, p.text, active).hsla())
+                    .bg(lerp(
+                        lerp(TRANSPARENT, p.surface_hover, hover),
+                        p.surface_color[3],
+                        active,
+                    )
+                    .hsla())
+                    .text_color(lerp(lerp(p.muted, p.text, hover), p.text, active).hsla())
                     .shadow(vec![BoxShadow {
                         color: p.shadow_soft.opacity(active).hsla(),
                         offset: point(px(0.), px(1.)),
@@ -99,7 +103,9 @@ pub(crate) fn segmented_toggle(
                                 .path(icon(&name))
                                 .size(px(16.))
                                 .flex_shrink_0()
-                                .text_color(lerp(p.muted, p.text, active).hsla()),
+                                .text_color(
+                                    lerp(lerp(p.muted, p.text, hover), p.text, active).hsla(),
+                                ),
                         )
                     })
                     .child(option.label),

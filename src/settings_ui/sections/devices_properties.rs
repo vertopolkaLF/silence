@@ -53,7 +53,6 @@ pub(crate) fn render(
             .flex()
             .items_center()
             .gap(px(6.))
-            .cursor_pointer()
             .bg(lerp(
                 lerp(TRANSPARENT, p.surface_3, back_hover),
                 p.surface_2,
@@ -90,7 +89,6 @@ pub(crate) fn render(
             .flex()
             .items_center()
             .gap(px(6.))
-            .cursor_pointer()
             .bg(lerp(
                 lerp(p.tint(p.text, Tint::Wash, TRANSPARENT), p.surface_3, win_hover),
                 p.surface_2,
@@ -210,6 +208,11 @@ pub(crate) fn render(
         let commit_orig = pretty_name.clone();
         let cancel_id = id.clone();
         let cancel_orig = pretty_name.clone();
+        let ok_id = SharedString::from(format!("props-rename-ok-{rename_gen}"));
+        let (ok_ptr, ok_hover, ok_press) = controls::hover_tween(ok_id.clone(), window, cx);
+        let cancel_btn_id = SharedString::from(format!("props-rename-cancel-{rename_gen}"));
+        let (cancel_ptr, cancel_hover, cancel_press) =
+            controls::hover_tween(cancel_btn_id.clone(), window, cx);
         div()
             .flex()
             .items_center()
@@ -225,44 +228,58 @@ pub(crate) fn render(
                 .flex_1(),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("props-rename-ok-{rename_gen}")))
-                    .size(px(26.))
-                    .rounded(px(7.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(p.surface_3.hsla())
-                    .child(
-                        svg()
-                            .path(icon("check-mark"))
-                            .size(px(13.))
-                            .text_color(p.success.hsla()),
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        finish_props_rename(app, &commit_id, &commit_orig, true, window, cx);
-                    })),
+                controls::track_pointer(
+                    div()
+                        .id(ok_id)
+                        .size(px(26.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(lerp(
+                            lerp(p.surface_3, p.surface_hover, ok_hover),
+                            p.surface_2,
+                            ok_press,
+                        )
+                        .hsla())
+                        .child(
+                            svg()
+                                .path(icon("check-mark"))
+                                .size(px(13.))
+                                .text_color(p.success.hsla()),
+                        ),
+                    ok_ptr,
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    finish_props_rename(app, &commit_id, &commit_orig, true, window, cx);
+                })),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("props-rename-cancel-{rename_gen}")))
-                    .size(px(26.))
-                    .rounded(px(7.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(p.surface_3.hsla())
-                    .child(
-                        svg()
-                            .path(icon("codicon_close"))
-                            .size(px(13.))
-                            .text_color(p.danger.hsla()),
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        finish_props_rename(app, &cancel_id, &cancel_orig, false, window, cx);
-                    })),
+                controls::track_pointer(
+                    div()
+                        .id(cancel_btn_id)
+                        .size(px(26.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(lerp(
+                            lerp(p.surface_3, p.surface_hover, cancel_hover),
+                            p.surface_2,
+                            cancel_press,
+                        )
+                        .hsla())
+                        .child(
+                            svg()
+                                .path(icon("codicon_close"))
+                                .size(px(13.))
+                                .text_color(p.danger.hsla()),
+                        ),
+                    cancel_ptr,
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    finish_props_rename(app, &cancel_id, &cancel_orig, false, window, cx);
+                })),
             )
             .into_any_element()
     } else {
@@ -280,7 +297,6 @@ pub(crate) fn render(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
                     .bg(lerp(
                         lerp(TRANSPARENT, p.surface_3, r_hover),
                         p.surface_2,
@@ -419,7 +435,6 @@ pub(crate) fn render(
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
                 .bg(if props.muted {
                     lerp(
                         p.tint(p.danger, Tint::Selected, TRANSPARENT),
@@ -553,7 +568,6 @@ pub(crate) fn render(
                             .rounded(px(8.))
                             .flex()
                             .items_center()
-                            .cursor_pointer()
                             .bg(lerp(p.surface_3, p.surface_hover, r_hover).hsla())
                             .text_size(px(12.))
                             .font_weight(FontWeight(600.))
@@ -588,7 +602,6 @@ pub(crate) fn render(
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .cursor_pointer()
                     .bg(lerp(
                         lerp(p.accent_soft, p.accent_soft_hover, t_hover),
                         p.accent_soft,
@@ -615,6 +628,7 @@ pub(crate) fn render(
                 "Test audio",
                 Some("Plays a short left-then-right chime directly on this device"),
                 test_btn,
+                window,
                 cx,
             ));
         }
@@ -709,6 +723,7 @@ pub(crate) fn render(
                 "Listen to this device",
                 Some("Routes this microphone directly to a playback device via Windows"),
                 listen_toggle,
+                window,
                 cx,
             ))
             .reveal("props-listen-target-reveal", listen_on, target_select, window, cx);
@@ -747,7 +762,6 @@ pub(crate) fn render(
                             .py(px(6.))
                             .rounded(px(8.))
                             .flex_shrink_0()
-                            .cursor_pointer()
                             .bg(lerp(
                                 lerp(p.surface_3, p.surface_hover, b_hover),
                                 p.surface_2,
@@ -817,6 +831,7 @@ pub(crate) fn render(
                 "Automatic gain control",
                 Some("Let the audio driver adjust microphone gain automatically"),
                 agc_toggle,
+                window,
                 cx,
             ));
         }
@@ -852,6 +867,7 @@ pub(crate) fn render(
                 "Audio enhancements",
                 Some("Enable system audio effects and APO processing for this device"),
                 enh_toggle,
+                window,
                 cx,
             ));
         }
@@ -928,7 +944,6 @@ pub(crate) fn render(
                                 .py(px(6.))
                                 .rounded(px(8.))
                                 .flex_shrink_0()
-                                .cursor_pointer()
                                 .bg(lerp(
                                     lerp(p.surface_3, p.surface_hover, b_hover),
                                     p.surface_2,
@@ -1051,6 +1066,7 @@ pub(crate) fn render(
                 "Allow applications to take exclusive control",
                 None,
                 allow_toggle,
+                window,
                 cx,
             ))
             .reveal(
@@ -1060,6 +1076,7 @@ pub(crate) fn render(
                     "Give exclusive mode applications priority",
                     None,
                     prio_toggle,
+                    window,
                     cx,
                 ),
                 window,
@@ -1097,6 +1114,7 @@ pub(crate) fn render(
                     "Use this device (enabled)",
                     Some("Disabling hides the device from Windows and apps until re-enabled"),
                     vis_toggle,
+                    window,
                     cx,
                 ))),
         );

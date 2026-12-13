@@ -244,6 +244,7 @@ pub(crate) fn render(
             .flex_shrink_0()
             .child(minutes_field)
             .child(inactivity),
+        window,
         cx,
     );
     vec![
@@ -258,6 +259,7 @@ pub(crate) fn render(
                         "Mute on app launch",
                         Some("silence! starts with the microphone muted."),
                         startup,
+                        window,
                         cx,
                     ))
                     .row(inactivity_row)
@@ -266,7 +268,7 @@ pub(crate) fn render(
                     .reveal(
                         "auto-mute-dependent",
                         enabled,
-                        form::setting_row("Unmute on activity", None, unmute, cx).pl(px(22.)),
+                        form::setting_row("Unmute on activity", None, unmute, window, cx).pl(px(22.)),
                         window,
                         cx,
                     )
@@ -274,6 +276,7 @@ pub(crate) fn render(
                         "Mute all microphones after silence",
                         Some("Detect speech locally on the default microphone."),
                         speech,
+                        window,
                         cx,
                     ))
                     .reveal(
@@ -290,6 +293,7 @@ pub(crate) fn render(
                             "Only while another app uses the mic",
                             Some("Stop listening when the app releases the default microphone."),
                             only_in_use,
+                            window,
                             cx,
                         )
                         .pl(px(22.)),
@@ -300,6 +304,7 @@ pub(crate) fn render(
                         "Play sounds on auto-mute",
                         None,
                         sounds,
+                        window,
                         cx,
                     )),
             )

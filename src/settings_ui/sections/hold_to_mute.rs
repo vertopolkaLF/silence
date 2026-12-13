@@ -72,12 +72,14 @@ pub(crate) fn render(
             "Show overlay",
             Some("The overlay appears while the key is held."),
             overlay,
+            window,
             cx,
         ))
         .row(form::setting_row(
             "Play sounds",
             Some("Mute and unmute sounds for the held key."),
             play,
+            window,
             cx,
         ));
 

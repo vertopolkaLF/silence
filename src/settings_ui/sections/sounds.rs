@@ -163,6 +163,7 @@ pub(crate) fn render(
                         "Play mute and unmute sounds",
                         None,
                         enabled,
+                        window,
                         cx,
                     ))
                     .row(mute)
@@ -179,6 +180,7 @@ pub(crate) fn render(
                         "Play a sound when the volume changes",
                         None,
                         tick_enabled,
+                        window,
                         cx,
                     ))
                     .row(tick),

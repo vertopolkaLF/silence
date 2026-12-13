@@ -629,7 +629,6 @@ pub(crate) fn render(
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
                 .bg(lerp(TRANSPARENT, p.surface_3, eh).hsla())
                 .child(
                     svg()
@@ -656,7 +655,6 @@ pub(crate) fn render(
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
                 .bg(lerp(TRANSPARENT, p.surface_3, dh).hsla())
                 .child(
                     svg()
@@ -727,8 +725,9 @@ pub(crate) fn render(
     );
     let undo_row = super::form::collapse(
         "hotkey-undo-row", notice.is_some(),
-        super::form::setting_row(notice.unwrap_or_default(), None, undo, cx),
-        window, cx,
+        super::form::setting_row(notice.unwrap_or_default(), None, undo, window, cx),
+        window,
+        cx,
     );
     vec![
         div()
@@ -1632,7 +1631,6 @@ fn action_picker(
                     .justify_center()
                     .gap(px(8.))
                     .rounded(px(8.))
-                    .cursor_pointer()
                     .text_size(px(13.))
                     .font_weight(FontWeight(650.))
                     .bg(lerp(TRANSPARENT, p.surface_color[3], active).hsla())
@@ -1718,7 +1716,6 @@ fn action_picker(
                 .px(px(12.))
                 .py(px(10.))
                 .rounded(px(10.))
-                .cursor_pointer()
                 .bg(if selected {
                     lerp(
                         p.tint(p.accent, Tint::Selected, TRANSPARENT),
@@ -1985,7 +1982,6 @@ pub(crate) fn modal_host(
             .border_1()
             .border_color(TRANSPARENT.hsla())
             .rounded(px(12.))
-            .cursor_pointer()
             .bg(lerp(p.surface_2, p.surface_3, hover).hsla())
             .child(
                 div()

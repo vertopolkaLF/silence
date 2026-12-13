@@ -467,7 +467,6 @@ pub(crate) fn select(
         .when_some(options.trigger_height, |this, height| {
             this.h(px(height)).min_h(px(height))
         })
-        .when(!options.disabled, |this| this.cursor_pointer())
         .when(options.disabled, |this| this.cursor_not_allowed())
         .when(!options.disabled && !row, |this| {
             this.shadow(vec![
@@ -1018,7 +1017,6 @@ fn menu(
                         } else {
                             12.
                         }))
-                        .cursor_pointer()
                         .when_some(option.icon.clone(), |this, name| {
                             let glyph = svg()
                                 .path(icon(&name))
@@ -1091,7 +1089,6 @@ fn menu(
                             .items_center()
                             .justify_center()
                             .rounded(px(8.))
-                            .cursor_pointer()
                             .bg(lerp(TRANSPARENT, p.surface_color[1], hover).hsla())
                             .child(
                                 svg()

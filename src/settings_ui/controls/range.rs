@@ -252,7 +252,6 @@ fn build(
                 this.w_full()
             }
         })
-        .cursor_pointer()
         .track_focus(&focus)
         .focus_visible(move |style| super::focus_outline(style, p.focus.hsla()))
         .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
