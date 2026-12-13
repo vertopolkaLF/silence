@@ -792,14 +792,20 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
         }
     })();
     if !endpoints.is_empty() {
-        STATE
-            .lock()
-            .unwrap()
-            .active_hold_hotkeys
-            .push(ActiveHoldHotkey {
-                id: id.to_string(),
-                endpoints,
-            });
+        let mut state = STATE.lock().unwrap();
+        // A new hold inherits an unresolved push-to-talk release. Its key-up
+        // must never restore the accidentally open state seen on key-down.
+        for (endpoint, previous) in &mut endpoints {
+            if state.pending_hold_remutes.remove(endpoint).is_some() {
+                *previous = true;
+            }
+        }
+        state.active_hold_hotkeys.push(ActiveHoldHotkey {
+            id: id.to_string(),
+            endpoints,
+        });
+        drop(state);
+        clear_resolved_hold_warning();
     }
     match result {
         Ok(()) => {
@@ -812,6 +818,30 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
             report_mute_failure(muted, &err);
         }
     }
+}
+
+fn forget_held_endpoint(holds: &mut Vec<ActiveHoldHotkey>, endpoint: &str) {
+    holds.retain_mut(|hold| {
+        hold.endpoints.retain(|(id, _)| id != endpoint);
+        !hold.endpoints.is_empty()
+    });
+}
+
+#[test]
+fn manual_mute_overrides_nested_holds_only_on_its_own_device() {
+    let mut holds = vec![
+        ActiveHoldHotkey {
+            id: "all".into(),
+            endpoints: vec![("mic".into(), false), ("other".into(), true)],
+        },
+        ActiveHoldHotkey {
+            id: "single".into(),
+            endpoints: vec![("mic".into(), true)],
+        },
+    ];
+    forget_held_endpoint(&mut holds, "mic");
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].endpoints, vec![("other".to_string(), true)]);
 }
 
 fn release_hold_hotkey(id: &str) {
@@ -854,7 +884,10 @@ fn release_hold_hotkey(id: &str) {
                         .lock()
                         .unwrap()
                         .pending_hold_remutes
-                        .insert(endpoint.clone());
+                        .insert(endpoint.clone(), MuteRetry::after_failure(None, Instant::now()));
+                    post_mute_failure(HOLD_REMUTE_FAILED);
+                } else {
+                    report_mute_failure(Some(false), &err);
                 }
                 eprintln!("failed to restore hold microphone {endpoint}: {err:#}");
             }
@@ -876,13 +909,32 @@ fn restore_hold_endpoint(endpoint: &str, previous: bool) -> Result<bool> {
     Ok(true)
 }
 
-fn restore_reconnected_hold_endpoints() {
-    let endpoints = STATE.lock().unwrap().pending_hold_remutes.clone();
+fn retry_hold_remutes(device_changed: bool) {
+    let now = Instant::now();
+    let endpoints: Vec<_> = {
+        let state = STATE.lock().unwrap();
+        state
+            .pending_hold_remutes
+            .iter()
+            .filter(|(id, retry)| {
+                (device_changed || now >= retry.due) && !capture_endpoint_has_hold(&state, id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    if endpoints.is_empty() {
+        return;
+    }
     for id in endpoints {
-        if restore_hold_endpoint(&id, true).is_ok() {
-            STATE.lock().unwrap().pending_hold_remutes.remove(&id);
+        let restored = restore_hold_endpoint(&id, true).is_ok();
+        let mut state = STATE.lock().unwrap();
+        if restored {
+            state.pending_hold_remutes.remove(&id);
+        } else if let Some(retry) = state.pending_hold_remutes.get_mut(&id) {
+            *retry = MuteRetry::after_failure(Some(*retry), now);
         }
     }
+    clear_resolved_hold_warning();
 }
 
 fn publish_hold_mute_state(muted: bool, changed: bool) {

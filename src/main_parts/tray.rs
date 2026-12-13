@@ -770,7 +770,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_AUDIO_ENDPOINT_CHANGED => {
-            restore_reconnected_hold_endpoints();
+            retry_hold_remutes(true);
             ensure_audio_notification_registration();
             refresh_mute_state();
             audio_endpoints_changed_in_background();

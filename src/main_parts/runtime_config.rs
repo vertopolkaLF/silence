@@ -2,6 +2,7 @@ fn refresh_runtime_state() {
     prune_finished_audio();
     reload_config_if_changed();
     recover_hotkeys_after_settings_exit();
+    retry_hold_remutes(false);
     evaluate_auto_mute_inactivity();
     refresh_mute_state();
     evaluate_auto_mute_silence();
@@ -50,6 +51,36 @@ fn refresh_mute_state() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MuteRetry {
+    due: Instant,
+    delay: Duration,
+}
+
+impl MuteRetry {
+    fn after_failure(previous: Option<Self>, now: Instant) -> Self {
+        let delay = previous.map_or(Duration::from_millis(250), |retry| {
+            (retry.delay * 2).min(Duration::from_secs(30))
+        });
+        Self {
+            due: now + delay,
+            delay,
+        }
+    }
+}
+
+#[test]
+fn mute_retries_back_off_and_cap_at_thirty_seconds() {
+    let mut now = Instant::now();
+    let mut previous = None;
+    for ms in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        let retry = MuteRetry::after_failure(previous, now);
+        assert_eq!(retry.due - now, Duration::from_millis(ms));
+        previous = Some(retry);
+        now = retry.due;
+    }
+}
+
 fn evaluate_auto_mute_silence() {
     let settings = {
         let state = STATE.lock().unwrap();
@@ -61,29 +92,44 @@ fn evaluate_auto_mute_silence() {
     ensure_voice_monitor_started();
     let live = VOICE_STREAM_ALIVE.load(Ordering::Acquire)
         && matches!(current_mute_state(), Ok(false));
-    let elapsed = {
+    let retry = {
         let mut state = STATE.lock().unwrap();
         let listening = live && state.active_hold_hotkeys.is_empty();
-        speech_timeout_elapsed(
+        let elapsed = speech_timeout_elapsed(
             &mut state.voice_live_since_ms,
             listening,
             voice_now_ms(),
             VOICE_LAST_SPEECH_MS.load(Ordering::Relaxed),
             u64::from(settings.after_silence_seconds) * 1000,
-        )
+        );
+        if !elapsed {
+            state.speech_mute_retry = None;
+            return;
+        }
+        state.speech_mute_retry
     };
-    if !elapsed {
+    if retry.is_some_and(|retry| Instant::now() < retry.due) {
         return;
     }
     // A call can end between the capture worker's session checks.
     if settings.speech_only_when_in_use && !default_input_in_use().unwrap_or(false) {
-        STATE.lock().unwrap().voice_live_since_ms = None;
+        let mut state = STATE.lock().unwrap();
+        state.voice_live_since_ms = None;
+        state.speech_mute_retry = None;
         return;
     }
-    if let Err(err) = set_mute(Some(HOTKEY_TARGET_ALL_MICROPHONES), true) {
+    // Warn once per silence period, even when the device keeps rejecting mute.
+    if let Err(err) = change_capture_mute(
+        Some(HOTKEY_TARGET_ALL_MICROPHONES),
+        Some(true),
+        retry.is_none(),
+    ) {
+        STATE.lock().unwrap().speech_mute_retry =
+            Some(MuteRetry::after_failure(retry, Instant::now()));
         eprintln!("failed to apply speech-silence auto-mute: {err:?}");
         return;
     }
+    STATE.lock().unwrap().speech_mute_retry = None;
     set_global_mute_state(indicator_mute_state().ok(), true);
     if settings.play_sounds {
         play_auto_mute_sound();
@@ -439,7 +485,8 @@ fn write_config_transaction(
             Err(err) => return Err(err).context("lock settings for writing"),
         }
     };
-    ensure_v2_config_backup();
+    // Never overwrite a v2 config if its first backup failed.
+    backup_v2_config_if_needed(&path, &parent.join(V2_CONFIG_BACKUP_FILE))?;
     let config = build()?;
     write_json_atomically(&path, &config)?;
     let modified = config_modified_time();
@@ -664,6 +711,7 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         || state.auto_mute.speech_only_when_in_use != config.auto_mute.speech_only_when_in_use
     {
         state.voice_live_since_ms = None;
+        state.speech_mute_retry = None;
     }
     state.auto_mute = config.auto_mute.clone();
     state.overlay = config.overlay.clone();
@@ -885,7 +933,7 @@ fn is_v2_config_json(content: &str) -> bool {
 fn backup_v2_config_if_needed(config_path: &Path, backup_path: &Path) -> Result<bool> {
     use std::io::{ErrorKind, Write};
 
-    if backup_path.exists() || !config_path.exists() {
+    if backup_path.is_file() || !config_path.try_exists()? {
         return Ok(false);
     }
     let content = fs::read_to_string(config_path).context("read v2 config for backup")?;
@@ -898,7 +946,9 @@ fn backup_v2_config_if_needed(config_path: &Path, backup_path: &Path) -> Result<
         .open(backup_path)
     {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && backup_path.is_file() => {
+            return Ok(false);
+        }
         Err(err) => return Err(err).context("create v2 config backup"),
     };
     if let Err(err) = file
@@ -913,9 +963,7 @@ fn backup_v2_config_if_needed(config_path: &Path, backup_path: &Path) -> Result<
 }
 
 pub(crate) fn ensure_v2_config_backup() {
-    if !updater::is_prerelease_build() {
-        return;
-    }
+    // Users can upgrade directly from v2 to stable v3 without installing a beta.
     let (Ok(config), Ok(backup)) = (config_path(), v2_config_backup_path()) else {
         return;
     };
@@ -964,7 +1012,7 @@ mod runtime_config_backup_tests {
         let dir = TempDir::new();
         let config = dir.path.join("config.json");
         let backup = dir.path.join(V2_CONFIG_BACKUP_FILE);
-        let v2_json = r#"{"welcome_completed":true,"hotkeys":[]}"#;
+        let v2_json = r#"{"welcome_completed":true,"hotkeys":[],"sound_settings":{"volume":70}}"#;
 
         fs::write(&config, v2_json).unwrap();
         assert!(backup_v2_config_if_needed(&config, &backup).unwrap());
@@ -973,6 +1021,16 @@ mod runtime_config_backup_tests {
         fs::write(&config, r#"{"welcome_completed":false,"hotkeys":[]}"#).unwrap();
         assert!(!backup_v2_config_if_needed(&config, &backup).unwrap());
         assert_eq!(fs::read_to_string(&backup).unwrap(), v2_json);
+    }
+
+    #[test]
+    fn directory_at_backup_path_does_not_count_as_a_backup() {
+        let dir = TempDir::new();
+        let config = dir.path.join("config.json");
+        let backup = dir.path.join(V2_CONFIG_BACKUP_FILE);
+        fs::write(&config, r#"{"hotkeys":[]}"#).unwrap();
+        fs::create_dir(&backup).unwrap();
+        assert!(backup_v2_config_if_needed(&config, &backup).is_err());
     }
 
     #[test]

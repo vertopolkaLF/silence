@@ -300,14 +300,18 @@ pub(crate) fn indicator_device_id(setting: &str, hotkeys: &[HotkeyBinding]) -> O
 }
 
 fn set_mute_to_inverse(device_id: Option<&str>) -> Result<bool> {
-    change_capture_mute(device_id, None)
+    change_capture_mute(device_id, None, true)
 }
 
 fn set_mute(device_id: Option<&str>, muted: bool) -> Result<bool> {
-    change_capture_mute(device_id, Some(muted))
+    change_capture_mute(device_id, Some(muted), true)
 }
 
-fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Result<bool> {
+fn change_capture_mute(
+    device_id: Option<&str>,
+    requested: Option<bool>,
+    notify_failure: bool,
+) -> Result<bool> {
     let mut attempted = requested;
     let result = (|| -> Result<bool> {
         if is_all_microphones_target(device_id) {
@@ -351,7 +355,9 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
         Err(err) => {
             // A batch can succeed on the indicator's microphone before another fails.
             set_global_mute_state(indicator_mute_state().ok(), false);
-            report_mute_failure(attempted, err);
+            if notify_failure {
+                report_mute_failure(attempted, err);
+            }
         }
     }
     result
@@ -359,6 +365,8 @@ fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Resu
 
 fn clear_capture_mute_tracking(id: &str) {
     let mut state = STATE.lock().unwrap();
+    // A later explicit action supersedes every nested hold for this endpoint.
+    forget_held_endpoint(&mut state.active_hold_hotkeys, id);
     state.pending_hold_remutes.remove(id);
     if state.auto_muted_endpoint.as_deref() == Some(id) {
         state.auto_muted_endpoint = None;

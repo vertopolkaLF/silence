@@ -778,7 +778,7 @@ fn rollback_row(
         RollbackState::Ready(stable) => (
             format!("Return to stable ({})", stable.version),
             Some(
-                if has_v2_backup {
+                if has_v2_backup && crate::updater::rollback_restores_v2_config(&stable.version) {
                     "Restores your v2 settings backup and switches to stable"
                 } else {
                     "Switches back to the latest stable release"

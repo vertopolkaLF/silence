@@ -1,25 +1,31 @@
 const MUTE_FAILURE_DURATION_MS: u32 = 5_000;
 const MUTE_FAILURE_ICON_PAIR: &str = "__mute_failure__";
+const HOLD_REMUTE_FAILED: usize = 4;
 static MUTE_OPERATION_SEQUENCE: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy)]
 struct MuteFailureNotice {
     label: &'static str,
     expires_at: Instant,
+    hold_remute: bool,
 }
 
 fn report_mute_failure(requested: Option<bool>, err: &anyhow::Error) {
     eprintln!("microphone mute operation failed: {err:#}");
-    let hwnd = STATE.lock().unwrap().hwnd;
-    if hwnd.0.is_null() {
-        return;
-    }
     let action = match (err.is::<PartialCaptureMute>(), requested) {
         (true, _) => 3,
         (false, Some(true)) => 1,
         (false, Some(false)) => 0,
         (false, None) => 2,
     };
+    post_mute_failure(action);
+}
+
+fn post_mute_failure(action: usize) {
+    let hwnd = STATE.lock().unwrap().hwnd;
+    if hwnd.0.is_null() {
+        return;
+    }
     let sequence = MUTE_OPERATION_SEQUENCE
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1);
@@ -34,7 +40,7 @@ fn show_mute_failure_notice(action: usize, sequence: isize) {
         return;
     }
     let label = match action {
-        1 => "Couldn't mute microphone",
+        1 | HOLD_REMUTE_FAILED => "Couldn't mute microphone",
         0 => "Couldn't unmute microphone",
         3 => "Couldn't change mute on every microphone",
         _ => "Couldn't change microphone mute",
@@ -42,12 +48,16 @@ fn show_mute_failure_notice(action: usize, sequence: isize) {
     let now = Instant::now();
     let (hwnd, play_sound) = {
         let mut state = STATE.lock().unwrap();
+        if action == HOLD_REMUTE_FAILED && state.pending_hold_remutes.is_empty() {
+            return;
+        }
         let play_sound = !state
             .mute_failure
             .is_some_and(|notice| notice.label == label && notice.expires_at > now);
         state.mute_failure = Some(MuteFailureNotice {
             label,
             expires_at: now + Duration::from_millis(u64::from(MUTE_FAILURE_DURATION_MS)),
+            hold_remute: action == HOLD_REMUTE_FAILED,
         });
         (state.hwnd, play_sound)
     };
@@ -57,6 +67,17 @@ fn show_mute_failure_notice(action: usize, sequence: isize) {
     }
     if play_sound {
         play_mute_failure_sound();
+    }
+}
+
+fn clear_resolved_hold_warning() {
+    let resolved = {
+        let state = STATE.lock().unwrap();
+        state.pending_hold_remutes.is_empty()
+            && state.mute_failure.is_some_and(|notice| notice.hold_remute)
+    };
+    if resolved {
+        clear_mute_failure_notice();
     }
 }
 

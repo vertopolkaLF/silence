@@ -359,6 +359,10 @@ fn stage_update(
     spawn_hidden_helper(&script)
 }
 
+pub(crate) fn rollback_restores_v2_config(version: &str) -> bool {
+    parse_version(version).is_ok_and(|target| target.major == 2)
+}
+
 const ROLLBACK_SCRIPT_BLOCK: &str = r#"
     [IO.File]::WriteAllText((Join-Path $stateDir 'beta_notice.json'), '{"shown":true}')
     $backupConfig = Join-Path $stateDir 'config.v2.backup.json'
@@ -376,7 +380,7 @@ fn helper_script(
     executable_hash: &str,
     rollback_to_stable: bool,
 ) -> String {
-    let rollback_block = if rollback_to_stable {
+    let rollback_block = if rollback_to_stable && rollback_restores_v2_config(version) {
         ROLLBACK_SCRIPT_BLOCK
     } else {
         ""
@@ -756,6 +760,21 @@ mod tests {
         assert!(script.contains("beta_notice.json"));
         assert!(script.contains("config.v2.backup.json"));
         assert!(script.contains("[IO.File]::Copy($backupConfig, $liveConfig, $true)"));
+    }
+
+    #[test]
+    fn rollback_to_stable_v3_preserves_live_settings_and_v2_backup() {
+        let script = helper_script(
+            Path::new(r"C:\silence\silence.exe"),
+            Path::new(r"C:\Temp\payload"),
+            "v3.0.0",
+            "{}",
+            "digest",
+            true,
+        );
+        assert!(!script.contains("config.v2.backup.json"));
+        assert!(!script.contains("beta_notice.json"));
+        assert!(!rollback_restores_v2_config("invalid"));
     }
 
     #[test]
