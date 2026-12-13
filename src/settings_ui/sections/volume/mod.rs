@@ -27,7 +27,7 @@ pub(crate) struct State {
     /// Preview playback for the volume tick. The sink is the shared one.
     pub(crate) preview: PreviewState,
     numbers: HashMap<String, NumberDraft>,
-    /// "Move OSD" toggle on the OSD page.
+    /// "Move overlay" toggle on the overlay page.
     pub(crate) positioning: bool,
 }
 

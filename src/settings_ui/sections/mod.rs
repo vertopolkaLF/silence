@@ -48,7 +48,6 @@ pub(crate) fn render(
         SettingsTab::General => general::render(app, window, cx),
         SettingsTab::Devices => devices::render(app, window, cx),
         SettingsTab::Sounds => sounds::render(app, window, cx),
-        SettingsTab::Themes => themes::render(app, window, cx),
         SettingsTab::Overlay => overlay::render(app, window, cx),
         SettingsTab::HoldToMute => hold_to_mute::render(app, window, cx),
         SettingsTab::TrayIcon => tray_icon::render(app, window, cx),

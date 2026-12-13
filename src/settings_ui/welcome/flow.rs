@@ -1035,23 +1035,23 @@ fn apply_volume2_settings(
     if osd_details {
         volume.osd.enabled = imported.osd_enabled;
         if !imported.osd_enabled {
-            lines.push("OSD: off".into());
+            lines.push("Volume overlay: off".into());
         }
     } else if imported.osd_enabled {
         volume.osd.enabled = true;
-        lines.push("OSD: on".into());
+        lines.push("Volume overlay: on".into());
     }
     if let Some(ms) = imported.osd_duration_ms {
         let ms = ms.min(60_000);
         volume.osd.duration_ms = ms;
-        lines.push(format!("OSD duration: {ms} ms"));
+        lines.push(format!("Volume overlay duration: {ms} ms"));
     }
     if let Some(position) = imported.osd_position {
         let x = (position.x_percent as f32).clamp(0., 100.);
         let y = (position.y_percent as f32).clamp(0., 100.);
         volume.osd.position_x = x;
         volume.osd.position_y = y;
-        lines.push(format!("OSD position: {x:.0}%, {y:.0}%"));
+        lines.push(format!("Volume overlay position: {x:.0}%, {y:.0}%"));
     }
     if let Some(skin) = imported.tray_skin {
         let mapped = map_skin(skin);

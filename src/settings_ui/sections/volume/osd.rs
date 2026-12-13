@@ -164,7 +164,7 @@ pub(crate) fn render(
     let dim = form::governed_opacity("volume-osd-governed", osd.enabled, window, cx);
 
     vec![column()
-        .child(form::page_title("Volume OSD", Some(enabled.into_any_element())))
+        .child(form::page_title("Volume overlay", Some(enabled.into_any_element())))
         .child(
             div()
                 .flex()
@@ -184,8 +184,8 @@ pub(crate) fn render(
                                 .row(horizontal)
                                 .row(vertical)
                                 .row(form::setting_row(
-                                    "Move OSD",
-                                    Some("Shows the OSD so you can drag it into place, until this is turned off."),
+                                    "Move overlay",
+                                    Some("Drag the overlay into place, then turn this off."),
                                     positioning,
                                     window,
                                     cx,
@@ -227,7 +227,7 @@ pub(crate) fn render(
         .into_any_element()]
 }
 
-/// Integer slider bound to an OSD field; flashes the OSD on change.
+/// Integer slider bound to a volume overlay field.
 fn osd_slider(
     id: &'static str,
     label: &'static str,

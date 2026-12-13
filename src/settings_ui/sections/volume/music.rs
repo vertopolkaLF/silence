@@ -74,7 +74,7 @@ pub(crate) fn render(
     let master = form::master_switch(
         "music-master",
         "vinyl-bold",
-        "Show the track in the OSD",
+        "Show the track in the overlay",
         music.enabled,
         enabled,
         window,

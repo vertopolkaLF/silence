@@ -231,7 +231,7 @@ pub(crate) fn render(
                                 .row(position_y)
                                 .row(form::setting_row(
                                     "Move overlay",
-                                    Some("Shows the overlay until this is turned off."),
+                                    Some("Drag the overlay into place, then turn this off."),
                                     positioning,
                                     window,
                                     cx,
