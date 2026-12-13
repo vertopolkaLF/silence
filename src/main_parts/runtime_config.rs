@@ -278,8 +278,35 @@ fn reload_config_if_changed() {
         return;
     }
     if let Ok(config) = load_config() {
+        // Compare the actual saved placement before replacing the tray state.
+        // A separate preview message could arrive before the new coordinates.
+        let (mic_moved, osd_moved) = {
+            let state = STATE.lock().unwrap();
+            placement_changes(&state.overlay, &state.volume.osd, &config)
+        };
         apply_live_config(&config, modified);
+        if mic_moved
+            && config.modules.microphone
+            && config.overlay.enabled
+            && !native_overlay::is_positioning()
+        {
+            show_overlay_temporarily(1_500);
+        }
+        if osd_moved && !OSD_POSITIONING.load(std::sync::atomic::Ordering::Relaxed) {
+            preview_volume_osd();
+        }
     }
+}
+
+fn placement_changes(mic: &OverlayConfig, osd: &VolumeOsdConfig, next: &Config) -> (bool, bool) {
+    let moved_mic = mic.display != next.overlay.display
+        || mic.position_x != next.overlay.position_x
+        || mic.position_y != next.overlay.position_y;
+    let volume = &next.volume.osd;
+    let moved_osd = osd.display != volume.display
+        || osd.position_x != volume.position_x
+        || osd.position_y != volume.position_y;
+    (moved_mic, moved_osd)
 }
 
 fn load_config() -> Result<Config> {
@@ -671,6 +698,8 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         indicator_device_id(&state.advanced.indicator_device, &state.hotkeys)
             != indicator_device_id(&config.advanced.indicator_device, &config.hotkeys);
     let microphone_was_enabled = state.modules.microphone;
+    let osd_was_pinned = state.modules.volume && state.volume.osd.enabled
+        && state.volume.osd.visibility == VolumeOsdVisibility::OnChangeAndWhileMuted;
     let mut holds_to_release = Vec::new();
     // Keep active holds and their key-up tracking across unrelated edits or a recorder pause.
     if state.hotkeys != config.hotkeys {
@@ -714,13 +743,13 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         state.speech_mute_retry = None;
     }
     state.auto_mute = config.auto_mute.clone();
-    state.overlay = config.overlay.clone();
     if indicator_device_changed
-        || !state.overlay.enabled
-        || state.overlay.visibility != "AfterToggle"
+        || !config.overlay.enabled
+        || state.overlay.visibility != config.overlay.visibility
     {
         state.overlay_visible_until = None;
     }
+    state.overlay = config.overlay.clone();
     state.tray_icon = config.tray_icon.clone();
     state.advanced = config.advanced.clone();
     state.modules = config.modules.clone();
@@ -748,7 +777,7 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     sync_microphone_module(microphone_was_enabled);
     if !hwnd.0.is_null() {
         // Tray process only; the settings process has no OSD.
-        apply_volume_osd_config(config);
+        apply_volume_osd_config(config, osd_was_pinned);
         if handsfree_block_changed {
             queue_bluetooth_handsfree_sync();
         }
@@ -982,6 +1011,29 @@ fn config_modified_time() -> Option<SystemTime> {
 #[cfg(test)]
 mod overlay_theme_tests {
     use super::*;
+
+    #[test]
+    fn only_placement_changes_request_desktop_previews() {
+        let old = Config::default();
+        let mut next = old.clone();
+        let changes = |next: &Config| placement_changes(&old.overlay, &old.volume.osd, next);
+        next.overlay.theme = "Radar".into();
+        next.overlay.scale = 125;
+        next.volume.osd.theme_colors.insert("Neon".into(), [Some(0xff0000), None]);
+        next.volume.osd.corner_radii.insert("Neon".into(), 9);
+        next.volume.music.enabled = !old.volume.music.enabled;
+        assert_eq!(changes(&next), (false, false));
+        next.overlay.position_x += 1.;
+        assert_eq!(changes(&next), (true, false));
+        next.volume.osd.position_y += 1.;
+        assert_eq!(changes(&next), (true, true));
+        next.overlay = old.overlay.clone();
+        next.volume.osd = old.volume.osd.clone();
+        next.volume.osd.display = "Monitor42".into();
+        assert_eq!(changes(&next), (false, true));
+        next.overlay.display = "Monitor42".into();
+        assert_eq!(changes(&next), (true, true));
+    }
 
     #[test]
     fn default_and_retired_themes_use_silence() {

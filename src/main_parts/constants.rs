@@ -27,8 +27,6 @@ const ID_TRAY: u32 = 1;
 /// Mouse messages for the output-volume icon. `lparam` is the raw mouse
 /// message, same as `WM_TRAY` (the mic icon does not use `NOTIFYICON_VERSION_4`).
 const WM_VOLUME_TRAY: u32 = WM_APP + 19;
-/// Settings asks the tray to flash the volume OSD after an OSD setting changed.
-const WM_VOLUME_OSD_PREVIEW: u32 = WM_APP + 20;
 /// From the volume popup: `wparam` 0 = set `lparam` percent, 1 = step by
 /// `lparam` notches, 2 = toggle mute.
 const WM_VOLUME_POPUP: u32 = WM_APP + 21;

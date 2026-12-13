@@ -169,7 +169,7 @@ fn apply_overlay_visibility() {
         }
         return;
     }
-    let (hwnd, muted, mic_in_use, overlay, failure, hold_visible, toggle_visible) = {
+    let (hwnd, muted, mic_in_use, overlay, failure, hold_visible, temporary_visible) = {
         let state = STATE.lock().unwrap();
         let now = Instant::now();
         (
@@ -204,12 +204,12 @@ fn apply_overlay_visibility() {
         return;
     };
 
-    let should_show = match overlay.visibility.as_str() {
+    let should_show = temporary_visible || match overlay.visibility.as_str() {
         "Always" => true,
         "WhenMuted" => muted,
         "WhenUnmuted" => !muted,
         "WhenMicInUse" => mic_in_use,
-        "AfterToggle" => hold_visible || toggle_visible,
+        "AfterToggle" => hold_visible,
         _ => muted,
     };
 

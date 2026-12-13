@@ -8,14 +8,12 @@ use crate::settings_ui::{
 };
 use gpui::{prelude::*, *};
 
-/// Saves an OSD setting and flashes the OSD so the change is visible at once.
-pub(crate) fn update_and_preview(
+fn update_osd(
     app: &mut SettingsApp,
     cx: &mut Context<SettingsApp>,
     update: impl FnOnce(&mut crate::VolumeOsdConfig),
 ) {
     app.update_config(cx, |config| update(&mut config.volume.osd));
-    crate::request_volume_osd_preview();
 }
 
 pub(crate) fn render(
@@ -30,7 +28,7 @@ pub(crate) fn render(
         window,
         cx,
         |app, checked, _, cx| {
-            update_and_preview(app, cx, |osd| osd.enabled = checked);
+            update_osd(app, cx, |osd| osd.enabled = checked);
         },
     );
     let visibility = controls::select(
@@ -50,7 +48,7 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| {
             let visibility = visibility_from_key(value.as_ref());
-            update_and_preview(app, cx, |osd| osd.visibility = visibility);
+            update_osd(app, cx, |osd| osd.visibility = visibility);
         },
     );
     let duration_ms = osd.duration_ms.clamp(500, 5_000);
@@ -69,7 +67,7 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| {
             let ms = (value / 100.).round() as u32 * 100;
-            update_and_preview(app, cx, |osd| osd.duration_ms = ms.clamp(500, 5_000));
+            update_osd(app, cx, |osd| osd.duration_ms = ms.clamp(500, 5_000));
         },
     );
     let on_device = controls::toggle(
@@ -100,7 +98,7 @@ pub(crate) fn render(
         window,
         cx,
         |app, checked, _, cx| {
-            update_and_preview(app, cx, |osd| osd.fade_on_hover = checked);
+            update_osd(app, cx, |osd| osd.fade_on_hover = checked);
         },
     );
 
@@ -125,7 +123,7 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| {
             let display = value.to_string();
-            update_and_preview(app, cx, |osd| osd.display = display);
+            update_osd(app, cx, |osd| osd.display = display);
         },
     );
     let horizontal = percent_slider(
@@ -136,7 +134,7 @@ pub(crate) fn render(
         window,
         cx,
         |app, value, _, cx| {
-            update_and_preview(app, cx, |osd| osd.position_x = value as f32);
+            update_osd(app, cx, |osd| osd.position_x = value as f32);
         },
     );
     let vertical = percent_slider(
@@ -147,7 +145,7 @@ pub(crate) fn render(
         window,
         cx,
         |app, value, _, cx| {
-            update_and_preview(app, cx, |osd| osd.position_y = value as f32);
+            update_osd(app, cx, |osd| osd.position_y = value as f32);
         },
     );
 
@@ -255,7 +253,7 @@ fn osd_slider(
         cx,
         move |app, value, _, cx| {
             let write = write.clone();
-            update_and_preview(app, cx, move |osd| write(osd, value));
+            update_osd(app, cx, move |osd| write(osd, value));
         },
     )
 }

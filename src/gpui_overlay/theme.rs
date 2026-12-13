@@ -29,7 +29,7 @@ pub(crate) const THEMES: &[(&str, &str)] = &[
 
 /// Seeds for the editor. Missing overrides keep the native theme, including
 /// the current Windows accent and the distinct mic and volume defaults.
-pub(crate) fn color_seeds(theme: &str, volume: bool, system: System) -> Option<[u32; 2]> {
+pub(super) fn color_seeds(theme: &str, volume: bool, system: System) -> Option<[u32; 2]> {
     Some(match theme {
         DEFAULT_THEME | "Opal" => {
             let style = signature_style(theme);
@@ -45,7 +45,10 @@ pub(crate) fn color_seeds(theme: &str, volume: bool, system: System) -> Option<[
                 0xffffff
             },
         ],
-        "MaterialYou" => [system.accent(), 0xb3261e],
+        "MaterialYou" => [
+            material_palette(system, false, None).2,
+            material_palette(system, true, None).2,
+        ],
         "Neon" => [0x19f0ff, 0xff2e88],
         "Brutalism" => [0xc6ff3d, 0xff5a5f],
         "Terminal" => [0x7cf7b4, 0xffbd69],
@@ -64,26 +67,21 @@ pub(crate) fn color_seeds(theme: &str, volume: bool, system: System) -> Option<[
     })
 }
 
-/// Keep custom ink visible on a fixed surface, preserving the selected hue.
+/// User-selected RGB is the final accent, including black and white.
 pub(super) fn custom_ink(theme: &str, system: System, seed: Option<u32>) -> Option<u32> {
     let color = seed? & 0xffffff;
     color_seeds(theme, false, system)?;
-    if matches!(theme, "MaterialYou" | "Airline") {
-        return Some(color);
-    }
-    let light = matches!(theme, "Opal" | "Paper") || (theme == "Windows" && system.light);
-    // HSL lightness alone treats pure blue and yellow as equally bright.
-    let channel = |shift: u32| ((color >> shift) & 255) as f32;
-    let brightness = 0.299 * channel(16) + 0.587 * channel(8) + 0.114 * channel(0);
-    let (target, factor) = if light && brightness > 122. {
-        (0., 122. / brightness)
-    } else if !light && brightness < 145. {
-        (255., 110. / (255. - brightness))
-    } else {
-        return Some(color);
+    Some(color)
+}
+
+/// Choose the contrasting glyph without modifying its background.
+pub(super) fn on_accent(color: u32) -> u32 {
+    let linear = |shift: u32| {
+        let c = ((color >> shift) & 255) as f32 / 255.;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     };
-    let tint = |shift| (target + (channel(shift) - target) * factor).round() as u32;
-    Some(tint(16) << 16 | tint(8) << 8 | tint(0))
+    let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+    if luminance > 0.179 { 0x000000 } else { 0xffffff }
 }
 
 /// Applied on each explicit theme selection; later icon edits remain independent.
@@ -239,6 +237,7 @@ impl Look {
         };
         if let Some(ink) = custom {
             match settings.theme.as_str() {
+                "MaterialYou" if settings.variant == "Text" => look.foreground = ink,
                 "MaterialYou" | "Brutalism" | "Terminal" | "Neon" => {}
                 _ => {
                     look.icon = ink;
@@ -399,22 +398,19 @@ fn windows(state: &Snapshot, system: System) -> Look {
     }
 }
 
-/// Material 3 tonal palette seeded by the Windows accent (the wallpaper color
-/// when Windows picks it automatically), just like dynamic color on Android.
+/// Only derive the surrounding tones when the user picked the badge color.
 pub(super) fn material_palette(system: System, muted: bool, custom: Option<u32>) -> (u32, u32, u32, u32) {
     let (hue, saturation, _) = hsl(custom.unwrap_or_else(|| system.accent()));
-    let tone = |s: f32, l: f32| {
-        from_hsl(
-            hue,
-            s.min(if custom.is_some() {
-                saturation
-            } else {
-                saturation.max(0.18)
-            }),
-            l,
-        )
-    };
-    match (system.light, muted && custom.is_none()) {
+    if let Some(color) = custom {
+        let (surface, foreground) = if system.light {
+            (from_hsl(hue, saturation.min(0.40), 0.95), from_hsl(hue, saturation.min(0.10), 0.12))
+        } else {
+            (from_hsl(hue, saturation.min(0.12), 0.13), from_hsl(hue, saturation.min(0.10), 0.90))
+        };
+        return (surface, foreground, color, on_accent(color));
+    }
+    let tone = |s: f32, l: f32| from_hsl(hue, s.min(saturation.max(0.18)), l);
+    match (system.light, muted) {
         (false, false) => (
             tone(0.12, 0.13),
             tone(0.10, 0.90),
@@ -576,6 +572,7 @@ fn neon(state: &Snapshot, custom: Option<u32>) -> Look {
 /// Raw slab: flat signal color, thick black rule, hard offset shadow.
 fn brutalism(state: &Snapshot, custom: Option<u32>) -> Look {
     let slab = custom.unwrap_or(if state.muted { 0xff5a5f } else { 0xc6ff3d });
+    let ink = on_accent(slab);
     Look {
         detail: Detail::None,
         height: 50.,
@@ -589,11 +586,11 @@ fn brutalism(state: &Snapshot, custom: Option<u32>) -> Look {
         icon_box: Some(IconBox {
             size: 34.,
             radius: Some(0.),
-            fill: color_alpha(0x000000, 1.),
+            fill: color_alpha(ink, 1.),
             border: None,
         }),
         surface: color_alpha(slab, 1.),
-        foreground: 0x000000,
+        foreground: ink,
         border: Some((color_alpha(0x000000, 1.), 3.)),
         sheen: 0.,
         glow: 0.,
@@ -843,4 +840,29 @@ pub(super) fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
     };
     let channel = |v: f32| ((v + m).clamp(0., 1.) * 255.).round() as u32;
     channel(r) << 16 | channel(g) << 8 | channel(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{System, THEMES, color_seeds, custom_ink, material_palette};
+
+    #[test]
+    fn picker_rgb_is_preserved_in_both_states() {
+        for light in [false, true] {
+            let system = System { accent: (245, 120, 15), light };
+            for color in [0xff0000, 0x0000ff, 0x000000, 0xffffff, 0x595959] {
+                for &(id, _) in THEMES {
+                    let expected = color_seeds(id, false, system).map(|_| color);
+                    assert_eq!(custom_ink(id, system, Some(color)), expected, "{id}");
+                }
+                for muted in [false, true] {
+                    let (_, _, badge, glyph) = material_palette(system, muted, Some(color));
+                    assert_eq!(badge, color);
+                    assert_ne!(glyph, badge);
+                    let defaults = color_seeds("MaterialYou", false, system).unwrap();
+                    assert_eq!(defaults[muted as usize], material_palette(system, muted, None).2);
+                }
+            }
+        }
+    }
 }

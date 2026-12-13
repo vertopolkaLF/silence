@@ -572,6 +572,8 @@ impl VolumeView {
 
     fn apply_style(&mut self, style: VolumeOsdStyle, cx: &mut Context<Self>) {
         let now = Instant::now();
+        let timing_changed = self.style.duration_ms != style.duration_ms
+            || self.style.while_muted != style.while_muted;
         self.system = System::load();
         self.caption_dirty = true;
         self.media_dirty = true;
@@ -583,8 +585,7 @@ impl VolumeView {
         if !self.style.enabled {
             self.hide_wait = None;
             self.begin_exit(now);
-        } else if self.want_visible {
-            self.begin_enter(now);
+        } else if self.want_visible && timing_changed {
             self.arm_hide(cx, now);
         }
         cx.notify();
@@ -2752,7 +2753,7 @@ fn material_you(chrome: &mut VolumeChrome, system: System, muted: bool, custom: 
     chrome.surface = color_alpha(surface, 0.98);
     chrome.foreground = foreground;
     chrome.track = color_alpha(foreground, 0.16);
-    chrome.fill = color_alpha(if muted && custom.is_none() { container } else { on_container }, 1.0);
+    chrome.fill = color_alpha(if muted || custom.is_some() { container } else { on_container }, 1.0);
     chrome.border = None;
     chrome.shadow = Shadow::Drop(color_alpha(0x000000, 0.28), 2.0, 8.0);
     chrome.gutter = 16.0;
@@ -2761,7 +2762,7 @@ fn material_you(chrome: &mut VolumeChrome, system: System, muted: bool, custom: 
     chrome.text_size = 15.0;
     chrome.bar_width = 72.0;
     chrome.bar_height = 5.0;
-    chrome.ink = on_container;
+    chrome.ink = custom.unwrap_or(on_container);
 }
 
 fn cute(chrome: &mut VolumeChrome, muted: bool) {
@@ -2862,6 +2863,7 @@ fn neon(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
 
 fn brutalism(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
     let slab = custom.unwrap_or(if muted { 0xff5a5f } else { 0xc6ff3d });
+    let ink = super::theme::on_accent(slab);
     chrome.entrance = Entrance::Slide;
     chrome.height = 50.0;
     chrome.radius = 0.0;
@@ -2871,13 +2873,13 @@ fn brutalism(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
     chrome.icon_box = Some(IconBox {
         size: 30.0,
         radius: Some(0.0),
-        fill: color_alpha(0x000000, 1.0),
+        fill: color_alpha(ink, 1.0),
         border: None,
     });
     chrome.surface = color_alpha(slab, 1.0);
-    chrome.foreground = 0x000000;
-    chrome.track = color_alpha(0x000000, 0.28);
-    chrome.fill = color_alpha(0x000000, 1.0);
+    chrome.foreground = ink;
+    chrome.track = color_alpha(ink, 0.28);
+    chrome.fill = color_alpha(ink, 1.0);
     chrome.border = Some((color_alpha(0x000000, 1.0), 3.0));
     chrome.shadow = Shadow::Hard(color_alpha(0x000000, 1.0), 5.0, 5.0);
     chrome.gutter = 8.0;
@@ -2887,7 +2889,7 @@ fn brutalism(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
     chrome.bar_width = 70.0;
     chrome.bar_height = 6.0;
     chrome.bar_radius = Some(0.0);
-    chrome.ink = 0x000000;
+    chrome.ink = ink;
 }
 
 fn terminal(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
@@ -3153,7 +3155,14 @@ mod tests {
                 for muted in [false, true] {
                     let base = chrome_for(id, system, muted, &VolumeOsdStyle::default());
                     let custom = chrome_for(id, system, muted, &style);
-                    assert_eq!(base.icon_color != custom.icon_color, editable, "{id} {muted}");
+                    let picked = style.colors[muted as usize].unwrap();
+                    if id == "MaterialYou" {
+                        assert_eq!(custom.icon_box.as_ref().unwrap().fill, rgb(picked));
+                        assert_eq!(custom.fill, rgb(picked));
+                    } else {
+                        let expected = if editable { picked } else { base.icon_color };
+                        assert_eq!(custom.icon_color, expected, "{id} {muted}");
+                    }
                     assert_eq!((base.height, base.radius), (custom.height, custom.radius));
                 }
             }

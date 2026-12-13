@@ -646,14 +646,6 @@ unsafe extern "system" fn main_wnd_proc(
             handle_volume_tray_message(hwnd, lparam.0 as u32);
             LRESULT(0)
         }
-        WM_VOLUME_OSD_PREVIEW => {
-            if wparam.0 == 1 {
-                preview_music_osd();
-            } else {
-                preview_volume_osd();
-            }
-            LRESULT(0)
-        }
         WM_VOLUME_OSD_POSITIONING => {
             set_volume_osd_positioning(wparam.0 != 0);
             LRESULT(0)

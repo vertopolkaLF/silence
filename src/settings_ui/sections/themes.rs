@@ -9,6 +9,8 @@ use crate::settings_ui::{
     style::{self, BLOCK_GAP},
 };
 use super::form;
+
+mod picker;
 use gpui::{prelude::*, *};
 
 /// Which overlay the gallery dresses.
@@ -23,6 +25,7 @@ pub(crate) enum Target {
 pub(crate) struct State {
     pub target: Target,
     editing_color: Option<(Target, bool)>,
+    picker: Option<picker::Hsv>,
 }
 
 const COLUMNS: usize = 2;
@@ -87,6 +90,7 @@ pub(crate) fn theme_link(
         cx,
         move |app, _, _, cx| {
             app.sections.themes.target = target;
+            app.sections.themes.picker = None;
             app.sections.themes.editing_color = None;
             app.open_select = None;
             app.nav.select(SettingsTab::Themes);
@@ -247,9 +251,7 @@ pub(crate) fn display_preview(
     let x = (x / 100.).clamp(0., 1.);
     let y = (y / 100.).clamp(0., 1.);
     let width = (window.viewport_size().width.as_f32() - 240. - 76. - 10.).min(720.);
-    let seeds = crate::gpui_overlay::theme::color_seeds(
-        theme, target == Target::Volume, crate::gpui_overlay::preview::system(),
-    );
+    let seeds = crate::gpui_overlay::preview::color_seeds(theme, target == Target::Volume);
     let editing = app.sections.themes.editing_color
         .filter(|(owner, _)| *owner == target && seeds.is_some())
         .map(|(_, muted)| muted);
@@ -314,6 +316,9 @@ fn set_color(
     value: Option<u32>,
     cx: &mut Context<SettingsApp>,
 ) {
+    if app.sections.themes.picker.is_some() && value.is_none() {
+        app.sections.themes.picker = None;
+    }
     app.update_config(cx, |config| {
         let (theme, colors) = match target {
             Target::Microphone => (&config.overlay.theme, &mut config.overlay.theme_colors),
@@ -325,9 +330,6 @@ fn set_color(
             colors.remove(theme);
         }
     });
-    if target == Target::Volume {
-        crate::request_volume_osd_preview();
-    }
 }
 
 fn color_controls(
@@ -339,7 +341,7 @@ fn color_controls(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Div {
-    use controls::{ButtonKind, RangeOptions};
+    use controls::ButtonKind;
     let config = &app.snapshot.config;
     let saved = match target {
         Target::Microphone => config.overlay.theme_colors.get(theme),
@@ -369,6 +371,7 @@ fn color_controls(
             window,
             cx,
             move |app, _, _, cx| {
+                app.sections.themes.picker = None;
                 app.sections.themes.editing_color = (!active).then_some((target, muted));
                 cx.notify();
             },
@@ -385,67 +388,84 @@ fn color_controls(
     }
 
     let muted = editing.unwrap_or(false);
-    let color = colors[muted as usize] & 0xffffff;
+    let selected = saved[muted as usize];
     let reset = controls::button(
         "theme-color-reset",
         ButtonKind::Tonal,
         None,
         Some("Reset".into()),
-        saved[muted as usize].is_none(),
+        selected.is_none(),
         window,
         cx,
         move |app, _, _, cx| set_color(app, target, muted, None, cx),
     );
-    let mut palette = div().flex().items_center().gap(px(5.));
-    for (index, seed) in [
+    let mut palette = div().flex().items_center().gap(px(2.)).pt(px(12.));
+    let samples = [
         0xff5268, 0xff934d, 0xffd45c, 0xb0ed60, 0x49d69e, 0x19def5, 0x598aff, 0xa87aff, 0xff61c1, 0xffffff,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        palette = palette.child(
-            div()
-                .id(("color-sample", index))
-                .size(px(22.))
-                .rounded_full()
-                .bg(rgb(seed))
-                .border_1()
-                .border_color(gpui::rgba(0x88888855))
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.75))
-                .on_click(cx.listener(move |app, _, _, cx| set_color(app, target, muted, Some(seed), cx))),
-        );
+    ];
+    let focus_color = style::palette(cx).focus.hsla();
+    for (index, seed) in samples.into_iter().enumerate() {
+        let id = ElementId::from(("color-sample", index));
+        let focus = window
+            .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let swatch = div()
+            .id(id)
+            .track_focus(&focus)
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, focus_color))
+            .size(px(29.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.8))
+            .child(
+                div()
+                    .size(px(24.))
+                    .rounded_full()
+                    .bg(rgb(seed))
+                    .border_1()
+                    .border_color(gpui::rgba(0x88888855))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected == Some(seed), |d| {
+                        d.child(svg().path(icon("check-mark")).size(px(15.)).text_color(rgb(0x19151e)))
+                    }),
+            )
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    set_color(app, target, muted, Some(seed), cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(cx.listener(move |app, _, _, cx| set_color(app, target, muted, Some(seed), cx)));
+        palette = palette.child(swatch);
     }
-    let mut editor = div().flex().flex_col().pt(px(14.)).child(
-        palette
-            .child(div().flex_1())
-            .child(style::desc(format!("#{color:06X}"), cx))
-            .child(reset),
+    let color = colors[muted as usize];
+    let custom = editing.and(app.sections.themes.picker);
+    let toggle = controls::button(
+        "theme-color-custom",
+        if custom.is_some() { ButtonKind::Primary } else { ButtonKind::Tonal },
+        Some("pallete-2-linear"),
+        Some("Custom".into()),
+        false,
+        window,
+        cx,
+        move |app, _, _, cx| {
+            app.sections.themes.picker = custom.is_none().then(|| picker::Hsv::from_rgb(color));
+            cx.notify();
+        },
     );
-    for (id, label, shift) in [
-        ("theme-red", "Red", 16),
-        ("theme-green", "Green", 8),
-        ("theme-blue", "Blue", 0),
-    ] {
-        let channel = (color >> shift) & 255u32;
-        editor = editor.child(controls::range_row(
-            id,
-            f64::from(channel),
-            RangeOptions {
-                min: 0.,
-                max: 255.,
-                step: 1.,
-                label: label.into(),
-                value_label: channel.to_string().into(),
-                icon: None,
-            },
-            window,
-            cx,
-            move |app, value, _, cx| {
-                let next = (color & !(255u32 << shift)) | ((value as u32) << shift);
-                set_color(app, target, muted, Some(next), cx);
-            },
-        ));
+    let mut editor = div().flex().flex_col().child(
+        palette.child(div().flex_1()).child(toggle).child(div().w(px(6.))).child(reset),
+    );
+    if let Some(hsv) = custom {
+        let hsv = if hsv.rgb() == color { hsv } else { picker::Hsv::from_rgb(color) };
+        editor = editor.child(picker::render(target, muted, hsv, window, cx));
     }
     form::row_box().child(row).child(form::collapse(
         if target == Target::Volume {
@@ -537,8 +557,8 @@ fn tile(
                 config.overlay.theme = id.to_string();
             }
         }),
-        Target::Volume => super::volume::osd::update_and_preview(app, cx, |osd| {
-            osd.theme = id.to_string();
+        Target::Volume => app.update_config(cx, |config| {
+            config.volume.osd.theme = id.to_string();
         }),
     };
     let apply = std::rc::Rc::new(apply);

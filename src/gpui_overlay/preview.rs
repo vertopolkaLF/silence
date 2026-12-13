@@ -19,9 +19,13 @@ pub(crate) struct Preview {
     pub height: f32,
 }
 
+pub(crate) fn color_seeds(id: &str, volume: bool) -> Option<[u32; 2]> {
+    theme::color_seeds(id, volume, system())
+}
+
 /// Windows accent and light/dark mode, re-read at most every two seconds:
 /// the gallery re-renders on every hover frame.
-pub(crate) fn system() -> System {
+pub(super) fn system() -> System {
     static CACHE: Mutex<Option<(Instant, System)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
     match *cache {

@@ -7,16 +7,6 @@ use crate::settings_ui::{
 };
 use gpui::{prelude::*, *};
 
-/// Saves a Music setting and shows the current track so the change is visible.
-fn update_and_preview(
-    app: &mut SettingsApp,
-    cx: &mut Context<SettingsApp>,
-    update: impl FnOnce(&mut crate::MusicConfig),
-) {
-    app.update_config(cx, |config| update(&mut config.volume.music));
-    crate::request_music_osd_preview();
-}
-
 fn switch(
     id: &'static str,
     value: bool,
@@ -35,14 +25,12 @@ pub(crate) fn render(
     cx: &mut Context<SettingsApp>,
 ) -> Vec<AnyElement> {
     let music = app.snapshot.config.volume.music.clone();
-    let enabled = controls::toggle(
+    let enabled = switch(
         "music-enabled",
         music.enabled,
         window,
         cx,
-        |app, checked, _, cx| {
-            update_and_preview(app, cx, |music| music.enabled = checked);
-        },
+        |music, checked| music.enabled = checked,
     );
     let play_pause = switch(
         "music-play-pause",
@@ -57,15 +45,12 @@ pub(crate) fn render(
     let up_next = switch("music-up-next", music.up_next, window, cx, |music, value| {
         music.up_next = value
     });
-    let on_volume = controls::toggle(
+    let on_volume = switch(
         "music-on-volume",
         music.on_volume_change,
         window,
         cx,
-        |app, checked, _, cx| {
-            app.update_config(cx, |config| config.volume.music.on_volume_change = checked);
-            crate::request_volume_osd_preview();
-        },
+        |music, checked| music.on_volume_change = checked,
     );
     let duration_ms = music.duration_ms.clamp(1_000, 10_000);
     let duration = controls::range_row(
@@ -83,7 +68,7 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| {
             let ms = (value / 500.).round() as u32 * 500;
-            update_and_preview(app, cx, |music| music.duration_ms = ms.clamp(1_000, 10_000));
+            app.update_config(cx, |config| config.volume.music.duration_ms = ms.clamp(1_000, 10_000));
         },
     );
     let master = form::master_switch(

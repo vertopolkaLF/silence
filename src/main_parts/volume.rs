@@ -722,7 +722,6 @@ pub(crate) fn save_moved_volume_osd() {
     }
 }
 
-/// Settings changed something about the OSD: show it now with the current level.
 /// The music widget, from the media session watcher's thread. Each kind of
 /// event has its own switch on the Music page.
 pub(crate) fn show_music_osd(
@@ -759,28 +758,6 @@ fn music_osd_style(config: &VolumeConfig) -> volume_osd::VolumeOsdStyle {
     style
 }
 
-/// Settings changed something on the Music page: show the current track.
-pub(crate) fn preview_music_osd() {
-    let style = {
-        let app = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !app.modules.volume || !app.volume.music.enabled {
-            return;
-        }
-        music_osd_style(&app.volume)
-    };
-    let Some((track, playing)) = media_session::latest() else {
-        return;
-    };
-    let action = if playing {
-        volume_osd::MediaAction::Play
-    } else {
-        volume_osd::MediaAction::Pause
-    };
-    if volume_osd::volume_osd_init().is_ok() {
-        volume_osd::volume_osd_show(volume_osd::VolumeOsdContent::Media { track, action }, &style);
-    }
-}
-
 pub(crate) fn preview_volume_osd() {
     let state = output_volume_state();
     if state.device_id.is_empty() {
@@ -794,7 +771,7 @@ pub(crate) fn preview_volume_osd() {
 
 /// Called after a config reload so a visible OSD restyles, hides or (in
 /// "while muted" mode) appears without waiting for the next volume change.
-pub(crate) fn apply_volume_osd_config(config: &Config) {
+pub(crate) fn apply_volume_osd_config(config: &Config, was_pinned: bool) {
     let style = volume_osd_style(&config.volume);
     if config.modules.volume {
         // Turning the module on warms the OSD and popup like a fresh start.
@@ -808,8 +785,12 @@ pub(crate) fn apply_volume_osd_config(config: &Config) {
         return;
     }
     volume_osd::volume_osd_apply_style(&style);
+    // Only entering "while muted" should summon a hidden OSD.
+    if was_pinned || !style.while_muted {
+        return;
+    }
     let state = output_volume_state();
-    if style.while_muted && state.muted && !state.device_id.is_empty() {
+    if state.muted && !state.device_id.is_empty() {
         show_volume_osd(volume_osd::VolumeOsdContent::Level {
             percent: output_percent(&state),
             muted: true,
