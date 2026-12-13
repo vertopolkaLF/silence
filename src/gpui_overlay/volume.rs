@@ -19,7 +19,7 @@ use super::{
     backdrop::{glass_luminosity, glass_tint},
     details, fonts,
     motion::Motion,
-    theme::{Detail, IconBox, Look, Shadow, System, color_alpha, from_hsl, hsl},
+    theme::{Detail, IconBox, Look, Shadow, System, color_alpha},
 };
 use crate::volume_osd::{Command, DeviceKind, MediaAction, VolumeOsdContent, VolumeOsdStyle};
 use anyhow::Result;
@@ -723,7 +723,7 @@ impl VolumeView {
 
     fn sync_chrome(&mut self, now: Instant) {
         let theme = normalize_theme(&self.style.theme).to_string();
-        let muted_bit = self.content.is_muted() && mute_sensitive(&theme);
+        let muted_bit = self.content.is_muted() && (theme != "Windows" || self.style.colors != [None; 2]);
         let lock = match (&self.content, theme.as_str()) {
             (VolumeOsdContent::LockKey { on, .. }, super::theme::DEFAULT_THEME | "Opal") => Some(*on),
             _ => None,
@@ -2108,7 +2108,7 @@ fn media_art(
             .max(card_radius.min(4.0 * scale))
             .min(cover / 2.0)
     };
-    // Heavy theme borders (Brutalism, Cute, Arcade, Neon) frame the art the
+    // Heavy theme borders (Brutalism, Cute, Neon) frame the art the
     // same way; the rest get a hairline so dark art keeps its edge.
     let (edge, edge_width) = match chrome.border {
         _ if chrome.meter == Meter::Dial => (chrome.fill, 2.0 * scale),
@@ -2567,10 +2567,7 @@ pub(crate) fn normalize_theme(theme: &str) -> &'static str {
         "terminal" => "Terminal",
         "blueprint" => "Blueprint",
         "cassette" => "Cassette",
-        "arcade" => "Arcade",
         "paper" => "Paper",
-        "frosted" => "Frosted",
-        "porcelain" => "Porcelain",
         "radar" => "Radar",
         "silk" => "Silk",
         "studio76" | "studio 76" => "Studio76",
@@ -2582,10 +2579,6 @@ pub(crate) fn normalize_theme(theme: &str) -> &'static str {
         "opal" => "Opal",
         _ => super::theme::DEFAULT_THEME,
     }
-}
-
-fn mute_sensitive(theme: &str) -> bool {
-    !matches!(theme, "Windows")
 }
 
 pub(super) fn icon_svg(id: &str) -> Option<&'static str> {
@@ -2636,6 +2629,7 @@ fn chrome_for_event(
     lock: Option<bool>,
 ) -> VolumeChrome {
     let theme = normalize_theme(theme);
+    let custom = super::theme::custom_ink(theme, system, style.colors[muted as usize]);
     let mut chrome = windows_chrome(system);
     if theme != "Windows" {
         // Other themes start from the previous neutral base, not the
@@ -2656,24 +2650,32 @@ fn chrome_for_event(
         chrome.track = color_alpha(0xffffff, 0.18);
     }
     match theme {
-        "MaterialYou" => material_you(&mut chrome, system, muted),
+        "MaterialYou" => material_you(&mut chrome, system, muted, custom),
         "Cute" => cute(&mut chrome, muted),
         "CuteSticker" => cute_sticker(&mut chrome, muted),
-        "Neon" => neon(&mut chrome, muted),
-        "Brutalism" => brutalism(&mut chrome, muted),
-        "Terminal" => terminal(&mut chrome, muted),
+        "Neon" => neon(&mut chrome, muted, custom),
+        "Brutalism" => brutalism(&mut chrome, muted, custom),
+        "Terminal" => terminal(&mut chrome, muted, custom),
         "Blueprint" => blueprint(&mut chrome, muted),
         "Cassette" => cassette(&mut chrome, muted),
-        "Arcade" => arcade(&mut chrome, muted),
         "Paper" => paper(&mut chrome, muted),
-        "Frosted" => frosted(&mut chrome, muted),
-        "Porcelain" => porcelain(&mut chrome, muted),
         "Radar" => radar(&mut chrome, muted),
         "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline" => {
             collection(&mut chrome, theme, muted)
         }
         super::theme::DEFAULT_THEME | "Opal" => signature(&mut chrome, theme, muted, lock),
         _ => {}
+    }
+    if let Some(ink) = custom
+        && lock.is_none()
+        && !matches!(theme, "Neon" | "Brutalism" | "Terminal" | "MaterialYou")
+    {
+        chrome.ink = ink;
+        chrome.icon_color = ink;
+        chrome.fill = color_alpha(ink, 1.);
+        if theme == "Airline" {
+            chrome.track = color_alpha(ink, 0.4);
+        }
     }
     if let Some(radius) = style.corner_radius
         && super::theme::supports_corner_radius(theme)
@@ -2732,15 +2734,9 @@ fn windows_chrome(system: System) -> VolumeChrome {
     }
 }
 
-fn material_you(chrome: &mut VolumeChrome, system: System, muted: bool) {
-    let (hue, saturation, _) = hsl(system.accent());
-    let tone = |s: f32, l: f32| from_hsl(hue, s.min(saturation.max(0.18)), l);
-    let (surface, foreground, container, on_container) = match (system.light, muted) {
-        (false, false) => (tone(0.12, 0.13), tone(0.10, 0.90), tone(0.45, 0.30), tone(0.80, 0.90)),
-        (false, true) => (tone(0.12, 0.13), tone(0.10, 0.90), 0x8c1d18, 0xf9dedc),
-        (true, false) => (tone(0.40, 0.95), tone(0.10, 0.12), tone(0.80, 0.88), tone(0.60, 0.18)),
-        (true, true) => (tone(0.40, 0.95), tone(0.10, 0.12), 0xf9dedc, 0x410e0b),
-    };
+fn material_you(chrome: &mut VolumeChrome, system: System, muted: bool, custom: Option<u32>) {
+    let (surface, foreground, container, on_container) =
+        super::theme::material_palette(system, muted, custom);
     chrome.entrance = Entrance::Fade;
     chrome.height = 56.0;
     chrome.radius = 28.0;
@@ -2756,7 +2752,7 @@ fn material_you(chrome: &mut VolumeChrome, system: System, muted: bool) {
     chrome.surface = color_alpha(surface, 0.98);
     chrome.foreground = foreground;
     chrome.track = color_alpha(foreground, 0.16);
-    chrome.fill = color_alpha(if muted { container } else { on_container }, 1.0);
+    chrome.fill = color_alpha(if muted && custom.is_none() { container } else { on_container }, 1.0);
     chrome.border = None;
     chrome.shadow = Shadow::Drop(color_alpha(0x000000, 0.28), 2.0, 8.0);
     chrome.gutter = 16.0;
@@ -2840,8 +2836,8 @@ fn cute_sticker(chrome: &mut VolumeChrome, muted: bool) {
     chrome.ink = ink;
 }
 
-fn neon(chrome: &mut VolumeChrome, muted: bool) {
-    let tube = if muted { 0xff2e88 } else { 0x19f0ff };
+fn neon(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
+    let tube = custom.unwrap_or(if muted { 0xff2e88 } else { 0x19f0ff });
     chrome.entrance = Entrance::Fade;
     chrome.detail = Detail::None;
     chrome.animates = true;
@@ -2864,8 +2860,8 @@ fn neon(chrome: &mut VolumeChrome, muted: bool) {
     chrome.ink = tube;
 }
 
-fn brutalism(chrome: &mut VolumeChrome, muted: bool) {
-    let slab = if muted { 0xff5a5f } else { 0xc6ff3d };
+fn brutalism(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
+    let slab = custom.unwrap_or(if muted { 0xff5a5f } else { 0xc6ff3d });
     chrome.entrance = Entrance::Slide;
     chrome.height = 50.0;
     chrome.radius = 0.0;
@@ -2894,8 +2890,8 @@ fn brutalism(chrome: &mut VolumeChrome, muted: bool) {
     chrome.ink = 0x000000;
 }
 
-fn terminal(chrome: &mut VolumeChrome, muted: bool) {
-    let signal = if muted { 0xffbd69 } else { 0x7cf7b4 };
+fn terminal(chrome: &mut VolumeChrome, muted: bool, custom: Option<u32>) {
+    let signal = custom.unwrap_or(if muted { 0xffbd69 } else { 0x7cf7b4 });
     instrument(chrome, 0x0d1914, signal, signal, Detail::Terminal, muted);
     chrome.height = 44.0;
     chrome.radius = 3.0;
@@ -2925,27 +2921,14 @@ fn blueprint(chrome: &mut VolumeChrome, muted: bool) {
 fn cassette(chrome: &mut VolumeChrome, muted: bool) {
     let signal = if muted { 0xa6463d } else { 0x2c726e };
     instrument(chrome, 0xe9dcc1, 0x39352e, signal, Detail::Cassette, muted);
-    chrome.height = 56.0;
+    chrome.height = 52.0;
     chrome.radius = 9.0;
     chrome.font = "Google Sans".into();
-    chrome.weight = 500;
+    chrome.weight = 600;
+    chrome.bar_width = 120.;
+    chrome.bar_height = 7.;
     chrome.border = Some((color_alpha(0x75664e, 0.8), 1.0));
-    chrome.track = color_alpha(0x75664e, 0.28);
-}
-
-fn arcade(chrome: &mut VolumeChrome, muted: bool) {
-    let signal = if muted { 0xff7fa9 } else { 0x8fe8ff };
-    instrument(chrome, 0x30204d, 0xffefab, signal, Detail::Arcade, muted);
-    chrome.entrance = Entrance::Slide;
-    chrome.height = 48.0;
-    chrome.radius = 0.0;
-    chrome.font = "Orbitron".into();
-    chrome.weight = 800;
-    chrome.text_size = 13.0;
-    chrome.border = Some((color_alpha(0xb997ed, 1.0), 2.0));
-    chrome.shadow = Shadow::Hard(color_alpha(0x170e2c, 1.0), 5.0, 5.0);
-    chrome.gutter = 8.0;
-    chrome.bar_radius = Some(0.0);
+    chrome.track = color_alpha(signal, 0.24);
 }
 
 fn paper(chrome: &mut VolumeChrome, muted: bool) {
@@ -2960,45 +2943,6 @@ fn paper(chrome: &mut VolumeChrome, muted: bool) {
     chrome.shadow = Shadow::Hard(color_alpha(0xd6d0be, 1.0), 2.0, 3.0);
     chrome.gutter = 6.0;
     chrome.track = color_alpha(0x6c91bc, 0.25);
-}
-
-fn frosted(chrome: &mut VolumeChrome, muted: bool) {
-    let signal = if muted { 0x9a476d } else { 0x245c8a };
-    instrument(chrome, 0xdcecf7, 0x253e58, signal, Detail::Frosted, muted);
-    chrome.height = 54.0;
-    chrome.radius = 16.0;
-    chrome.surface = color_alpha(0xdcecf7, 0.94);
-    chrome.sheen = 0.8;
-    chrome.icon_box = Some(IconBox {
-        size: 32.0,
-        radius: Some(10.0),
-        fill: color_alpha(0xffffff, 0.62),
-        border: Some((color_alpha(0xffffff, 0.9), 1.0)),
-    });
-    chrome.border = Some((color_alpha(0xffffff, 0.9), 1.0));
-    chrome.font = "Google Sans".into();
-    chrome.weight = 500;
-    chrome.shadow = Shadow::Drop(color_alpha(0x4b779d, 0.28), 4.0, 10.0);
-    chrome.gutter = 28.0;
-}
-
-fn porcelain(chrome: &mut VolumeChrome, muted: bool) {
-    let signal = if muted { 0x9d3b43 } else { 0x315cad };
-    instrument(chrome, 0xf5f6f9, 0x283d69, signal, Detail::Porcelain, muted);
-    chrome.height = 58.0;
-    chrome.radius = 29.0;
-    chrome.pad_x = 12.0;
-    chrome.icon_box = Some(IconBox {
-        size: 36.0,
-        radius: Some(18.0),
-        fill: color_alpha(0xe5eaf5, 1.0),
-        border: Some((color_alpha(0x8ca1c9, 0.6), 1.0)),
-    });
-    chrome.font = "Nunito".into();
-    chrome.weight = 800;
-    chrome.border = Some((color_alpha(0x8ca1c9, 0.7), 1.0));
-    chrome.shadow = Shadow::Drop(color_alpha(0x253c65, 0.20), 4.0, 8.0);
-    chrome.gutter = 24.0;
 }
 
 fn collection(c: &mut VolumeChrome, theme: &str, muted: bool) {
@@ -3195,6 +3139,29 @@ mod tests {
             assert!(on.meter == meter && off.meter == meter, "{theme}");
             assert_eq!((on.height, on.bar_width), (off.height, off.bar_width));
             assert!(!on.mica && on.bar_height < on.height);
+        }
+    }
+
+    #[test]
+    fn color_overrides_follow_state_and_leave_fixed_palettes_alone() {
+        for light in [false, true] {
+            let system = System { accent: (50, 100, 240), light };
+            let mut style = VolumeOsdStyle::default();
+            style.colors = [Some(0x44ff8a), Some(0xff5588)];
+            for &(id, _) in super::super::theme::THEMES {
+                let editable = super::super::theme::color_seeds(id, true, system).is_some();
+                for muted in [false, true] {
+                    let base = chrome_for(id, system, muted, &VolumeOsdStyle::default());
+                    let custom = chrome_for(id, system, muted, &style);
+                    assert_eq!(base.icon_color != custom.icon_color, editable, "{id} {muted}");
+                    assert_eq!((base.height, base.radius), (custom.height, custom.radius));
+                }
+            }
+            style.colors[1] = None;
+            let muted = chrome_for("Windows", system, true, &style);
+            assert_eq!(muted.icon_color, windows_chrome(system).icon_color);
+            assert_eq!(chrome_for("Neon", system, false, &style).icon_color, 0x44ff8a);
+            assert_eq!(chrome_for("Neon", system, true, &style).icon_color, 0xff2e88);
         }
     }
 

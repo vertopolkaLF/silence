@@ -21,7 +21,7 @@ pub(crate) struct Preview {
 
 /// Windows accent and light/dark mode, re-read at most every two seconds:
 /// the gallery re-renders on every hover frame.
-pub(super) fn system() -> System {
+pub(crate) fn system() -> System {
     static CACHE: Mutex<Option<(Instant, System)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
     match *cache {

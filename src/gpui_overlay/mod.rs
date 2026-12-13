@@ -205,8 +205,6 @@ fn run_surface(
                             view.detail_epoch = resumed.detail_epoch;
                         }
                         view.accept(initial.clone());
-                        view.runtime_theme = initial.settings.theme.clone();
-                        view.runtime_font = required_font(&Look::resolve(&initial, view.system));
                         view.loaded_fonts.clear();
                         view.recycle_requested = false;
                         view.needs_measure = true;
@@ -351,8 +349,6 @@ struct ResumeState {
 
 struct OverlayView {
     checkpoint: Arc<Mutex<Option<ResumeState>>>,
-    runtime_theme: String,
-    runtime_font: Option<SharedString>,
     loaded_fonts: Vec<SharedString>,
     recycle_requested: bool,
     surface_ready: bool,
@@ -384,8 +380,6 @@ impl OverlayView {
     fn new(state: Snapshot, window: &Window, checkpoint: Arc<Mutex<Option<ResumeState>>>) -> Self {
         Self {
             checkpoint,
-            runtime_theme: state.settings.theme.clone(),
-            runtime_font: required_font(&Look::resolve(&state, System::load())),
             loaded_fonts: Vec::new(),
             recycle_requested: false,
             surface_ready: false,
@@ -811,13 +805,9 @@ impl Render for OverlayView {
             if !sticker_active {
                 sticker::clear_cache();
             }
-            // DirectWrite has no font removal API in GPUI. Retire the whole platform
-            // after the crossfade, retaining geometry and animation clocks only.
-            if !self.recycle_requested
-                && ((!should_present && !self.state.settings.enabled)
-                    || self.runtime_theme != self.state.settings.theme
-                    || self.runtime_font != required_font(&look))
-            {
+            // Only retire the GPUI surface once the overlay is disabled and hidden;
+            // recycling on theme/font changes destroys the live window and blinks.
+            if !self.recycle_requested && !should_present && !self.state.settings.enabled {
                 self.recycle_requested = true;
                 cx.defer_in(window, |view, window, cx| {
                     *view.checkpoint.lock().unwrap() = Some(ResumeState {

@@ -181,6 +181,9 @@ fn build(
             let Some(value) = pointer_value(x, bounds, &options) else {
                 return;
             };
+            if state.read(cx).value == value {
+                return;
+            }
             state.update(cx, |state, cx| {
                 state.value = value;
                 cx.notify();
@@ -287,11 +290,13 @@ fn build(
                 _ => return,
             };
             let value = snap(next, &key_options);
-            key_state.update(cx, |s, cx| {
-                s.value = value;
-                cx.notify();
-            });
-            key_callback(app, value, window, cx);
+            if value != current {
+                key_state.update(cx, |s, cx| {
+                    s.value = value;
+                    cx.notify();
+                });
+                key_callback(app, value, window, cx);
+            }
             window.prevent_default();
             cx.stop_propagation();
         }))
@@ -312,6 +317,7 @@ fn build(
                 });
                 if let Some(value) =
                     pointer_value(event.position.x, down_state.read(cx).bounds, &down_options)
+                    && down_state.read(cx).value != value
                 {
                     down_state.update(cx, |state, cx| {
                         state.value = value;
@@ -335,8 +341,9 @@ fn build(
                 if delta == px(0.) {
                     return;
                 }
+                let current = wheel_state.read(cx).value;
                 let value = snap(
-                    wheel_state.read(cx).value
+                    current
                         + if delta > px(0.) {
                             wheel_options.step
                         } else {
@@ -344,11 +351,13 @@ fn build(
                         },
                     &wheel_options,
                 );
-                wheel_state.update(cx, |s, cx| {
-                    s.value = value;
-                    cx.notify();
-                });
-                callback(app, value, window, cx);
+                if value != current {
+                    wheel_state.update(cx, |s, cx| {
+                        s.value = value;
+                        cx.notify();
+                    });
+                    callback(app, value, window, cx);
+                }
                 cx.stop_propagation();
             }),
         )

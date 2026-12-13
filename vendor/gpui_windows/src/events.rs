@@ -135,10 +135,19 @@ impl WindowsWindowInner {
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
             }
-            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
-            WM_XBUTTONDOWN => {
+            // Treat client double clicks as mouse-down events too: `native_overlay`
+            // adds `CS_DBLCLKS` to the shared window class, so rapid clicks on any
+            // GPUI window arrive as `WM_*BUTTONDBLCLK` instead of `WM_*BUTTONDOWN`.
+            WM_LBUTTONDBLCLK | WM_LBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Left, lparam)
+            }
+            WM_RBUTTONDBLCLK | WM_RBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Right, lparam)
+            }
+            WM_MBUTTONDBLCLK | WM_MBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam)
+            }
+            WM_XBUTTONDBLCLK | WM_XBUTTONDOWN => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
             }
             WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),

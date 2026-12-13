@@ -1214,6 +1214,9 @@ pub struct OverlayConfig {
     /// Per-theme overrides; absent entries retain the theme's original geometry.
     #[serde(default)]
     pub corner_radii: std::collections::BTreeMap<String, u8>,
+    /// Optional RGB overrides per theme, in normal and muted order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_colors: std::collections::BTreeMap<String, [Option<u32>; 2]>,
     /// Turns see-through while the pointer is over it (pass-through mode only).
     #[serde(default = "default_true")]
     pub fade_on_hover: bool,
@@ -1280,6 +1283,7 @@ impl Default for OverlayConfig {
             variant: default_overlay_variant(),
             icon_pair: crate::overlay_icons::default_overlay_icon_pair(),
             corner_radii: std::collections::BTreeMap::new(),
+            theme_colors: Default::default(),
             fade_on_hover: true,
             behaviour: default_overlay_behaviour(),
             single_click: default_overlay_single_click(),
@@ -1849,6 +1853,9 @@ pub struct VolumeOsdConfig {
     /// Per-theme corner radius overrides, like `OverlayConfig::corner_radii`.
     #[serde(default)]
     pub corner_radii: std::collections::BTreeMap<String, u8>,
+    /// Optional RGB overrides per theme, in normal and muted order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_colors: std::collections::BTreeMap<String, [Option<u32>; 2]>,
     /// Turns see-through while the pointer is over it.
     #[serde(default = "default_true")]
     pub fade_on_hover: bool,
@@ -1872,6 +1879,7 @@ impl Default for VolumeOsdConfig {
             show_on_lock_keys: true,
             scale: default_volume_osd_scale(),
             corner_radii: Default::default(),
+            theme_colors: Default::default(),
             fade_on_hover: true,
         }
     }

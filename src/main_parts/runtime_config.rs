@@ -989,7 +989,17 @@ mod overlay_theme_tests {
         let mut volume = VolumeConfig::default();
         assert_eq!(mic.theme, "silence!");
         assert_eq!(volume.osd.theme, "silence!");
-        for (saved, expected) in [("Custom", "silence!"), ("Opal", "Opal"), ("Windows", "Windows")] {
+        for (saved, expected) in [
+            ("Custom", "silence!"),
+            ("Frosted", "silence!"),
+            ("Porcelain", "silence!"),
+            ("Arcade", "silence!"),
+            ("Opal", "Opal"),
+            ("Windows", "Windows"),
+            ("Radar", "Radar"),
+            ("Blueprint", "Blueprint"),
+            ("Paper", "Paper"),
+        ] {
             mic.theme = saved.into();
             volume.osd.theme = saved.into();
             normalize_overlay_config(&mut mic);

@@ -107,45 +107,16 @@ pub(super) fn render(
             }
         }
         Detail::Cassette => {
-            for x in [5., w - 9.] {
-                for y in [5., h - 9.] {
-                    layer = layer.child(ring(x, y, 4., 0x75664e, 0.65));
-                }
+            // A single three-colour tape label follows the lower corners.
+            for (index, color) in [0xbd5745, 0xdf993c, 0x38817c].into_iter().enumerate() {
+                layer = layer.child(line(index as f32 * w / 3., h - 5., w / 3., 5., color, 1.));
             }
-            layer = layer
-                .child(line(14., 8., w - 28., 3., ink, 0.7))
-                .child(line(14., h - 10., w - 28., 1., 0x75664e, 0.4));
-        }
-        Detail::Arcade => {
-            // Alternating square pixels form the cabinet's lower trim.
-            for x in (6..w.max(6.) as usize - 4).step_by(8) {
-                layer = layer.child(line(x as f32, h - 5., 4., 3., ink, 0.65));
-            }
-            layer = layer.child(line(5., 4., w - 10., 2., 0xffefab, 0.45));
         }
         Detail::Paper => {
             for y in [h / 2. - 12., h / 2. + 12.] {
                 layer = layer.child(line(0., y, w, 1., 0x6c91bc, 0.17));
             }
             layer = layer.child(line(10., 0., 1., h, 0xc75b68, 0.45));
-        }
-        Detail::Frosted => {
-            layer = layer
-                .child(line(18., 3., w - 36., 1., 0xffffff, 0.9))
-                .child(line(22., h - 4., w - 44., 1., 0x7299b8, 0.22));
-        }
-        Detail::Porcelain => {
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(px(4. * scale))
-                    .top(px(4. * scale))
-                    .w(px((width - 8. * scale).max(0.)))
-                    .h(px((height - 8. * scale).max(0.)))
-                    .rounded(px((look.radius - 4.).max(0.) * scale))
-                    .border_1()
-                    .border_color(color_alpha(0x8ca1c9, 0.3)),
-            );
         }
         Detail::Radar => {
             let center_x = if look.has_icon && look.has_text {

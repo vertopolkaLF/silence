@@ -935,6 +935,9 @@ impl PopupView {
             && row.app.endpoint_id == self.state.device_id
         {
             row.app.muted = !row.app.muted;
+            // Drop any in-flight poll that read the previous mute state.
+            self.next_apps_refresh += 1;
+            self.applied_apps_refresh = self.next_apps_refresh;
             volume_sessions::set_app_mute(&row.app.endpoint_id, key, row.app.muted);
             cx.notify();
         }

@@ -22,6 +22,7 @@ pub(crate) enum Target {
 #[derive(Default)]
 pub(crate) struct State {
     pub target: Target,
+    editing_color: Option<(Target, bool)>,
 }
 
 const COLUMNS: usize = 2;
@@ -45,11 +46,8 @@ pub(crate) fn theme_meta(id: &str) -> (&'static str, &'static str) {
         "Brutalism" => ("box-linear", "Flat slab, hard shadow"),
         "Terminal" => ("monitor-linear", "Upward scan lines, blinking underscore"),
         "Blueprint" => ("tuning-2-linear", "Drafting grid, precise square frame"),
-        "Cassette" => ("box-linear", "Tape label, bare mic, vintage cream"),
-        "Arcade" => ("bolt-linear", "Pixel edge, violet cabinet, hard shadow"),
+        "Cassette" => ("box-linear", "Cream tape label with a three-color stripe"),
         "Paper" => ("box-linear", "Ruled note, red margin, ink lettering"),
-        "Frosted" => ("sun-2-linear", "Icy translucent surface, glass highlights"),
-        "Porcelain" => ("pallete-2-linear", "Blue ceramic medallion, double rim"),
         "Radar" => ("monitor-linear", "Instrument panel, pulsing signal rings"),
         "Silk" => ("magic-stick-3-bold", "Soft glass and a voice waveform"),
         "Studio76" => ("tuning-2-linear", "Studio hardware and LED meters"),
@@ -89,6 +87,7 @@ pub(crate) fn theme_link(
         cx,
         move |app, _, _, cx| {
             app.sections.themes.target = target;
+            app.sections.themes.editing_color = None;
             app.open_select = None;
             app.nav.select(SettingsTab::Themes);
             cx.notify();
@@ -193,7 +192,7 @@ pub(crate) fn render(
         let mut line = div().flex().gap(px(TILE_GAP));
         for (id, label) in row {
             let preview = fitted_preview(
-                app, target, id, stage_width - 24.,
+                app, target, id, None, stage_width - 24.,
                 STAGE_HEIGHT - 2. * STAGE_INSET - 16., PREVIEW_SCALE, window,
             );
             line = line.child(tile(
@@ -248,7 +247,13 @@ pub(crate) fn display_preview(
     let x = (x / 100.).clamp(0., 1.);
     let y = (y / 100.).clamp(0., 1.);
     let width = (window.viewport_size().width.as_f32() - 240. - 76. - 10.).min(720.);
-    let frame = fitted_preview(app, target, theme, width - 32., 126., scale as f32 * 0.009, window);
+    let seeds = crate::gpui_overlay::theme::color_seeds(
+        theme, target == Target::Volume, crate::gpui_overlay::preview::system(),
+    );
+    let editing = app.sections.themes.editing_color
+        .filter(|(owner, _)| *owner == target && seeds.is_some())
+        .map(|(_, muted)| muted);
+    let frame = fitted_preview(app, target, theme, editing, width - 32., 126., scale as f32 * 0.009, window);
     let radius = px(14.);
     let stage = div()
         .relative()
@@ -289,7 +294,170 @@ pub(crate) fn display_preview(
         );
     form::block()
         .child(stage)
-        .child(form::card(cx).row(theme_link(id, target, theme, window, cx)))
+        .child(
+            form::card(cx)
+                .row(theme_link(id, target, theme, window, cx))
+                .reveal(
+                    if target == Target::Volume { "osd-colors" } else { "mic-colors" },
+                    seeds.is_some(),
+                    color_controls(app, target, theme, seeds.unwrap_or_default(), editing, window, cx),
+                    window,
+                    cx,
+                ),
+        )
+}
+
+fn set_color(
+    app: &mut SettingsApp,
+    target: Target,
+    muted: bool,
+    value: Option<u32>,
+    cx: &mut Context<SettingsApp>,
+) {
+    app.update_config(cx, |config| {
+        let (theme, colors) = match target {
+            Target::Microphone => (&config.overlay.theme, &mut config.overlay.theme_colors),
+            Target::Volume => (&config.volume.osd.theme, &mut config.volume.osd.theme_colors),
+        };
+        let pair = colors.entry(theme.clone()).or_default();
+        pair[muted as usize] = value;
+        if *pair == [None; 2] {
+            colors.remove(theme);
+        }
+    });
+    if target == Target::Volume {
+        crate::request_volume_osd_preview();
+    }
+}
+
+fn color_controls(
+    app: &SettingsApp,
+    target: Target,
+    theme: &str,
+    defaults: [u32; 2],
+    editing: Option<bool>,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    use controls::{ButtonKind, RangeOptions};
+    let config = &app.snapshot.config;
+    let saved = match target {
+        Target::Microphone => config.overlay.theme_colors.get(theme),
+        Target::Volume => config.volume.osd.theme_colors.get(theme),
+    }
+    .copied()
+    .unwrap_or_default();
+    let colors = [saved[0].unwrap_or(defaults[0]), saved[1].unwrap_or(defaults[1])];
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().child(style::label("Theme colors")));
+    for (muted, id, label) in [(false, "color-normal", "Normal"), (true, "color-muted", "Muted")] {
+        let active = editing == Some(muted);
+        let kind = if active {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Tonal
+        };
+        let button = controls::button(
+            id,
+            kind,
+            None,
+            Some(label.into()),
+            false,
+            window,
+            cx,
+            move |app, _, _, cx| {
+                app.sections.themes.editing_color = (!active).then_some((target, muted));
+                cx.notify();
+            },
+        )
+        .child(
+            div()
+                .size(px(18.))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::rgba(0xffffff70))
+                .bg(rgb(colors[muted as usize])),
+        );
+        row = row.child(button);
+    }
+
+    let muted = editing.unwrap_or(false);
+    let color = colors[muted as usize] & 0xffffff;
+    let reset = controls::button(
+        "theme-color-reset",
+        ButtonKind::Tonal,
+        None,
+        Some("Reset".into()),
+        saved[muted as usize].is_none(),
+        window,
+        cx,
+        move |app, _, _, cx| set_color(app, target, muted, None, cx),
+    );
+    let mut palette = div().flex().items_center().gap(px(5.));
+    for (index, seed) in [
+        0xff5268, 0xff934d, 0xffd45c, 0xb0ed60, 0x49d69e, 0x19def5, 0x598aff, 0xa87aff, 0xff61c1, 0xffffff,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        palette = palette.child(
+            div()
+                .id(("color-sample", index))
+                .size(px(22.))
+                .rounded_full()
+                .bg(rgb(seed))
+                .border_1()
+                .border_color(gpui::rgba(0x88888855))
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.75))
+                .on_click(cx.listener(move |app, _, _, cx| set_color(app, target, muted, Some(seed), cx))),
+        );
+    }
+    let mut editor = div().flex().flex_col().pt(px(14.)).child(
+        palette
+            .child(div().flex_1())
+            .child(style::desc(format!("#{color:06X}"), cx))
+            .child(reset),
+    );
+    for (id, label, shift) in [
+        ("theme-red", "Red", 16),
+        ("theme-green", "Green", 8),
+        ("theme-blue", "Blue", 0),
+    ] {
+        let channel = (color >> shift) & 255u32;
+        editor = editor.child(controls::range_row(
+            id,
+            f64::from(channel),
+            RangeOptions {
+                min: 0.,
+                max: 255.,
+                step: 1.,
+                label: label.into(),
+                value_label: channel.to_string().into(),
+                icon: None,
+            },
+            window,
+            cx,
+            move |app, value, _, cx| {
+                let next = (color & !(255u32 << shift)) | ((value as u32) << shift);
+                set_color(app, target, muted, Some(next), cx);
+            },
+        ));
+    }
+    form::row_box().child(row).child(form::collapse(
+        if target == Target::Volume {
+            "osd-color-editor"
+        } else {
+            "mic-color-editor"
+        },
+        editing.is_some(),
+        editor,
+        window,
+        cx,
+    ))
 }
 
 /// Still frame of `theme`, shrunk further when it would not fit the stage.
@@ -297,6 +465,7 @@ fn fitted_preview(
     app: &SettingsApp,
     target: Target,
     theme: &str,
+    preview_muted: Option<bool>,
     max_width: f32,
     limit: f32,
     scale: f32,
@@ -306,7 +475,7 @@ fn fitted_preview(
         Target::Microphone => crate::gpui_overlay::preview::mic(
             &app.snapshot.config.overlay,
             theme,
-            app.snapshot.muted.unwrap_or(true),
+            preview_muted.unwrap_or_else(|| app.snapshot.muted.unwrap_or(true)),
             scale,
             window,
         ),
@@ -314,7 +483,7 @@ fn fitted_preview(
             &app.snapshot.config.volume,
             theme,
             PREVIEW_PERCENT,
-            false,
+            preview_muted.unwrap_or(false),
             scale,
             window,
         ),

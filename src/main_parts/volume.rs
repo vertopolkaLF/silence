@@ -618,6 +618,7 @@ fn volume_osd_style(config: &VolumeConfig) -> volume_osd::VolumeOsdStyle {
     let osd = &config.osd;
     volume_osd::VolumeOsdStyle {
         theme: osd.theme.clone(),
+        colors: osd.theme_colors.get(&osd.theme).copied().unwrap_or_default(),
         display: osd.display.clone(),
         position_x: osd.position_x,
         position_y: osd.position_y,

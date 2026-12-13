@@ -117,7 +117,7 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                 {
                     cx.notify();
                 }
-                if events.contains(&LiveEvent::ConfigChanged) {
+                if events.contains(&LiveEvent::ConfigChanged) && !app.has_pending_config_save() {
                     app.reload_config(cx);
                 }
                 if events.contains(&LiveEvent::DisplaysChanged) {

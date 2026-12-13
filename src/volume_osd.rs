@@ -92,8 +92,8 @@ pub(crate) enum Command {
 #[derive(Clone, Debug)]
 pub struct VolumeOsdStyle {
     /// Catalogue id: `Windows`, `MaterialYou`, `Cute`, `CuteSticker`, `Neon`,
-    /// `Brutalism`, `Terminal`, `Blueprint`, `Cassette`, `Arcade`, `Paper`,
-    /// `Frosted`, `Porcelain`, `Radar`, `Silk`, `Studio76`, `Punch`, `Orbit`, `EPaper`, `Airline`, `silence!`, `Opal`.
+    /// `Brutalism`, `Terminal`, `Blueprint`, `Cassette`, `Paper`,
+    /// `Radar`, `Silk`, `Studio76`, `Punch`, `Orbit`, `EPaper`, `Airline`, `silence!`, `Opal`.
     pub theme: String,
     /// `Primary`, `MonitorN`, or `cursor`.
     pub display: String,
@@ -110,6 +110,7 @@ pub struct VolumeOsdStyle {
     pub scale: f32,
     /// User corner radius for the current theme, if they set one.
     pub corner_radius: Option<f32>,
+    pub colors: [Option<u32>; 2],
     /// Cover, title and artist of the playing track above the meter.
     pub show_media: bool,
     /// Turns see-through while the pointer is over the card.
@@ -128,6 +129,7 @@ impl Default for VolumeOsdStyle {
             enabled: true,
             scale: 1.0,
             corner_radius: None,
+            colors: [None; 2],
             show_media: false,
             fade_on_hover: false,
         }

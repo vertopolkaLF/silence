@@ -106,6 +106,8 @@ pub(crate) struct SettingsApp {
     /// Set when the welcome sequence hands over to the main screen.
     pub main_intro: Option<std::time::Instant>,
     config_error: Option<String>,
+    pending_config_save: Option<crate::Config>,
+    config_save_task: Option<gpui::Task<()>>,
     _tasks: Vec<gpui::Task<()>>,
 }
 
@@ -137,6 +139,8 @@ impl SettingsApp {
             closing: None,
             main_intro: None,
             config_error: None,
+            pending_config_save: None,
+            config_save_task: None,
             _tasks: Vec::new(),
         };
         app._tasks.extend(live::start(window, cx));
@@ -157,48 +161,93 @@ impl SettingsApp {
         app
     }
 
-    /// Loads the latest config, applies `update`, normalizes and saves it, and
-    /// tells the tray process to reload. Mirrors the old `update_settings`.
+    /// Applies `update` immediately to the UI snapshot and persists it on a
+    /// coalescing background worker so dragging sliders never blocks frames on
+    /// disk fsyncs or COM audio rebinds.
     pub fn update_config(
         &mut self,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut crate::Config),
     ) {
         let mica_was_enabled = self.palette.mica;
-        let result = crate::config_transaction(|config| {
-            update(config);
-            crate::normalize_hotkeys(&mut config.hotkeys);
-            crate::normalize_overlay_config(&mut config.overlay);
-            crate::normalize_tray_icon_config(&mut config.tray_icon);
-            crate::normalize_volume_config(&mut config.volume);
-            crate::merge_volume_custom_sounds(config);
-            Ok(())
-        });
-        let (config, modified) = match result {
-            Ok(saved) => saved,
-            Err(err) => {
-                self.config_error = Some(format!("Could not save settings. {err:#}"));
-                cx.notify();
-                return;
-            }
-        };
-        self.config_error = None;
-        crate::apply_live_config(&config, modified);
-        crate::rebind_settings_audio_notifications();
-        self.snapshot.muted = snapshot_mute(&config);
-        let mica = crate::effective_settings_mica_enabled(&config);
+        let mut config = self.snapshot.config.clone();
+        update(&mut config);
+        crate::normalize_hotkeys(&mut config.hotkeys);
+        crate::normalize_overlay_config(&mut config.overlay);
+        crate::normalize_tray_icon_config(&mut config.tray_icon);
+        crate::normalize_volume_config(&mut config.volume);
+        crate::merge_volume_custom_sounds(&mut config);
+        if config == self.snapshot.config {
+            return;
+        }
+        let indicator_changed = crate::indicator_device_id(
+            &self.snapshot.config.advanced.indicator_device,
+            &self.snapshot.config.hotkeys,
+        ) != crate::indicator_device_id(
+            &config.advanced.indicator_device,
+            &config.hotkeys,
+        ) || self.snapshot.config.modules.microphone != config.modules.microphone;
         let devices_filter_changed = config.advanced.show_disabled_devices
             != self.snapshot.config.advanced.show_disabled_devices
             || config.advanced.show_disconnected_devices
                 != self.snapshot.config.advanced.show_disconnected_devices;
-        self.snapshot.config = config;
+        let mica = crate::effective_settings_mica_enabled(&config);
+        self.snapshot.config = config.clone();
+        self.config_error = None;
+        if indicator_changed {
+            crate::rebind_settings_audio_notifications();
+            self.snapshot.muted = snapshot_mute(&config);
+        }
         if devices_filter_changed {
             self.refresh_devices(cx);
         }
         if mica != mica_was_enabled {
             self.set_mica(mica, cx);
         }
+        self.queue_config_save(config, cx);
         cx.notify();
+    }
+
+    fn queue_config_save(&mut self, config: crate::Config, cx: &mut Context<Self>) {
+        self.pending_config_save = Some(config);
+        if self.config_save_task.is_some() {
+            return;
+        }
+        self.config_save_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let next = this
+                    .update(cx, |app, _| app.pending_config_save.take())
+                    .ok()
+                    .flatten();
+                let Some(config) = next else {
+                    let _ = this.update(cx, |app, _| {
+                        app.config_save_task = None;
+                    });
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { crate::replace_config(config) })
+                    .await;
+                let alive = this.update(cx, |app, cx| match result {
+                    Ok((saved, modified)) => {
+                        app.config_error = None;
+                        crate::apply_live_config(&saved, modified);
+                    }
+                    Err(err) => {
+                        app.config_error = Some(format!("Could not save settings. {err:#}"));
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn has_pending_config_save(&self) -> bool {
+        self.config_save_task.is_some() || self.pending_config_save.is_some()
     }
 
     /// Re-reads the config from disk (after import/reset or a tray change).
@@ -271,10 +320,17 @@ impl SettingsApp {
             // Closed on the last welcome screen: hotkeys go back off until it is finished.
             self.update_config(cx, |config| config.welcome_hotkey_trial = false);
         }
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
+            let pending = this
+                .update(cx, |app, _| app.config_save_task.take())
+                .ok()
+                .flatten();
+            if let Some(task) = pending {
+                task.await;
+            }
             let _ = cx.update(|cx| cx.quit());
         })
         .detach();

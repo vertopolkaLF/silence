@@ -26,6 +26,7 @@ pub(crate) fn level(
 ) -> Preview {
     let mut style = crate::volume_osd_style(config);
     style.theme = theme.to_string();
+    style.colors = config.osd.theme_colors.get(theme).copied().unwrap_or_default();
     style.corner_radius = config
         .osd
         .corner_radii
