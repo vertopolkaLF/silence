@@ -943,21 +943,33 @@ fn progress_bar(
     cx: &mut Context<SettingsApp>,
 ) -> Div {
     let fill = anim::tween(window, cx, id, progress, Transition::new(240, Easing::Ease));
+    // Overflow clips to a rectangle, so a partial fill paints square corners
+    // outside this track. Reveal a full-size rounded bar through a width mask.
     div()
         .relative()
         .w(px(PROGRESS_W))
         .h(px(38.))
         .rounded(px(8.))
-        .overflow_hidden()
         .bg(p.surface_3.hsla())
         .child(
             div()
                 .absolute()
                 .top_0()
-                .bottom_0()
                 .left_0()
+                .h(px(38.))
                 .w(relative(fill / 100.))
-                .bg(p.tint(p.accent, Tint::Strong, p.surface_3).hsla()),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(PROGRESS_W))
+                        .h(px(38.))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(p.tint(p.accent, Tint::Strong, p.surface_3).hsla()),
+                ),
         )
         .child(
             div()
