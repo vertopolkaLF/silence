@@ -42,7 +42,6 @@ pub(crate) struct SettingsSnapshot {
     pub all_output_devices: Vec<crate::audio_devices::DeviceEntry>,
     pub mic_using_apps: Vec<crate::MicUsingApp>,
     pub overlay_displays: Vec<crate::OverlayDisplay>,
-    pub system_fonts: Vec<crate::SystemFont>,
     pub muted: Option<bool>,
 }
 
@@ -73,7 +72,6 @@ impl SettingsSnapshot {
             .unwrap_or_default(),
             mic_using_apps: crate::current_mic_using_apps(),
             overlay_displays: crate::overlay_displays(),
-            system_fonts: crate::system_fonts(),
             muted: snapshot_mute(&config),
             config,
         }
@@ -314,6 +312,23 @@ impl Render for SettingsApp {
         div()
             .id("settings-window")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key != "tab" || !app.snapshot.config.welcome_completed
+                    || key.modifiers.control || key.modifiers.alt || key.modifiers.platform
+                {
+                    return;
+                }
+                app.open_select = None;
+                if key.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.notify();
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
             .size_full()
             .relative()
             .overflow_hidden()

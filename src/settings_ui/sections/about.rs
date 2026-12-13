@@ -338,50 +338,29 @@ pub(crate) fn render(
     let palette = app.palette;
     let hero = div()
         .flex()
-        .flex_col()
         .items_center()
-        .w_full()
-        .pt(px(8.))
+        .gap(px(18.))
+        .px(px(16.))
         .child(
-            div()
+            img(crate::settings_ui::assets::logo(LOGO, window))
                 .size(px(LOGO))
                 .flex_shrink_0()
-                .rounded(px(22.))
-                .shadow(vec![shadow(
-                    palette.shadow_soft.hsla(),
-                    10.,
-                    28.,
-                )])
-                .child(
-                    img(crate::settings_ui::assets::logo(LOGO, window))
-                        .size(px(LOGO))
-                        .rounded(px(22.)),
-                ),
-        )
-        .child(style::h1("silence!").mt(px(18.)).text_size(px(28.)))
-        .child(
-            div()
-                .mt(px(8.))
-                .max_w(px(400.))
-                .text_center()
-                .text_size(px(14.))
-                .line_height(relative(1.5))
-                .text_color(palette.muted.hsla())
-                .child("Free, open-source mic mute and volume control for Windows, with global hotkeys, an on-screen overlay and sounds."),
+                .rounded(px(18.)),
         )
         .child(
             div()
-                .mt(px(14.))
-                .h(px(26.))
-                .px(px(12.))
                 .flex()
-                .items_center()
-                .rounded_full()
-                .bg(palette.accent_soft.hsla())
-                .text_color(palette.accent_text.hsla())
-                .text_size(px(12.))
-                .font_weight(FontWeight(600.))
-                .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                .flex_col()
+                .gap(px(4.))
+                .child(style::h1("silence!").text_size(px(28.)))
+                .child(style::desc("Free, open-source mic mute and volume control for Windows", cx))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(palette.accent_text.hsla())
+                        .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                ),
         );
 
     let state = app.sections.about.update.clone();
@@ -482,7 +461,7 @@ pub(crate) fn render(
     ]
 }
 
-const LOGO: f32 = 88.;
+const LOGO: f32 = 72.;
 
 fn shadow(color: gpui::Hsla, y: f32, blur: f32) -> BoxShadow {
     BoxShadow {
@@ -510,6 +489,8 @@ fn resource(
     controls::track_pointer(
         div()
             .id(id)
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
             .relative()
             .top(px(-hover))
             .flex_1()

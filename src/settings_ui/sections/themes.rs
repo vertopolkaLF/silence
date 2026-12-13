@@ -36,6 +36,7 @@ const PREVIEW_PERCENT: u8 = 64;
 /// Sidebar icon and one-line description of a theme.
 pub(crate) fn theme_meta(id: &str) -> (&'static str, &'static str) {
     match id {
+        "Opal" => ("pallete-2-linear", "Warm ivory, violet accents and a lilac edge"),
         "Windows" => ("microsoft-windows", "Native acrylic flyout"),
         "MaterialYou" => ("material-design", "Tonal colors from your accent"),
         "Cute" => ("heart-linear", "Pastel sticker"),
@@ -50,7 +51,13 @@ pub(crate) fn theme_meta(id: &str) -> (&'static str, &'static str) {
         "Frosted" => ("sun-2-linear", "Icy translucent surface, glass highlights"),
         "Porcelain" => ("pallete-2-linear", "Blue ceramic medallion, double rim"),
         "Radar" => ("monitor-linear", "Instrument panel, pulsing signal rings"),
-        _ => ("tuning-2-linear", "Your own style, icons and labels"),
+        "Silk" => ("magic-stick-3-bold", "Soft glass and a voice waveform"),
+        "Studio76" => ("tuning-2-linear", "Studio hardware and LED meters"),
+        "Punch" => ("bolt-linear", "Bold ink and a striped level bar"),
+        "Orbit" => ("vinyl-linear", "Circular gauge and a luminous rim"),
+        "EPaper" => ("monitor-linear", "LCD segments on pale green"),
+        "Airline" => ("volume-loud-linear", "Floating text and a fine scale"),
+        _ => ("moon-linear", "Charcoal surface with a glowing status stripe"),
     }
 }
 
@@ -58,7 +65,7 @@ fn theme_label(id: &str) -> &'static str {
     crate::gpui_overlay::theme::THEMES
         .iter()
         .find(|(theme, _)| *theme == id)
-        .map_or("Custom", |(_, label)| label)
+        .map_or(crate::gpui_overlay::theme::DEFAULT_THEME, |(_, label)| label)
 }
 
 /// "Theme" card row for the Overlay and OSD pages: the current theme and a way
@@ -175,10 +182,20 @@ pub(crate) fn render(
     let stage_width = column - STAGE_INSET * 2. - 2.;
 
     let mut grid = div().flex().flex_col().gap(px(TILE_GAP)).max_w(px(720.));
-    for row in crate::gpui_overlay::theme::THEMES.chunks(COLUMNS) {
+    // Pin the entry selection only. Reordering under the pointer on each
+    // click would make it difficult to compare neighboring themes.
+    let initial = window.use_keyed_state(
+        ("gallery-initial", target as usize), cx, |_, _| current.clone(),
+    );
+    let mut themes = crate::gpui_overlay::theme::THEMES.to_vec();
+    themes.sort_by_key(|(id, _)| *id != initial.read(cx).as_str());
+    for row in themes.chunks(COLUMNS) {
         let mut line = div().flex().gap(px(TILE_GAP));
         for (id, label) in row {
-            let preview = preview(app, target, id, stage_width - 24., window);
+            let preview = fitted_preview(
+                app, target, id, stage_width - 24.,
+                STAGE_HEIGHT - 2. * STAGE_INSET - 16., PREVIEW_SCALE, window,
+            );
             line = line.child(tile(
                 id,
                 label,
@@ -209,12 +226,80 @@ pub(crate) fn render(
     ]
 }
 
+/// Place a still frame of the selected overlay inside the display bounds.
+/// Use the same percentages as desktop placement, including at both edges.
+pub(crate) fn display_preview(
+    app: &SettingsApp,
+    target: Target,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let config = &app.snapshot.config;
+    let (theme, x, y, scale, id) = match target {
+        Target::Microphone => {
+            let o = &config.overlay;
+            (&o.theme, o.position_x as f32, o.position_y as f32, o.scale, "overlay-theme")
+        }
+        Target::Volume => {
+            let o = &config.volume.osd;
+            (&o.theme, o.position_x, o.position_y, o.scale, "volume-osd-theme")
+        }
+    };
+    let x = (x / 100.).clamp(0., 1.);
+    let y = (y / 100.).clamp(0., 1.);
+    let width = (window.viewport_size().width.as_f32() - 240. - 76. - 10.).min(720.);
+    let frame = fitted_preview(app, target, theme, width - 32., 126., scale as f32 * 0.009, window);
+    let radius = px(14.);
+    let stage = div()
+        .relative()
+        .w_full()
+        .h(px(158.))
+        .rounded(radius)
+        .overflow_hidden()
+        .bg(style::palette(cx).surface.hsla())
+        .child(
+            img(SharedString::from("settings-landscape.svg"))
+                .absolute()
+                .size_full()
+                .rounded(radius)
+                .object_fit(ObjectFit::Fill),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(12.))
+                .right(px(12.))
+                .top(px(12.))
+                .bottom(px(12.))
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(x))
+                        .top(relative(y))
+                        .child(
+                            div()
+                                .relative()
+                                .left(px(-x * frame.width))
+                                .top(px(-y * frame.height))
+                                .w(px(frame.width))
+                                .h(px(frame.height))
+                                .child(frame.element),
+                        ),
+                ),
+        );
+    form::block()
+        .child(stage)
+        .child(form::card(cx).row(theme_link(id, target, theme, window, cx)))
+}
+
 /// Still frame of `theme`, shrunk further when it would not fit the stage.
-fn preview(
+fn fitted_preview(
     app: &SettingsApp,
     target: Target,
     theme: &str,
     max_width: f32,
+    limit: f32,
+    scale: f32,
     window: &mut Window,
 ) -> crate::gpui_overlay::preview::Preview {
     let draw = |scale: f32, window: &mut Window| match target {
@@ -234,11 +319,10 @@ fn preview(
             window,
         ),
     };
-    let first = draw(PREVIEW_SCALE, window);
-    let limit = (STAGE_HEIGHT - 2. * STAGE_INSET - 16.).max(1.);
+    let first = draw(scale, window);
     let fit = (max_width / first.width.max(1.)).min(limit / first.height.max(1.));
     if fit < 1. {
-        draw(PREVIEW_SCALE * fit, window)
+        draw(scale * fit, window)
     } else {
         first
     }
@@ -271,7 +355,7 @@ fn tile(
     );
     let focus = window
         .use_keyed_state((ElementId::from(key.clone()), "focus"), cx, |_, cx| {
-            cx.focus_handle()
+            cx.focus_handle().tab_stop(true)
         })
         .read(cx)
         .clone();

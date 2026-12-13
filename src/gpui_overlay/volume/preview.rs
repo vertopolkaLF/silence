@@ -1,6 +1,7 @@
 //! A still frame of the volume OSD's level meter for the settings window's
 //! theme gallery. Same chrome and row layout as the live flyout, frozen.
 use super::{
+    meters::{self, Meter, Rail},
     NUMBER_GAP, STICKER_RIM, VolumeChrome, border_width, chrome_for, content_glyph, detail_look,
     fluent_font, fluent_glyph, icon_svg, measure_text, paint_shadow,
 };
@@ -14,8 +15,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-/// The OSD showing `percent` in `theme`, with the user's Custom knobs and
-/// that theme's saved corner radius.
+/// The OSD showing `percent` in `theme`, with its saved corner radius.
 pub(crate) fn level(
     config: &crate::VolumeConfig,
     theme: &str,
@@ -71,7 +71,13 @@ fn meter(chrome: &VolumeChrome, glyph: &str, percent: u8, scale: f32, window: &W
         .unwrap_or(number_lead + percent_slot + number_trail);
     let width = (lead + icon_slot + gap + bar_w + number_w).max(icon_slot + lead * 2.0);
     let height = (chrome.height * scale).max(1.0);
-    let radius = (chrome.radius * scale).min(height / 2.0).min(width / 2.0);
+    let dial = chrome.meter == Meter::Dial;
+    let (width, height, radius) = if dial {
+        let diameter = meters::DIAMETER * scale;
+        (diameter, diameter, diameter / 2.)
+    } else {
+        (width, height, (chrome.radius * scale).min(height / 2.).min(width / 2.))
+    };
     let level = f32::from(percent.min(100)) / 100.0;
 
     let mut card = div()
@@ -79,10 +85,10 @@ fn meter(chrome: &VolumeChrome, glyph: &str, percent: u8, scale: f32, window: &W
         .w(px(width))
         .h(px(height))
         .rounded(px(radius))
-        .opacity(chrome.opacity)
         .bg(chrome.surface);
     card = match chrome.shadow {
-        Shadow::Soft => card.shadow_md(),
+        Shadow::Soft if chrome.surface.a > 0.0 => card.shadow_md(),
+        Shadow::Soft => card,
         Shadow::Drop(color, y, blur) => card.shadow(vec![paint_shadow((0.0, y), blur, color, scale)]),
         Shadow::Hard(color, x, y) => card.shadow(vec![paint_shadow((x, y), 0.0, color, scale)]),
         Shadow::Halo(color, blur) => card.shadow(vec![paint_shadow((0.0, 0.0), blur, color, scale)]),
@@ -230,51 +236,49 @@ fn meter(chrome: &VolumeChrome, glyph: &str, percent: u8, scale: f32, window: &W
             svg.into_any_element()
         }
     });
-    let row = div()
-        .absolute()
-        .left_0()
-        .top_0()
-        .w(px(width))
-        .h(px(height))
-        .flex()
-        .items_center()
-        .pl(px(lead))
-        .child(icon)
-        .child(
-            div().pl(px(gap)).flex_shrink_0().child(
+    let row = if dial {
+        meters::dial(chrome, icon, level, label, scale)
+    } else {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .w(px(width))
+            .h(px(height))
+            .flex()
+            .items_center()
+            .pl(px(lead))
+            .child(icon)
+            .child(
+                div().pl(px(gap)).flex_shrink_0().child(
+                    Rail {
+                        width: bar_w,
+                        height: bar_h,
+                        radius: bar_r,
+                        track: chrome.track,
+                        fill: chrome.fill,
+                    }
+                    .draw(chrome.meter, level),
+                ),
+            )
+            .child(
                 div()
-                    .w(px(bar_w))
-                    .h(px(bar_h.max(1.0)))
-                    .rounded(px(bar_r))
-                    .bg(chrome.track)
-                    .when(level > 0.0, |rail| {
-                        rail.child(
-                            div()
-                                .h(px(bar_h.max(1.0)))
-                                .w(px((bar_w * level).max(bar_r * 2.0).max(1.0)))
-                                .rounded(px(bar_r))
-                                .bg(chrome.fill),
-                        )
-                    }),
-            ),
-        )
-        .child(
-            div()
-                .pl(px(number_lead))
-                .pr(px(number_trail))
-                .w(px(number_w))
-                .flex_shrink_0()
-                .flex()
-                .justify_center()
-                .items_center()
-                .line_height(px(chrome.text_size * scale))
-                .whitespace_nowrap()
-                .text_size(px(chrome.text_size * scale))
-                .font_family(chrome.font.clone())
-                .font_weight(FontWeight(chrome.weight as f32))
-                .text_color(rgb(chrome.foreground))
-                .child(label),
-        );
+                    .pl(px(number_lead))
+                    .pr(px(number_trail))
+                    .w(px(number_w))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .line_height(px(chrome.text_size * scale))
+                    .whitespace_nowrap()
+                    .text_size(px(chrome.text_size * scale))
+                    .font_family(chrome.font.clone())
+                    .font_weight(FontWeight(chrome.weight as f32))
+                    .text_color(rgb(chrome.foreground))
+                    .child(label),
+            )
+    };
     card = card.child(contents.child(row));
     if chrome.sticker {
         for (left, top, size, tilt) in stars {

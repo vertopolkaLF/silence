@@ -25,11 +25,10 @@ use windows::Win32::{
 /// Card width in logical pixels, without the shadow gutter. The height
 /// depends on how many apps are playing (see the GPUI view).
 pub(crate) const CARD_W: f32 = 360.0;
-/// Transparent margin around the card for its shadow. Wide enough that the
-/// shadow's blur fades out before the window edge instead of being cut.
+/// Shadow margin, reduced to TASKBAR_GAP on the edge facing the tray.
 pub(crate) const GUTTER: f32 = 36.0;
 /// Space between the card and the taskbar.
-const TASKBAR_GAP: f32 = 6.0;
+pub(crate) const TASKBAR_GAP: f32 = 6.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VolumePopupState {
@@ -55,7 +54,8 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 static CLOSED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static CLOSED_BY_PRESS: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-static ANCHOR: Lazy<Mutex<RECT>> = Lazy::new(|| Mutex::new(RECT::default()));
+static ANCHOR: Lazy<Mutex<(RECT, Option<RECT>)>> =
+    Lazy::new(|| Mutex::new((RECT::default(), None)));
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -93,7 +93,16 @@ pub(crate) fn mark_open(open: bool) {
 }
 
 pub fn volume_popup_show(anchor: RECT, state: VolumePopupState) {
-    *ANCHOR.lock().unwrap() = anchor;
+    // Auto-hide can leave rcWork equal to the whole monitor. Sample the
+    // revealed taskbar before opening the popup takes focus away from it.
+    let mut bar = RECT::default();
+    let tray = unsafe {
+        FindWindowW(windows::core::w!("Shell_TrayWnd"), windows::core::PCWSTR::null())
+            .and_then(|hwnd| GetWindowRect(hwnd, &mut bar))
+            .ok()
+            .map(|_| bar)
+    };
+    *ANCHOR.lock().unwrap() = (anchor, tray);
     crate::volume_osd::send_popup(PopupCommand::Show { anchor, state });
 }
 
@@ -144,7 +153,32 @@ pub(crate) fn attach(hwnd: HWND) {
 
 /// The anchor the popup was last opened from.
 pub(crate) fn last_anchor() -> RECT {
-    *ANCHOR.lock().unwrap()
+    ANCHOR.lock().unwrap().0
+}
+
+fn popup_work_area(info: &MONITORINFO) -> RECT {
+    let Some(bar) = ANCHOR.lock().unwrap().1 else {
+        return info.rcWork;
+    };
+    exclude_tray(info.rcWork, info.rcMonitor, bar)
+}
+
+fn exclude_tray(mut work: RECT, screen: RECT, bar: RECT) -> RECT {
+    // Only reserve a strip on the monitor whose edge the taskbar spans.
+    if bar.left <= screen.left && bar.right >= screen.right {
+        if bar.top <= screen.top && bar.bottom < screen.bottom {
+            work.top = work.top.max(bar.bottom);
+        } else if bar.bottom >= screen.bottom && bar.top > screen.top {
+            work.bottom = work.bottom.min(bar.top);
+        }
+    } else if bar.top <= screen.top && bar.bottom >= screen.bottom {
+        if bar.left <= screen.left && bar.right < screen.right {
+            work.left = work.left.max(bar.right);
+        } else if bar.right >= screen.right && bar.left > screen.left {
+            work.right = work.right.min(bar.left);
+        }
+    }
+    work
 }
 
 /// Where the card sits inside the (always full-height) window: against the
@@ -163,7 +197,10 @@ pub(crate) fn card_align(anchor: RECT) -> CardAlign {
         ..Default::default()
     };
     let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
-    let work = info.rcWork;
+    alignment(anchor, popup_work_area(&info))
+}
+
+fn alignment(anchor: RECT, work: RECT) -> CardAlign {
     if anchor.top >= work.bottom - 1 {
         CardAlign::End
     } else if anchor.bottom <= work.top + 1 {
@@ -176,19 +213,22 @@ pub(crate) fn card_align(anchor: RECT) -> CardAlign {
 /// Window-relative top of a card `card_h` tall in a window sized for
 /// `window_card_h` (logical pixels).
 pub(crate) fn card_top(align: CardAlign, window_card_h: f32, card_h: f32) -> f32 {
-    GUTTER
-        + match align {
-            CardAlign::Start => 0.0,
-            CardAlign::Center => (window_card_h - card_h) / 2.0,
-            CardAlign::End => window_card_h - card_h,
-        }
+    match align {
+        CardAlign::Start => TASKBAR_GAP,
+        CardAlign::Center => GUTTER + (window_card_h - card_h) / 2.0,
+        CardAlign::End => GUTTER + window_card_h - card_h,
+    }
+}
+
+pub(crate) fn window_height(align: CardAlign, card_h: f32) -> f32 {
+    card_h + GUTTER + if align == CardAlign::Center { GUTTER } else { TASKBAR_GAP }
 }
 
 /// Limits the window's visible and clickable area to the card plus its
 /// shadow gutter (`top..bottom`, logical, window-relative), so the empty
 /// part of the tall window neither shows nor eats clicks. Changing the
 /// region never resizes the swap chain, so it cannot flicker.
-pub(crate) fn set_card_region(hwnd: HWND, top: f32, bottom: f32) {
+pub(crate) fn set_card_region(hwnd: HWND, align: CardAlign, top: f32, bottom: f32) {
     use windows::Win32::{
         Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
         UI::HiDpi::GetDpiForWindow,
@@ -196,7 +236,11 @@ pub(crate) fn set_card_region(hwnd: HWND, top: f32, bottom: f32) {
     let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
     let width = ((CARD_W + GUTTER * 2.0) * scale).ceil() as i32;
     let top = ((top - GUTTER).max(0.0) * scale).floor() as i32;
-    let bottom = ((bottom + GUTTER) * scale).ceil() as i32;
+    let bottom = if align == CardAlign::End {
+        ((bottom + TASKBAR_GAP) * scale).round() as i32
+    } else {
+        ((bottom + GUTTER) * scale).ceil() as i32
+    };
     unsafe {
         let region = CreateRectRgn(0, top, width, bottom);
         // The window owns the region from here on.
@@ -241,38 +285,32 @@ pub(crate) fn placement(anchor: RECT, card_h: f32) -> (i32, i32, i32, i32) {
         ..Default::default()
     };
     let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
-    let work = info.rcWork;
+    let work = popup_work_area(&info);
     let mut dpi_x = 96u32;
     let mut dpi_y = 96u32;
     let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
     let scale = dpi_x.max(96) as f32 / 96.0;
+    popup_bounds(anchor, work, card_h, scale)
+}
+
+/// Even transparent parts of this topmost HWND take mouse input. Keep the
+/// entire native rectangle inside rcWork, including during the opening slide.
+fn popup_bounds(anchor: RECT, work: RECT, card_h: f32, scale: f32) -> (i32, i32, i32, i32) {
+    let align = alignment(anchor, work);
     let width =
         (((CARD_W + GUTTER * 2.0) * scale).round() as i32).min((work.right - work.left).max(1));
-    let height =
-        (((card_h + GUTTER * 2.0) * scale).round() as i32).min((work.bottom - work.top).max(1));
-    let gutter = (GUTTER * scale).round() as i32;
-    let gap = (TASKBAR_GAP * scale).round() as i32;
+    let height = ((window_height(align, card_h) * scale).round() as i32)
+        .min((work.bottom - work.top).max(1));
     let center_x = (anchor.left + anchor.right) / 2;
-    let x = (center_x - width / 2).clamp(
-        work.left - gutter,
-        (work.right - width + gutter).max(work.left - gutter),
-    );
-    let y = if anchor.top >= work.bottom - 1 {
-        // Bottom taskbar: card bottom sits `gap` above the work area.
-        work.bottom - gap - height + gutter
-    } else if anchor.bottom <= work.top + 1 {
-        work.top + gap - gutter
-    } else {
-        // Side taskbar or unknown: center on the icon vertically.
-        ((anchor.top + anchor.bottom) / 2 - height / 2).clamp(
-            work.top - gutter,
-            (work.bottom - height + gutter).max(work.top - gutter),
-        )
+    let x = (center_x - width / 2).clamp(work.left, (work.right - width).max(work.left));
+    let last_y = (work.bottom - height).max(work.top);
+    let y = match align {
+        CardAlign::End => last_y,
+        CardAlign::Start => work.top,
+        CardAlign::Center => {
+            ((anchor.top + anchor.bottom) / 2 - height / 2).clamp(work.top, last_y)
+        }
     };
-    let y = y.clamp(
-        work.top - gutter,
-        (work.bottom - height + gutter).max(work.top - gutter),
-    );
     (x, y, width, height)
 }
 
@@ -289,8 +327,54 @@ pub(crate) fn max_card_height(anchor: RECT) -> f32 {
     let mut dpi_y = 96;
     let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
     let scale = dpi_y.max(96) as f32 / 96.0;
-    let work_height = (info.rcWork.bottom - info.rcWork.top) as f32 / scale;
-    (work_height - 2.0 * GUTTER - TASKBAR_GAP).max(1.0)
+    let work = popup_work_area(&info);
+    let work_height = (work.bottom - work.top) as f32 / scale;
+    (work_height - window_height(alignment(anchor, work), 0.) - TASKBAR_GAP).max(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn tray_is_outside_the_entire_popup_at_every_edge() {
+        let screen = rect(-2560, 0, 0, 1440);
+        for tray in [
+            rect(-2560, 1392, 0, 1440),
+            rect(-2560, 0, 0, 48),
+            rect(-2560, 0, -2512, 1440),
+            rect(-48, 0, 0, 1440),
+        ] {
+            // Auto-hide reports the entire monitor as available.
+            let work = exclude_tray(screen, screen, tray);
+            let anchor = rect(tray.right - 36, tray.bottom - 36, tray.right - 12, tray.bottom - 12);
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                for card_h in [76., 575., 1400.] {
+                    let (x, y, w, h) = popup_bounds(anchor, work, card_h, scale);
+                    assert!(x >= screen.left && x + w <= screen.right);
+                    assert!(y >= screen.top && y + h <= screen.bottom);
+                    assert!(x + w <= tray.left || x >= tray.right ||
+                        y + h <= tray.top || y >= tray.bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_preserves_the_card_gap_above_the_tray() {
+        let work = rect(0, 0, 2560, 1392);
+        let anchor = rect(2170, 1400, 2200, 1430);
+        let (_, y, _, height) = popup_bounds(anchor, work, 1000., 1.25);
+        assert_eq!(y + height, work.bottom);
+        for h in [76., 575., 1000.] {
+            let bottom = card_top(CardAlign::End, 1000., h) + h;
+            assert_eq!(bottom + TASKBAR_GAP, window_height(CardAlign::End, 1000.));
+        }
+    }
 }
 
 /// Fallback anchor: a small square under the cursor.

@@ -16,6 +16,7 @@
 //! needs its own media layout.
 
 use super::{
+    backdrop::{glass_luminosity, glass_tint},
     details, fonts,
     motion::Motion,
     theme::{Detail, IconBox, Look, Shadow, System, color_alpha, from_hsl, hsl},
@@ -38,6 +39,8 @@ use std::{
 };
 use windows::Win32::Foundation::HWND;
 
+mod meters;
+use meters::{Meter, Rail};
 pub(crate) mod preview;
 
 const LEVEL_MS: u64 = 120;
@@ -239,6 +242,7 @@ const NUDGE_DISTANCE: f32 = 10.0;
 
 #[derive(Clone)]
 struct VolumeChrome {
+    meter: Meter,
     entrance: Entrance,
     detail: Detail,
     animates: bool,
@@ -275,13 +279,12 @@ struct VolumeChrome {
     number_slot: Option<f32>,
     /// One physical pixel hairline just outside the card.
     outline: Option<Rgba>,
-    /// Whole-card opacity (Custom theme's "Opacity").
-    opacity: f32,
     /// Corner radius of the meter; `None` draws a capsule.
     bar_radius: Option<f32>,
     /// Die-cut sticker: a paper badge bulges around the icon and sparkles
     /// hang over the edge.
     sticker: bool,
+    round_art: bool,
     /// Rotation of an SVG glyph, in radians.
     icon_tilt: f32,
 }
@@ -308,7 +311,7 @@ impl VolumeChrome {
 const STICKER_RIM: f32 = 8.0;
 
 struct ChromeLayer {
-    key: (String, bool),
+    key: (String, bool, Option<bool>),
     chrome: VolumeChrome,
     opacity: Motion,
 }
@@ -444,18 +447,20 @@ struct VolumeView {
 impl VolumeView {
     fn new() -> Self {
         let system = System::load();
-        let chrome = chrome_for("Windows", system, false, &VolumeOsdStyle::default());
+        let style = VolumeOsdStyle::default();
+        let chrome = chrome_for(&style.theme, system, false, &style);
+        let theme = style.theme.clone();
         Self {
             system,
             content: VolumeOsdContent::Level {
                 percent: 0,
                 muted: false,
             },
-            style: VolumeOsdStyle::default(),
+            style,
             device_name: None,
             caption_dirty: true,
             layers: vec![ChromeLayer {
-                key: ("Windows".to_string(), false),
+                key: (theme, false, None),
                 chrome,
                 opacity: Motion::new(1.0, CROSSFADE_MS),
             }],
@@ -719,19 +724,23 @@ impl VolumeView {
     fn sync_chrome(&mut self, now: Instant) {
         let theme = normalize_theme(&self.style.theme).to_string();
         let muted_bit = self.content.is_muted() && mute_sensitive(&theme);
-        let key = (theme, muted_bit);
+        let lock = match (&self.content, theme.as_str()) {
+            (VolumeOsdContent::LockKey { on, .. }, super::theme::DEFAULT_THEME | "Opal") => Some(*on),
+            _ => None,
+        };
+        let key = (theme, muted_bit, lock);
         let system = self.system;
         let mut matched = false;
         for layer in &mut self.layers {
             let current = layer.key == key;
             layer.opacity.retarget(if current { 1.0 } else { 0.0 }, now);
             if current {
-                layer.chrome = chrome_for(&key.0, system, muted_bit, &self.style);
+                layer.chrome = chrome_for_event(&key.0, system, muted_bit, &self.style, lock);
                 matched = true;
             }
         }
         if !matched {
-            let chrome = chrome_for(&key.0, system, muted_bit, &self.style);
+            let chrome = chrome_for_event(&key.0, system, muted_bit, &self.style, lock);
             let opacity = if self.layers.is_empty() {
                 Motion::new(1.0, CROSSFADE_MS)
             } else {
@@ -1081,7 +1090,13 @@ impl Render for VolumeView {
         let widget_inset = media_inset.min(10.0 * scale);
         let widget_base = widget_inset + widget_cover + gap + text_pad;
         let incoming_media = self.media.iter().find(|layer| layer.opacity.to > 0.5);
-        let (target_w, target_h, media_h) = if media_mode {
+        // Keep the circular gauge for level-only notifications. With a track,
+        // expand to the normal two-row layout so the cover and text have room.
+        let dial = chrome.meter == Meter::Dial && incoming_media.is_none()
+            && !device_mode && !media_mode;
+        let (target_w, target_h, media_h) = if dial {
+            (meters::DIAMETER * scale, meters::DIAMETER * scale, 0.0)
+        } else if media_mode {
             (
                 widget_base + incoming_media.map_or(0.0, |layer| layer.text_width),
                 (chrome.height * scale).max(widget_cover + widget_inset * 2.0),
@@ -1098,7 +1113,7 @@ impl Render for VolumeView {
                 media_h,
             )
         };
-        let target_r = chrome.radius * scale;
+        let target_r = if dial { target_h / 2. } else { chrome.radius * scale };
         if self.needs_measure && target_w >= 8.0 {
             if self.measured && !snap {
                 self.width.retarget(target_w, now);
@@ -1318,7 +1333,7 @@ impl Render for VolumeView {
                 backdrop.update(
                     [card_x, card_y, width, height].map(|v| (v * window_scale).round()),
                     radius * window_scale,
-                    alpha * chrome.opacity * glass_share,
+                    alpha * glass_share,
                 );
                 backdrop.usable()
             }
@@ -1348,7 +1363,7 @@ impl Render for VolumeView {
             .w(px(width))
             .h(px(height))
             .rounded(px(radius))
-            .opacity(alpha * chrome.opacity);
+            .opacity(alpha);
         card = match &mica {
             Some(wallpaper) => {
                 let mut tint = surface;
@@ -1406,7 +1421,7 @@ impl Render for VolumeView {
                             .w(px(strip_w))
                             .h(px(strip_h))
                             .overflow_hidden()
-                            .opacity(alpha * chrome.opacity)
+                            .opacity(alpha)
                             .child(
                                 div()
                                     .absolute()
@@ -1423,7 +1438,8 @@ impl Render for VolumeView {
             }
             _ if on_glass => card,
             Some(shadow) => card.shadow(vec![shadow]),
-            None => card.shadow_md(),
+            None if chrome.surface.a > 0.0 => card.shadow_md(),
+            None => card,
         };
         // Cute Sticker's die-cut contour: the pill plus a round badge bulging
         // around the icon and two sparkles hanging over the edge.
@@ -1713,6 +1729,11 @@ impl Render for VolumeView {
                     scale,
                 ));
             }
+        } else if dial {
+            contents = contents.child(
+                div().absolute().size_full().flex().items_center().justify_center()
+                    .child(meters::dial(&chrome, icon, level, label, scale)),
+            );
         } else {
             let mut row = div()
                 .absolute()
@@ -1755,22 +1776,14 @@ impl Render for VolumeView {
             if !device_mode {
                 row = row.child(
                     div().pl(px(gap)).flex_shrink_0().child(
-                        div()
-                            .w(px(bar_w))
-                            .h(px(bar_h.max(1.0)))
-                            .rounded(px(bar_r))
-                            .bg(track)
-                            // GPUI clips to the rectangle, not the radius: round the
-                            // fill itself so its start and end match the rail's.
-                            .when(level > 0.0, |rail| {
-                                rail.child(
-                                    div()
-                                        .h(px(bar_h.max(1.0)))
-                                        .w(px((bar_w * level).max(bar_r * 2.0).max(1.0)))
-                                        .rounded(px(bar_r))
-                                        .bg(fill),
-                                )
-                            }),
+                        Rail {
+                            width: bar_w,
+                            height: bar_h,
+                            radius: bar_r,
+                            track,
+                            fill,
+                        }
+                        .draw(chrome.meter, level),
                     ),
                 );
                 row = row.child(
@@ -1850,17 +1863,6 @@ fn paint_shadow(offset: (f32, f32), blur: f32, color: Rgba, scale: f32) -> BoxSh
         spread_radius: px(0.0),
         inset: false,
     }
-}
-
-/// Lightness the acrylic backdrop is blended to: WinUI's default acrylic
-/// luminosity colors.
-fn glass_luminosity(light: bool) -> u8 {
-    if light { 243 } else { 44 }
-}
-
-/// Opacity of the `surface` tint over real acrylic.
-fn glass_tint(light: bool) -> f32 {
-    if light { 0.3 } else { 0.15 }
 }
 
 fn border_width<E: Styled>(mut element: E, width: f32) -> E {
@@ -2099,12 +2101,17 @@ fn media_art(
     } = *frame;
     // Concentric with the card's corner, so a pill card gets a soft cover and
     // a square one a square cover; never fully sharp on a rounded card.
-    let cover_radius = (card_radius - inset)
-        .max(card_radius.min(4.0 * scale))
-        .min(cover / 2.0);
+    let cover_radius = if chrome.round_art || chrome.meter == Meter::Dial {
+        cover / 2.0
+    } else {
+        (card_radius - inset)
+            .max(card_radius.min(4.0 * scale))
+            .min(cover / 2.0)
+    };
     // Heavy theme borders (Brutalism, Cute, Arcade, Neon) frame the art the
     // same way; the rest get a hairline so dark art keeps its edge.
     let (edge, edge_width) = match chrome.border {
+        _ if chrome.meter == Meter::Dial => (chrome.fill, 2.0 * scale),
         Some((color, line)) if line >= 1.5 => (color, line * scale),
         _ => (color_alpha(foreground, 0.12), (0.75 * scale).max(1.0)),
     };
@@ -2565,14 +2572,19 @@ pub(crate) fn normalize_theme(theme: &str) -> &'static str {
         "frosted" => "Frosted",
         "porcelain" => "Porcelain",
         "radar" => "Radar",
-        "custom" => "Custom",
-        _ => "Windows",
+        "silk" => "Silk",
+        "studio76" | "studio 76" => "Studio76",
+        "punch" => "Punch",
+        "orbit" => "Orbit",
+        "epaper" | "e-paper" => "EPaper",
+        "airline" => "Airline",
+        "silence!" => super::theme::DEFAULT_THEME,
+        "opal" => "Opal",
+        _ => super::theme::DEFAULT_THEME,
     }
 }
 
 fn mute_sensitive(theme: &str) -> bool {
-    // Custom only changes when muted in its Colored style, but keeping it
-    // sensitive is harmless: the chrome is rebuilt from the same settings.
     !matches!(theme, "Windows")
 }
 
@@ -2613,6 +2625,16 @@ pub(super) fn icon_svg(id: &str) -> Option<&'static str> {
 }
 
 fn chrome_for(theme: &str, system: System, muted: bool, style: &VolumeOsdStyle) -> VolumeChrome {
+    chrome_for_event(theme, system, muted, style, None)
+}
+
+fn chrome_for_event(
+    theme: &str,
+    system: System,
+    muted: bool,
+    style: &VolumeOsdStyle,
+    lock: Option<bool>,
+) -> VolumeChrome {
     let theme = normalize_theme(theme);
     let mut chrome = windows_chrome(system);
     if theme != "Windows" {
@@ -2647,7 +2669,10 @@ fn chrome_for(theme: &str, system: System, muted: bool, style: &VolumeOsdStyle) 
         "Frosted" => frosted(&mut chrome, muted),
         "Porcelain" => porcelain(&mut chrome, muted),
         "Radar" => radar(&mut chrome, muted),
-        "Custom" => custom(&mut chrome, system, &style.custom, muted),
+        "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline" => {
+            collection(&mut chrome, theme, muted)
+        }
+        super::theme::DEFAULT_THEME | "Opal" => signature(&mut chrome, theme, muted, lock),
         _ => {}
     }
     if let Some(radius) = style.corner_radius
@@ -2668,6 +2693,7 @@ fn windows_chrome(system: System) -> VolumeChrome {
         (0x2c2c2c, 0xffffff, color_alpha(0xffffff, 0.54), color_alpha(0xffffff, 0.08))
     };
     VolumeChrome {
+        meter: Meter::Continuous,
         entrance: Entrance::Nudge,
         detail: Detail::None,
         animates: false,
@@ -2699,9 +2725,9 @@ fn windows_chrome(system: System) -> VolumeChrome {
         mica: true,
         number_slot: Some(40.0),
         outline: Some(color_alpha(0x000000, if system.light { 0.10 } else { 0.20 })),
-        opacity: 1.0,
         bar_radius: None,
         sticker: false,
+        round_art: false,
         icon_tilt: 0.0,
     }
 }
@@ -2975,6 +3001,86 @@ fn porcelain(chrome: &mut VolumeChrome, muted: bool) {
     chrome.gutter = 24.0;
 }
 
+fn collection(c: &mut VolumeChrome, theme: &str, muted: bool) {
+    let (surface, text, ink, meter, radius, width, height) = match theme {
+        "Silk" => (
+            0x554d81,
+            0xffffff,
+            0xf1ecff,
+            Meter::Continuous,
+            27.,
+            138.,
+            9.,
+        ),
+        "Studio76" => (0x1b1c20, 0xffcc5b, 0x9cf7ba, Meter::Leds, 10., 150., 20.),
+        "Punch" => (0xfff5de, 0x201823, 0xff763e, Meter::Stripes, 15., 126., 20.),
+        "Orbit" => (0x1c1d23, 0xffffff, 0xa1daff, Meter::Dial, 20., 120., 6.),
+        "EPaper" => (0xdce3c8, 0x1e2d2a, 0x1e2d2a, Meter::Lcd, 6., 128., 21.),
+        "Airline" => (0x090c19, 0xffffff, 0xffffff, Meter::Ruler, 12., 168., 32.),
+        _ => unreachable!(),
+    };
+    let signal = if muted && !matches!(meter, Meter::Lcd | Meter::Stripes) {
+        0xff8078
+    } else {
+        ink
+    };
+    instrument(c, surface, text, signal, Detail::None, muted);
+    c.meter = meter;
+    c.radius = radius;
+    c.bar_width = width;
+    c.bar_height = height;
+    c.text_size = 16.;
+    c.icon_size = 21.;
+    match meter {
+        Meter::Continuous => {
+            c.height = 54.;
+            c.surface.a = 0.79;
+            c.sheen = 0.24;
+            c.border = Some((color_alpha(0xffffff, 0.45), 1.));
+            c.icon_color = 0x352b65;
+            c.icon_box = Some(IconBox {
+                size: 42.,
+                radius: Some(21.),
+                fill: color_alpha(if muted { signal } else { 0xe3deff }, 1.),
+                border: None,
+            });
+        }
+        Meter::Leds => {
+            c.height = 56.;
+            c.icon_color = if muted { signal } else { text };
+            c.font = "Consolas".into();
+            c.track = color_alpha(0x3a3a3c, 1.);
+            c.sheen = 0.1;
+            c.shadow = Shadow::Hard(color_alpha(0x0e0e10, 1.), 0., 4.);
+        }
+        Meter::Stripes => {
+            c.height = 52.;
+            c.icon_color = text;
+            c.font = "Archivo Black".into();
+            c.weight = 400;
+            c.bar_radius = Some(4.);
+            c.border = Some((color_alpha(text, 1.), 3.));
+            c.shadow = Shadow::Hard(color_alpha(text, 1.), 3., 5.);
+        }
+        Meter::Dial => {
+            c.icon_size = 16.;
+            c.sheen = 0.14;
+            c.border = Some((color_alpha(0xffffff, 0.2), 1.));
+        }
+        Meter::Lcd => {
+            c.height = 47.;
+            c.font = "Consolas".into();
+            c.border = Some((color_alpha(0xf2f2da, 1.), 3.));
+            c.shadow = Shadow::Hard(color_alpha(0x969e8c, 1.), 0., 3.);
+        }
+        Meter::Ruler => {
+            c.surface.a = 0.;
+            c.shadow = Shadow::Soft;
+            c.track = color_alpha(0xffffff, 0.4);
+        }
+    }
+}
+
 fn radar(chrome: &mut VolumeChrome, muted: bool) {
     let signal = if muted { 0xefb775 } else { 0x98dba0 };
     instrument(chrome, 0x182d29, 0xdae9d9, signal, Detail::Radar, muted);
@@ -2986,57 +3092,26 @@ fn radar(chrome: &mut VolumeChrome, muted: bool) {
     chrome.animates = true;
 }
 
-/// The mic overlay's Custom knobs: background, icon color style, font,
-/// border and opacity.
-fn custom(
-    chrome: &mut VolumeChrome,
-    system: System,
-    look: &crate::volume_osd::CustomLook,
-    muted: bool,
-) {
-    let (background, foreground) = if look.light_background {
-        (0xf4f5f7, 0x1b1c21)
-    } else {
-        (0x1b1c21, 0xf1f4f8)
+fn signature(chrome: &mut VolumeChrome, theme: &str, muted: bool, lock: Option<bool>) {
+    let style = super::theme::signature_style(theme);
+    let ink = match lock {
+        Some(true) => style.live,
+        Some(false) => style.muted,
+        None if muted => style.muted,
+        None => style.accent,
     };
-    let accent = match look.icon_style.as_str() {
-        "Colored" => {
-            if muted {
-                0xdc3545
-            } else {
-                0x28a745
-            }
-        }
-        "Monochrome" => foreground,
-        _ => system.accent(),
-    };
-    chrome.entrance = Entrance::Fade;
-    chrome.detail = Detail::None;
-    chrome.height = 48.0;
-    chrome.radius = 16.0;
-    chrome.surface = color_alpha(background, look.background_opacity.clamp(0.0, 1.0));
-    chrome.foreground = foreground;
-    chrome.icon_color = accent;
-    chrome.track = color_alpha(foreground, if look.light_background { 0.18 } else { 0.14 });
-    chrome.fill = color_alpha(accent, 1.0);
-    chrome.border = look
-        .border
-        .then(|| (color_alpha(foreground, if look.light_background { 0.12 } else { 0.10 }), 1.0));
-    chrome.shadow = Shadow::Drop(
-        color_alpha(0x000000, if look.light_background { 0.18 } else { 0.35 }),
-        3.0,
-        10.0,
-    );
-    chrome.gutter = 18.0;
-    chrome.font = if look.font.trim().is_empty() {
-        fonts::DEFAULT.into()
-    } else {
-        look.font.clone().into()
-    };
-    chrome.weight = look.weight.clamp(100, 900);
-    chrome.sheen = if look.light_background { 0.0 } else { 0.06 };
-    chrome.ink = accent;
-    chrome.opacity = look.content_opacity.clamp(0.2, 1.0);
+    instrument(chrome, style.surface, style.foreground, ink, style.detail, muted);
+    chrome.round_art = theme == "Opal";
+    chrome.height = style.height;
+    chrome.radius = style.radius;
+    chrome.pad_x = style.pad;
+    chrome.icon_size = 21.;
+    chrome.fluent = false;
+    chrome.shadow = style.shadow;
+    chrome.gutter = 22.;
+    chrome.bar_width = 136.;
+    chrome.bar_height = if theme == "Opal" { 9. } else { 6. };
+    chrome.track = color_alpha(style.foreground, if theme == "Opal" { 0.14 } else { 0.19 });
 }
 
 fn instrument(
@@ -3099,9 +3174,39 @@ mod tests {
     }
 
     #[test]
+    fn new_meters_use_the_same_layout_when_muted() {
+        let system = System {
+            accent: (247, 99, 12),
+            light: false,
+        };
+        let style = VolumeOsdStyle::default();
+        for (theme, meter) in [
+            ("silence!", Meter::Continuous),
+            ("Opal", Meter::Continuous),
+            ("Silk", Meter::Continuous),
+            ("Studio76", Meter::Leds),
+            ("Punch", Meter::Stripes),
+            ("Orbit", Meter::Dial),
+            ("EPaper", Meter::Lcd),
+            ("Airline", Meter::Ruler),
+        ] {
+            let on = chrome_for(theme, system, false, &style);
+            let off = chrome_for(theme, system, true, &style);
+            assert!(on.meter == meter && off.meter == meter, "{theme}");
+            assert_eq!((on.height, on.bar_width), (off.height, off.bar_width));
+            assert!(!on.mica && on.bar_height < on.height);
+        }
+    }
+
+    #[test]
     fn theme_ids_match_the_catalogue() {
         assert_eq!(normalize_theme("Material You"), "MaterialYou");
         assert_eq!(normalize_theme("cute sticker"), "CuteSticker");
-        assert_eq!(normalize_theme("nope"), "Windows");
+        assert_eq!(normalize_theme("nope"), "silence!");
+        assert_eq!(normalize_theme("Custom"), "silence!");
+        for &(id, label) in super::super::theme::THEMES {
+            assert_eq!(normalize_theme(id), id);
+            assert_eq!(normalize_theme(label), id);
+        }
     }
 }

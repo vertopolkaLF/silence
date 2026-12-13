@@ -77,6 +77,8 @@ pub(crate) fn render(
         .child(
             div()
                 .id("titlebar-close")
+                .tab_index(0)
+                .focus_visible(move |style| crate::settings_ui::controls::focus_outline(style, palette.focus.hsla()))
                 .w(px(46.))
                 .h(px(42.))
                 .flex()

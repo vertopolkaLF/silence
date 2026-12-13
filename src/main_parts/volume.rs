@@ -628,15 +628,6 @@ fn volume_osd_style(config: &VolumeConfig) -> volume_osd::VolumeOsdStyle {
         corner_radius: osd.corner_radii.get(&osd.theme).map(|radius| f32::from(*radius)),
         show_media: config.music.enabled && config.music.on_volume_change,
         fade_on_hover: osd.fade_on_hover,
-        custom: volume_osd::CustomLook {
-            font: osd.text_font.clone(),
-            weight: osd.text_font_weight,
-            icon_style: osd.icon_style.clone(),
-            light_background: osd.background_style == "Light",
-            background_opacity: f32::from(osd.background_opacity.min(100)) / 100.0,
-            content_opacity: f32::from(osd.content_opacity.clamp(20, 100)) / 100.0,
-            border: osd.show_border,
-        },
     }
 }
 

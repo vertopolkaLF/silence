@@ -210,24 +210,20 @@ fn run_surface(
                         view.loaded_fonts.clear();
                         view.recycle_requested = false;
                         view.needs_measure = true;
-                        view.last_chrome = None;
                         view
                     })
                 },
             );
             let result = opened.and_then(|handle| {
-                handle.update(cx, |_, window, _| -> Result<()> {
+                handle.update(cx, |view, window, _| -> Result<()> {
                     let RawWindowHandle::Win32(raw) =
                         HasWindowHandle::window_handle(window)?.as_raw()
                     else {
                         anyhow::bail!("GPUI overlay requires a Windows window");
                     };
-                    native_overlay::attach(
-                        HWND(raw.hwnd.get() as *mut _),
-                        initial.muted,
-                        initial.settings,
-                        sender.clone(),
-                    )?;
+                    let hwnd = HWND(raw.hwnd.get() as *mut _);
+                    native_overlay::attach(hwnd, initial.muted, initial.settings, sender.clone())?;
+                    view.backdrop_hwnd = Some(hwnd);
                     // A hidden GPUI window may not receive its first paint. Present
                     // the native surface before requesting the initial render.
                     if native_overlay::snapshot().is_some_and(|snapshot| snapshot.visible) {
@@ -371,7 +367,9 @@ struct OverlayView {
     slide: Motion,
     last_dpi: f32,
     system: System,
-    last_chrome: Option<(bool, bool)>,
+    /// Consumed on the first Windows-theme frame after native attachment.
+    backdrop_hwnd: Option<HWND>,
+    backdrop: Option<backdrop::Backdrop>,
     /// A stable clock for ambient details; state updates never restart the pulse.
     detail_epoch: Instant,
     /// Pending capped-rate redraw for ambient details (radar sweep, scanlines, neon pulse).
@@ -404,7 +402,8 @@ impl OverlayView {
             slide: Motion::decelerate(1., 420),
             last_dpi: window.scale_factor(),
             system: System::load(),
-            last_chrome: None,
+            backdrop_hwnd: None,
+            backdrop: None,
             detail_epoch: Instant::now(),
             ambient_frame: None,
             hover: Motion::new(1., HOVER_FADE_MS),
@@ -500,7 +499,10 @@ fn content_row(
     }
     let icon_only = look.has_icon && !look.has_text;
     let terminal = matches!(look.detail, theme::Detail::Terminal);
-    let padding = if terminal {
+    let waveform = icon_only && matches!(look.detail, theme::Detail::Silk(_));
+    let padding = if waveform {
+        look.pad_icon * scale
+    } else if terminal {
         0.
     } else if look.has_text {
         if look.has_icon {
@@ -514,7 +516,7 @@ fn content_row(
     div()
         .absolute()
         .left(px(padding))
-        .when(icon_only || terminal, |row| {
+        .when((icon_only && !waveform) || terminal, |row| {
             row.w(px(width)).justify_center()
         })
         .top_0()
@@ -632,20 +634,25 @@ impl Render for OverlayView {
             }
         }
         let look = Look::resolve(&self.state, self.system);
-        let chrome = (look.acrylic, !self.system.light);
-        if self.last_chrome != Some(chrome) {
-            if look.acrylic {
-                // GPUI's Blurred accent ignores DWM corners and paints a square;
-                // clear the accent and let DWM's own backdrop show through instead.
-                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
-            } else {
+        // A layered click-through popup cannot rely on a window-wide DWM
+        // material. Keep GPUI transparent and clip the host brush to the card.
+        if look.acrylic {
+            if let Some(hwnd) = self.backdrop_hwnd.take() {
                 window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                self.backdrop = match backdrop::Backdrop::new(
+                    hwnd,
+                    backdrop::glass_luminosity(self.system.light),
+                    backdrop::Material::Acrylic,
+                ) {
+                    Ok(brush) => Some(brush),
+                    Err(error) => {
+                        eprintln!("mic overlay: no acrylic backdrop: {error:#}");
+                        None
+                    }
+                };
             }
-            // The first frame renders before the HWND is attached; retry until it lands.
-            if native_overlay::set_chrome(look.acrylic, !self.system.light) {
-                self.last_chrome = Some(chrome);
-            }
+        } else if let Some(brush) = &mut self.backdrop {
+            brush.set_opacity(0.);
         }
         if self.needs_measure {
             let target_width = measure_width(&look, scale, window);
@@ -689,10 +696,11 @@ impl Render for OverlayView {
         let content_animating = self.layers.iter().any(|layer| layer.opacity.active(now));
         let detail_animating = (self.state.visible || (self.surface_ready && alpha > 0.001))
             && self.layers.iter().any(|layer| {
-                matches!(
-                    layer.state.settings.theme.as_str(),
-                    "Radar" | "Terminal" | "Neon"
-                ) && layer.opacity.value(now) > 0.001
+                let settings = &layer.state.settings;
+                let waveform = settings.theme == "Silk" && !layer.state.muted
+                    && settings.variant == "MicIcon" && !settings.show_text;
+                (waveform || matches!(settings.theme.as_str(), "Radar" | "Terminal" | "Neon"))
+                    && layer.opacity.value(now) > 0.001
             });
         let detail_seconds = now.duration_since(self.detail_epoch).as_secs_f32();
         let detail_phase = detail_seconds / 2.4;
@@ -770,8 +778,22 @@ impl Render for OverlayView {
             window.request_animation_frame();
         }
         let hover = self.hover.value(now);
-        // DWM's acrylic ignores GPUI opacity; that theme fades the whole window.
-        native_overlay::set_window_alpha(if look.acrylic { hover } else { 1. });
+        let radius = (look.radius * scale).min(height / 2.).min(width / 2.);
+        let glass = if let Some(brush) = self
+            .backdrop
+            .as_mut()
+            .filter(|b| look.acrylic && b.usable())
+        {
+            brush.set_luminosity(backdrop::glass_luminosity(self.system.light));
+            brush.update(
+                [gutter, gutter, width, height].map(|v| (v * dpi).round()),
+                radius * dpi,
+                if should_present { hover } else { 0. },
+            );
+            brush.usable()
+        } else {
+            false
+        };
         // A hidden, enabled surface stays ready for its next entrance. A disabled
         // overlay can retire as soon as its exit stops contributing pixels.
         let settled = !should_present
@@ -811,6 +833,7 @@ impl Render for OverlayView {
                     // WindowsWindow::drop schedules RevokeDragDrop/DestroyWindow
                     // on GPUI's executor. Keep pumping it before quitting; quitting
                     // first strands the HWND and its renderer behind COM references.
+                    view.backdrop = None;
                     window.remove_window();
                     cx.defer(|cx| {
                         cx.spawn(async move |cx| {
@@ -886,13 +909,14 @@ impl Render for OverlayView {
             }
             mixed
         };
-        let bg = blend(&|look| Some(look.surface));
-        // DWM already clips acrylic windows to its own corner radius.
-        let radius = if look.acrylic {
-            0.
-        } else {
-            (look.radius * scale).min(height / 2.).min(width / 2.)
-        };
+        let bg = blend(&|layer| {
+            let mut tint = layer.surface;
+            if layer.acrylic && !glass {
+                // No compositor brush: preserve contrast without a square HWND fill.
+                tint.a = 0.88;
+            }
+            Some(tint)
+        });
         let shadow =
             |offset: (f32, f32), blur: f32, pick: &dyn Fn(&Shadow) -> Option<gpui::Rgba>| {
                 BoxShadow {
@@ -929,8 +953,8 @@ impl Render for OverlayView {
             .w(px(width))
             .h(px(height))
             .rounded(px(radius))
-            // Acrylic slides away whole instead (see set_geometry); it cannot fade.
-            .opacity(if look.acrylic { 1. } else { alpha * hover });
+            // The acrylic brush and its foreground fade together on hover.
+            .opacity(if look.acrylic { hover } else { alpha * hover });
         if look.surface.a > 0. {
             card = card.bg(bg);
         }
@@ -1030,6 +1054,9 @@ fn measure_width(look: &Look, scale: f32, window: &mut Window) -> f32 {
         };
     }
     let height = look.height * scale;
+    if look.has_icon && !look.has_text && matches!(look.detail, theme::Detail::Silk(_)) {
+        return 142. * scale;
+    }
     if !look.has_text {
         return height;
     }
@@ -1116,9 +1143,6 @@ fn content_changed(old: &Snapshot, new: &Snapshot) -> bool {
         || a.variant != b.variant
         || a.show_text != b.show_text
         || a.icon_pair != b.icon_pair
-        || a.icon_style != b.icon_style
         || a.muted_label != b.muted_label
         || a.unmuted_label != b.unmuted_label
-        || a.text_font != b.text_font
-        || a.text_font_weight != b.text_font_weight
 }

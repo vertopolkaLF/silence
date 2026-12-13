@@ -22,12 +22,36 @@ use super::{
     assets::icon,
     color::{TRANSPARENT, gray, lerp},
     style::palette,
-    theme::Palette,
+    theme::{Palette, Tint},
 };
 use gpui::{
     BoxShadow, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, Stateful, Styled, Transformation, Window, div, point, prelude::*, px, size, svg,
 };
+
+/// Match device rows. The card's clip gives us the outer edges even when
+/// rows are nested inside animated, collapsible sections.
+pub(crate) fn row_hover(p: Palette, hover: f32) -> impl IntoElement {
+    let color = lerp(TRANSPARENT, p.tint(p.text, Tint::Faint, TRANSPARENT), hover).hsla();
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let card = window.content_mask().bounds;
+            let top = if bounds.top() == card.top() { px(14.) } else { px(0.) };
+            let bottom = if bounds.bottom() == card.bottom() { px(14.) } else { px(0.) };
+            window.paint_quad(gpui::fill(bounds, color).corner_radii(gpui::Corners {
+                top_left: top,
+                top_right: top,
+                bottom_left: bottom,
+                bottom_right: bottom,
+            }));
+        },
+    )
+    .absolute()
+    .size_full()
+    .top_0()
+    .left_0()
+}
 
 /// CSS `outline: 2px solid var(--focus); outline-offset: -1px` without
 /// changing layout or hover borders. One pixel paints on either side.
@@ -187,6 +211,7 @@ impl gpui::Render for Tooltip {
 pub(crate) struct Toggle {
     id: ElementId,
     pill: Stateful<Div>,
+    focus_color: gpui::Hsla,
     flip: Flip,
 }
 
@@ -204,7 +229,10 @@ impl IntoElement for Toggle {
 
     fn into_element(self) -> Stateful<Div> {
         let flip = self.flip;
+        let color = self.focus_color;
         self.pill
+            .tab_index(0)
+            .focus_visible(move |style| focus_outline(style, color))
             .on_click(move |_, window, cx| flip(window, cx))
     }
 }
@@ -261,7 +289,7 @@ pub(crate) fn toggle(
                     inset: false,
                 }]),
         );
-    Toggle { id, pill, flip }
+    Toggle { id, pill, flip, focus_color: palette.focus.hsla() }
 }
 
 /// `.ui-checkbox`: 20px rounded box with a scaling check mark and a label.
@@ -350,6 +378,8 @@ pub(crate) fn checkbox(
         element
     } else {
         element
+            .tab_index(0)
+            .focus_visible(move |style| focus_outline(style, palette.focus.hsla()))
             .on_click(cx.listener(move |app, _, window, cx| on_change(app, !checked, window, cx)))
     }
 }
@@ -448,7 +478,10 @@ pub(crate) fn button(
     if disabled {
         element
     } else {
-        element.on_click(cx.listener(move |app, _, window, cx| on_click(app, (), window, cx)))
+        element
+            .tab_index(0)
+            .focus_visible(move |style| focus_outline(style, palette.focus.hsla()))
+            .on_click(cx.listener(move |app, _, window, cx| on_click(app, (), window, cx)))
     }
 }
 
@@ -506,10 +539,12 @@ pub(crate) fn stepper(
             // Keep the click off the row (a switch row would flip).
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if enabled {
-            button.on_click(cx.listener(move |app, _, window, cx| {
-                cx.stop_propagation();
-                on_step(app, up, window, cx);
-            }))
+            button.tab_index(0)
+                .focus_visible(move |style| focus_outline(style, p.focus.hsla()))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    on_step(app, up, window, cx);
+                }))
         } else {
             button
         }

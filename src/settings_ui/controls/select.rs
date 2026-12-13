@@ -440,29 +440,29 @@ pub(crate) fn select(
         .items_center()
         .justify_between()
         .gap(px(14.))
-        .pt(px(10.))
-        .pb(px(10.))
-        .border_1()
-        .border_color(TRANSPARENT.hsla())
         .map(|this| {
             if row {
-                // The card is the surface; the value and chevron answer the pointer.
-                this.min_h(px(58.)).pl(px(17.)).pr(px(15.)).rounded(px(14.))
+                this.min_h(px(58.))
+                    .py(px(11.))
+                    .pl(px(18.))
+                    .pr(px(16.))
+                    .rounded(px(14.))
+                    .when(!options.disabled && hover > 0., |el| {
+                        el.child(super::row_hover(p, hover))
+                    })
             } else {
-                this.pl(px(14.)).pr(px(12.)).rounded(px(12.)).bg(lerp(
-                    p.surface_2,
-                    p.surface_3,
-                    if options.disabled {
-                        0.
-                    } else {
-                        hover.max(visibility)
-                    },
-                )
-                .hsla())
+                let lit = if options.disabled { 0. } else { hover.max(visibility) };
+                this.py(px(10.))
+                    .border_1()
+                    .border_color(TRANSPARENT.hsla())
+                    .pl(px(14.))
+                    .pr(px(12.))
+                    .rounded(px(12.))
+                    .bg(lerp(p.surface_2, p.surface_3, lit).hsla())
             }
         })
         .text_color(p.text.hsla())
-        .track_focus(&state.read(cx).focus)
+        .track_focus(&state.read(cx).focus.clone().tab_stop(!options.disabled))
         .focus_visible(move |style| super::focus_outline(style, p.focus.hsla()))
         .when_some(options.trigger_height, |this, height| {
             this.h(px(height)).min_h(px(height))
@@ -727,6 +727,11 @@ pub(crate) fn select(
             }
             let opened = app.open_select.as_ref() == Some(&key_id);
             match event.keystroke.key.as_str() {
+                "tab" if opened => {
+                    close(app, &key_state, &key_id, key_preview.as_ref(), window, cx);
+                    // Let the enclosing focus scope advance from this trigger.
+                    return;
+                }
                 "escape" if opened => {
                     close(app, &key_state, &key_id, key_preview.as_ref(), window, cx)
                 }

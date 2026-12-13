@@ -2,7 +2,7 @@
 use crate::settings_ui::{
     SettingsApp, anim,
     assets::icon,
-    color::{TRANSPARENT, gray, lerp},
+    color::{gray, lerp},
     controls::{self, RangeOptions},
     style,
     theme::Tint,
@@ -60,6 +60,7 @@ pub(crate) fn card(cx: &App) -> Card {
             .min_w_0()
             .flex_shrink_0()
             .rounded(px(14.))
+            .overflow_hidden()
             .bg(p.surface_2.hsla()),
         rows: 0,
         rule: p.border.hsla(),
@@ -196,22 +197,15 @@ pub(crate) fn setting_row_with(
     match flip {
         None => row.child(text).child(control),
         Some((id, flip)) => {
-            // Inset wash: a full-bleed fill would square off the card's corners.
             let row_id = ElementId::from((id, SharedString::from("row")));
             let (pointer, hover, _) = controls::hover_tween(row_id.clone(), window, cx);
             let p = style::palette(cx);
-            let wash = div()
-                .absolute()
-                .top(px(4.))
-                .bottom(px(4.))
-                .left(px(8.))
-                .right(px(8.))
-                .rounded(px(10.))
-                .bg(lerp(TRANSPARENT, p.surface_3, hover).hsla());
             div().flex_shrink_0().child(controls::track_pointer(
                 row.id(row_id)
+                    .tab_index(0)
+                    .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                     .relative()
-                    .child(wash)
+                    .when(hover > 0., |el| el.child(controls::row_hover(p, hover)))
                     .child(text)
                     .child(control)
                     .on_click(move |_, window, cx| flip(window, cx)),
@@ -254,6 +248,8 @@ pub(crate) fn master_switch(
     controls::track_pointer(
         div()
             .id(strip_id)
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
             .on_click(move |_, window, cx| flip(window, cx))
             .flex()
             .items_center()
@@ -449,6 +445,10 @@ pub(crate) fn collapse(
         if open { height } else { 0. },
         anim::UI,
     );
+    if !open && animated_height <= 0.01 {
+        // Do not leave invisible descendants in the tab order.
+        return div().h(px(0.)).flex_shrink_0();
+    }
     div()
         .flex_shrink_0()
         .h(px(animated_height))
@@ -481,7 +481,7 @@ pub(crate) fn choice_card(
     );
     let focus = window
         .use_keyed_state((ElementId::from(id.clone()), "focus"), cx, |_, cx| {
-            cx.focus_handle()
+            cx.focus_handle().tab_stop(true)
         })
         .read(cx)
         .clone();
@@ -593,7 +593,7 @@ fn icon_tile(
     );
     let focus = window
         .use_keyed_state((ElementId::from(id.clone()), "focus"), cx, |_, cx| {
-            cx.focus_handle()
+            cx.focus_handle().tab_stop(true)
         })
         .read(cx)
         .clone();

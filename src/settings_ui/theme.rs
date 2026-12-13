@@ -68,7 +68,16 @@ impl Palette {
         let neutral_surface_2 = oklch(21.03, 0.0059, 285.89);
         let neutral_surface_3 = oklch(27.39, 0.0055, 286.03);
         let text = gray(98.51, 100.);
-        let danger = oklch(63.68, 0.2078, 25.33);
+        let danger = oklch(78., 0.13, 25.33);
+        // Pick the higher-contrast foreground for the user's Windows accent.
+        let linear = |c: f32| if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+        let rgb = wa.to_rgba();
+        let luminance = 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b);
+        let dark_ink = luminance > 0.17912878;
 
         let bg = mix_pct(neutral_bg, 97., wa);
         let surface = mix_pct(neutral_surface, 96., wa);
@@ -105,12 +114,12 @@ impl Palette {
             faint: oklch(44.19, 0.0146, 285.79),
             accent: wa,
             accent_text,
-            accent_strong: mix(wa, None, neutral_bg, Some(18.)),
+            accent_strong: mix_pct(wa, 90., if dark_ink { gray(100., 100.) } else { neutral_bg }),
             accent_soft: mix(wa, None, bg, Some(78.)),
             accent_soft_hover: mix(wa, None, bg, Some(72.)),
             success: oklch(69.59, 0.1491, 162.48),
             danger,
-            danger_hover: oklch(67., 0.22, 29.),
+            danger_hover: oklch(85., 0.09, 29.),
             surface_danger: mix_pct(danger, 10., surface_2),
             surface_danger_hover: mix_pct(danger, 18., surface_3),
             focus: wa,
@@ -119,7 +128,7 @@ impl Palette {
             shadow_faint: gray(0., 5.),
             scrim: gray(0., 60.),
             highlight_line: gray(100., 3.),
-            on_accent: gray(100., 100.),
+            on_accent: gray(if dark_ink { 0. } else { 100. }, 100.),
         };
         if mica {
             palette.apply_mica();

@@ -166,9 +166,9 @@ pub(crate) fn render(
                         window,
                         cx,
                     ))
-                    .row(mute)
-                    .row(unmute)
-                    .row(volume),
+                    .reveal("sound-mute-row", sounds.enabled, mute, window, cx)
+                    .reveal("sound-unmute-row", sounds.enabled, unmute, window, cx)
+                    .reveal("sound-volume-row", sounds.enabled, volume, window, cx),
             )
             .into_any_element(),
         form::block()
@@ -183,7 +183,7 @@ pub(crate) fn render(
                         window,
                         cx,
                     ))
-                    .row(tick),
+                    .reveal("sound-tick-row", app.snapshot.config.volume.sound.enabled, tick, window, cx),
             )
             .into_any_element(),
         form::block()

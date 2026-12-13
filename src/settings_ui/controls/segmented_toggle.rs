@@ -63,7 +63,7 @@ pub(crate) fn segmented_toggle(
             let (pointer, hover, _) = hover_tween(key.clone(), window, cx);
             let callback = callback.clone();
             let focus = window
-                .use_keyed_state((key.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+                .use_keyed_state((key.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true))
                 .read(cx)
                 .clone();
             let key_callback = callback.clone();

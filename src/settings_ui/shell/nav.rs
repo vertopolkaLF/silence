@@ -283,10 +283,8 @@ impl Nav {
             self.expanded_module = Some(module);
         }
         if let Some(current) = self.transition {
-            if current.to != next {
-                // The latest user intent replaces any older queued tab.
-                self.pending_tab = Some(next);
-            }
+            // Clicking the in-flight destination also cancels an older request.
+            self.pending_tab = (current.to != next).then_some(next);
             return;
         }
         if self.active_tab == next {
@@ -298,11 +296,15 @@ impl Nav {
     /// Opens a group, or closes it when it is already the open one.
     /// The other group closes so the sidebar never stacks both lists.
     pub fn toggle_module_group(&mut self, module: ModuleId) {
-        self.expanded_module = if self.expanded_module == Some(module) {
-            None
+        if let Some(active) = self.active_tab.module() {
+            // Keep the selected page visible when switching accordions.
+            let next = if active == module { self.active_tab } else { module_tabs(module)[0] };
+            self.select(next);
+        } else if self.expanded_module == Some(module) {
+            self.expanded_module = None;
         } else {
-            Some(module)
-        };
+            self.expanded_module = Some(module);
+        }
     }
 
     fn start(&mut self, next: SettingsTab) {

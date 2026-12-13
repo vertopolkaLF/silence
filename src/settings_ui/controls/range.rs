@@ -127,7 +127,7 @@ fn build(
         hovered_since: None,
         dragging: false,
         value: 0.,
-        focus: cx.focus_handle(),
+        focus: cx.focus_handle().tab_stop(true),
     });
     state.update(cx, |state, _| {
         if !state.dragging {
@@ -237,6 +237,29 @@ fn build(
     .size_full();
     let width = f32::from(down_state.read(cx).bounds.size.width);
     let left = (progress * width - 6.).clamp(3., (width - 3.).max(3.)) - 3.;
+    // Match the actual glyph advances, including units and inherited values.
+    // Fade spatially so the thumb follows the pointer without a delayed tween.
+    let measure = |text: &SharedString| {
+        let mut font = gpui::font(crate::settings_ui::theme::FONT_TEXT);
+        font.weight = FontWeight(650.);
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color: p.text.hsla(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(window.text_system().shape_line(text.clone(), px(14.), &[run], None).width)
+    };
+    let center = left + 3.;
+    let value_end = width - inset;
+    let mut distance = (value_end - measure(&options.value_label) - center).max(center - value_end);
+    if !compact {
+        let label_end = inset + measure(&options.label) + if options.icon.is_some() { 26. } else { 0. };
+        distance = distance.min((inset - center).max(center - label_end));
+    }
+    let thumb_opacity = 0.45 + 0.55 * ((distance - 3. * scale) / 3.).clamp(0., 1.);
     let focus = down_state.read(cx).focus.clone();
     let key_state = down_state.clone();
     let key_options = options.clone();
@@ -350,6 +373,7 @@ fn build(
         .child(
             div()
                 .absolute()
+                .opacity(thumb_opacity)
                 .top(px((height - thumb_height * scale) / 2.))
                 .left(px(left + (6. - 6. * scale) / 2.))
                 .w(px(6. * scale))

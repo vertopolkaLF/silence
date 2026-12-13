@@ -150,6 +150,8 @@ fn module_header(
 
     div()
         .id(("nav-group", module.index()))
+        .tab_index(0)
+        .focus_visible(move |style| controls::focus_outline(style, palette.focus.hsla()))
         .h(px(PRIMARY_H))
         .flex_shrink_0()
         .flex()
@@ -244,6 +246,10 @@ fn module_switch(
     );
     div()
         .id(("nav-module-switch", module.index()))
+        .when(!locked, |el| {
+            el.tab_index(0)
+                .focus_visible(move |style| controls::focus_outline(style, palette.focus.hsla()))
+        })
         .flex_shrink_0()
         .w(px(34.))
         .h(px(28.))
@@ -335,6 +341,10 @@ fn nav_item(
 
     div()
         .id(("nav-item", key))
+        .when(!nested || app.nav.expanded_module == tab.module(), |el| {
+            el.tab_index(0)
+                .focus_visible(move |style| controls::focus_outline(style, palette.focus.hsla()))
+        })
         .relative()
         .flex()
         .items_center()

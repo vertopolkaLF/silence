@@ -138,12 +138,27 @@ pub(crate) fn render(
                             window,
                             cx,
                         )
-                        .row(color_mode),
-                )
-                .child(form::footnote(
-                    "Scroll over the icon to change the volume. Clicks are set on Wheel & clicks.",
-                    cx,
-                )),
+                        .row(color_mode)
+                        .row(form::setting_row(
+                            "Tray controls",
+                            Some("Scroll over the icon to change the volume."),
+                            controls::button(
+                                "volume-tray-clicks",
+                                controls::ButtonKind::Tonal,
+                                Some("mouse-linear"),
+                                Some("Wheel & clicks".into()),
+                                false,
+                                window,
+                                cx,
+                                |app, _, _, cx| {
+                                    app.nav.select(crate::settings_ui::shell::nav::SettingsTab::VolumeWheel);
+                                    cx.notify();
+                                },
+                            ),
+                            window,
+                            cx,
+                        )),
+                ),
         )
         .child(popup)
         .into_any_element()]

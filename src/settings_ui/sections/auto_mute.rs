@@ -230,7 +230,7 @@ pub(crate) fn render(
         .items_center()
         .gap(px(7.))
         .flex_shrink_0()
-        .opacity(1. - 0.6 * disabled)
+        .opacity(1. - 0.32 * disabled)
         .child(style::desc("after", cx))
         .child(number)
         .child(style::desc("min", cx));

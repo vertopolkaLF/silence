@@ -45,9 +45,9 @@ use windows::{
             },
             Gdi::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-                DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
-                EnumFontFamiliesExW, GetMonitorInfoW, HBITMAP, HDC, HMONITOR, LOGFONTW,
-                MONITORINFO, SelectObject, TEXTMETRICW,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
+                GetMonitorInfoW, HBITMAP, HDC, HMONITOR,
+                MONITORINFO, SelectObject,
             },
         },
         Media::Audio::{

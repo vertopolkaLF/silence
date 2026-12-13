@@ -52,6 +52,32 @@ pub(super) fn render(
     };
     match look.detail {
         Detail::None => {}
+        Detail::Signal => {
+            let y = (h - 20.) / 2.;
+            layer = layer
+                .child(line(0., y - 3., 7., 26., ink, 0.04))
+                .child(line(0., y - 1., 5., 22., ink, 0.09))
+                .child(line(0., y, 3., 20., ink, 1.));
+        }
+        Detail::Silk(muted) => {
+            if look.has_icon && !look.has_text {
+                for (i, peak) in [8., 15., 24., 12., 20., 28., 18., 10., 19., 11., 6.]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let beat = (phase * std::f32::consts::TAU * 2. + i as f32 * 1.3).sin();
+                    let bar = if muted { 3. } else { peak * (0.7 + 0.3 * beat) };
+                    layer = layer.child(line(
+                        60. + i as f32 * 6.,
+                        (h - bar) / 2.,
+                        3.,
+                        bar,
+                        if muted { 0xff9189 } else { 0x9fffd6 },
+                        1.,
+                    ));
+                }
+            }
+        }
         Detail::Terminal => {
             // Move one scan-line spacing every 800 ms. Extra rows beyond both
             // edges keep the clipped pattern identical when the offset wraps.

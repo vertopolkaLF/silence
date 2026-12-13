@@ -243,7 +243,10 @@ fn create(cx: &mut App) -> Option<(WindowHandle<PopupView>, HWND)> {
                 point(px(0.), px(0.)),
                 size(
                     px(CARD_W + GUTTER * 2.0),
-                    px(max_card_height() + GUTTER * 2.0),
+                    px(crate::volume_popup::window_height(
+                        crate::volume_popup::card_align(crate::volume_popup::last_anchor()),
+                        max_card_height(),
+                    )),
                 ),
             ))),
             titlebar: None,
@@ -331,7 +334,7 @@ fn set_region(hwnd: HWND, anchor: RECT, card_h: f32) {
     let top =
         crate::volume_popup::card_top(align, crate::volume_popup::max_card_height(anchor), card_h);
     // The appear slide moves the card a few pixels; the gutter covers it.
-    crate::volume_popup::set_card_region(hwnd, top, top + card_h);
+    crate::volume_popup::set_card_region(hwnd, align, top, top + card_h);
 }
 
 fn luminosity(light: bool) -> u8 {
@@ -1559,8 +1562,9 @@ impl Render for PopupView {
         // in from the taskbar side.
         let align = crate::volume_popup::card_align(crate::volume_popup::last_anchor());
         let slide = match align {
-            crate::volume_popup::CardAlign::Start => -8.0,
-            _ => 8.0,
+            crate::volume_popup::CardAlign::Start => -crate::volume_popup::TASKBAR_GAP,
+            crate::volume_popup::CardAlign::End => crate::volume_popup::TASKBAR_GAP,
+            crate::volume_popup::CardAlign::Center => 8.0,
         } * (1.0 - t);
         let card_y = crate::volume_popup::card_top(align, max_card_height(), height) + slide;
         self.apps

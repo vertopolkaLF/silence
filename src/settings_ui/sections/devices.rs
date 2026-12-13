@@ -1117,6 +1117,8 @@ fn device_row(
                 controls::track_pointer(
                     div()
                         .id(default_id)
+                        .tab_index(0)
+                        .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                         .h(px(26.))
                         .px(px(11.))
                         .flex()
@@ -1325,6 +1327,8 @@ fn device_row(
     controls::track_pointer(
         div()
             .id(key)
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -1926,7 +1930,7 @@ fn action(
         ),
     };
     let focus = window
-        .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+        .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true))
         .read(cx)
         .clone();
     controls::track_pointer(

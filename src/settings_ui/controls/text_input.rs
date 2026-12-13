@@ -129,7 +129,7 @@ pub(crate) fn text_input(
     let init_options = options.clone();
     let init_callback = callback.clone();
     let input = window.use_keyed_state(id, cx, move |window, cx| {
-        let focus_handle = cx.focus_handle();
+        let focus_handle = cx.focus_handle().tab_stop(true);
         cx.on_focus(
             &focus_handle,
             window,

@@ -142,7 +142,7 @@ pub(crate) fn render(
             &app.snapshot.config.advanced.indicator_device,
             &app.snapshot.config.advanced.audio_device_name_display,
         ))
-        .row("Microphone to show"),
+        .row("Microphone for tray and overlay"),
         app,
         window,
         cx,
@@ -182,11 +182,7 @@ pub(crate) fn render(
                             window,
                             cx,
                         )),
-                )
-                .child(form::footnote(
-                    "The chosen microphone is the one the tray icon and the overlay show.",
-                    cx,
-                )),
+                ),
         );
 
     let show = controls::toggle(
@@ -343,7 +339,7 @@ fn app_row(
         .use_keyed_state(
             (ElementId::from(button_id.clone()), "focus"),
             cx,
-            |_, cx| cx.focus_handle(),
+            |_, cx| cx.focus_handle().tab_stop(true),
         )
         .read(cx)
         .clone();

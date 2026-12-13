@@ -117,9 +117,9 @@ pub(crate) fn render(
 ) -> Vec<AnyElement> {
     let o = app.snapshot.config.overlay.clone();
     let p = app.palette;
-    let custom = o.theme == crate::gpui_overlay::theme::CUSTOM;
-    let has_icon = matches!(o.variant.as_str(), "MicIcon" | "IconText");
-    let has_text = matches!(o.variant.as_str(), "IconText" | "Text");
+    let supports_dot = o.theme == crate::gpui_overlay::theme::DEFAULT_THEME;
+    let has_icon = matches!(o.variant.as_str(), "MicIcon" | "IconText") || (!supports_dot && o.variant == "Dot");
+    let has_text = matches!(o.variant.as_str(), "IconText" | "Text") || (!supports_dot && o.variant == "Dot");
     let enable = controls::toggle("overlay-enable", o.enabled, window, cx, |app, v, _, cx| {
         app.update_config(cx, |c| c.overlay.enabled = v)
     });
@@ -210,24 +210,34 @@ pub(crate) fn render(
         .flex_col()
         .flex_shrink_0()
         .max_w(px(720.))
-        .child(form::page_title("Overlay", None))
-        .child(form::master_switch(
-            "overlay-master",
-            "monitor-bold",
-            "Show the microphone overlay",
-            o.enabled,
-            enable,
-            window,
-            cx,
-        ))
+        .child(form::page_title("Microphone overlay", Some(enable.into_any_element())))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
                 .gap(px(SECTION_GAP))
-                .mt(px(SECTION_GAP))
                 .opacity(dim)
+                .child(super::themes::display_preview(
+                    app, super::themes::Target::Microphone, window, cx,
+                ))
+                .child(
+                    form::block()
+                        .child(form::section_heading("Position", cx))
+                        .child(
+                            form::card(cx)
+                                .row(display)
+                                .row(position_x)
+                                .row(position_y)
+                                .row(form::setting_row(
+                                    "Move overlay",
+                                    Some("Shows the overlay until this is turned off."),
+                                    positioning,
+                                    window,
+                                    cx,
+                                )),
+                        ),
+                )
                 .child(
                     form::block()
                         .child(form::section_heading("When to show", cx))
@@ -249,23 +259,6 @@ pub(crate) fn render(
                                     cx,
                                 )),
                         ),
-                )
-                .child(
-                    form::block()
-                        .child(form::section_heading("Position", cx))
-                        .child(
-                            form::card(cx)
-                                .row(display)
-                                .row(position_x)
-                                .row(position_y)
-                                .row(form::setting_row(
-                                    "Move overlay",
-                                    Some("Shows the overlay until this is turned off."),
-                                    positioning,
-                                    window,
-                                    cx,
-                                )),
-                        ),
                 ),
         );
     let mut variants = div().w_full().flex().gap(px(8.));
@@ -275,7 +268,7 @@ pub(crate) fn render(
         ("Text", "Text"),
         ("Dot", "Dot"),
     ] {
-        if value == "Dot" && !custom {
+        if value == "Dot" && !supports_dot {
             continue;
         }
         // A miniature overlay: a dark chip showing the live state with the
@@ -324,7 +317,7 @@ pub(crate) fn render(
         variants = variants.child(form::choice_card(
             format!("overlay-variant-{value}").into(),
             label,
-            o.variant == value || (value == "IconText" && !custom && o.variant == "Dot"),
+            o.variant == value || (value == "IconText" && !supports_dot && o.variant == "Dot"),
             preview,
             window,
             cx,
@@ -408,140 +401,6 @@ pub(crate) fn render(
             cx.notify();
         },
     );
-    let mut fonts = app
-        .snapshot
-        .system_fonts
-        .iter()
-        .map(|f| SelectOption::new(f.family.clone(), f.family.clone()))
-        .collect::<Vec<_>>();
-    if !o.text_font.is_empty()
-        && !fonts
-            .iter()
-            .any(|f| f.value.eq_ignore_ascii_case(&o.text_font))
-    {
-        fonts.insert(
-            0,
-            SelectOption::new(o.text_font.clone(), o.text_font.clone()),
-        );
-    }
-    // Hovering a font tries it on the live overlay; rendering every row in
-    // its own font froze the window with a few hundred installed families.
-    let mut font_options = SelectOptions::new(fonts).on_preview(|app, value, _, cx| {
-        app.update_config(cx, |c| c.overlay.text_font = value.to_string())
-    });
-    font_options.searchable = true;
-    let font = choose(
-        "overlay-font",
-        "Font",
-        o.text_font.clone(),
-        font_options,
-        app,
-        window,
-        cx,
-        |o, v| o.text_font = v,
-    );
-    let weight = slider(
-        "overlay-weight",
-        "Font weight",
-        o.text_font_weight as f64,
-        100.,
-        900.,
-        100.,
-        "",
-        window,
-        cx,
-        |o, v| o.text_font_weight = v as u16,
-    );
-    let mut icon_style = options(&[
-        ("Colored", "Colored", "pallete-2-linear"),
-        ("Monochrome", "Monochrome", "ic-baseline-contrast"),
-        ("SystemColor", "System color", "widget-linear"),
-    ]);
-    icon_style.disabled = !has_icon;
-    let icon_style = choose(
-        "overlay-icon-style",
-        "Icon style",
-        o.icon_style.clone(),
-        icon_style,
-        app,
-        window,
-        cx,
-        |o, v| o.icon_style = v,
-    );
-    let background = choose(
-        "overlay-background",
-        "Background",
-        o.background_style.clone(),
-        options(&[
-            ("Dark", "Dark", "moon-linear"),
-            ("Light", "Light", "sun-2-linear"),
-        ]),
-        app,
-        window,
-        cx,
-        |o, v| o.background_style = v,
-    );
-    let border = form::setting_row(
-        "Show border",
-        None,
-        controls::toggle("overlay-border", o.show_border, window, cx, |app, v, _, cx| {
-            app.update_config(cx, |c| c.overlay.show_border = v)
-        }),
-        window,
-        cx,
-    );
-    let background_opacity = slider(
-        "overlay-bg-opacity",
-        "Background opacity",
-        o.background_opacity as f64,
-        0.,
-        100.,
-        5.,
-        "%",
-        window,
-        cx,
-        |o, v| o.background_opacity = v as u8,
-    );
-    let opacity = slider(
-        "overlay-opacity",
-        "Opacity",
-        o.content_opacity as f64,
-        20.,
-        100.,
-        5.,
-        "%",
-        window,
-        cx,
-        |o, v| o.content_opacity = v as u8,
-    );
-    // The Custom theme's knobs open as more rows of the Appearance card. The
-    // font rows exist only while the overlay has text; their rules fold away
-    // with them.
-    let font_rows = form::collapse(
-        "overlay-font-collapse",
-        has_text,
-        div()
-            .child(style::divider(cx))
-            .child(font)
-            .child(style::divider(cx))
-            .child(weight),
-        window,
-        cx,
-    );
-    let custom_content = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .child(icon_style)
-        .child(style::divider(cx))
-        .child(background)
-        .child(font_rows)
-        .child(style::divider(cx))
-        .child(background_opacity)
-        .child(style::divider(cx))
-        .child(border)
-        .child(style::divider(cx))
-        .child(opacity);
     let radius = slider(
         "overlay-radius",
         "Border radius",
@@ -562,17 +421,9 @@ pub(crate) fn render(
         .child(form::section_heading("Appearance", cx))
         .child(
             form::card(cx)
-                .row(super::themes::theme_link(
-                    "overlay-theme",
-                    super::themes::Target::Microphone,
-                    &o.theme,
-                    window,
-                    cx,
-                ))
                 .row(card_field("Overlay style", variants))
-                .row(form::row_box().child(labels))
-                .row(form::row_box().child(icons))
-                .reveal("overlay-custom-collapse", custom, custom_content, window, cx)
+                .reveal("overlay-labels", has_text, form::row_box().child(labels), window, cx)
+                .reveal("overlay-icons", has_icon, form::row_box().child(icons), window, cx)
                 .reveal(
                     "overlay-radius-collapse",
                     crate::gpui_overlay::theme::supports_corner_radius(&o.theme),

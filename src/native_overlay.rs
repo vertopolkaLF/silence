@@ -13,20 +13,13 @@ use windows::Win32::{
     Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     System::Threading::GetCurrentProcessId,
     Graphics::{
-        Dwm::{
-            DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED, DWMSBT_NONE,
-            DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-            DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
-        },
+        Dwm::{DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute},
         Gdi::{
             BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
             PAINTSTRUCT,
         },
     },
     UI::{
-        Controls::MARGINS,
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, VK_LBUTTON},
         WindowsAndMessaging::*,
@@ -75,11 +68,6 @@ struct NativeOverlay {
     pending_single_click: bool,
     suppress_next_left_up: bool,
     suppress_next_click_after_drag: bool,
-    acrylic: bool,
-    chrome_dark: bool,
-    /// Whole-window alpha. Only the acrylic theme fades this way: DWM's
-    /// backdrop ignores GPUI's opacity.
-    window_alpha: u8,
 }
 // HWND is only operated on its GPUI thread, or through asynchronous Win32 positioning.
 unsafe impl Send for NativeOverlay {}
@@ -146,8 +134,6 @@ pub(super) fn attach(
     native.last_surface = None;
     native.presented = false;
     native.awaiting_first_paint = true;
-    native.acrylic = false;
-    native.window_alpha = 255;
     native.apply_click_through();
     // Apply the measured warm-up position before ShowWindow can expose it.
     native.apply_layout();
@@ -189,9 +175,6 @@ pub(super) fn prepare(
         pending_single_click: false,
         suppress_next_left_up: false,
         suppress_next_click_after_drag: false,
-        acrylic: false,
-        chrome_dark: true,
-        window_alpha: 255,
     };
     *OVERLAY.lock().unwrap() = Some(native);
     Ok(())
@@ -359,34 +342,6 @@ pub(super) fn pointer_over_card() -> bool {
         && overlay.presented
         && !overlay.hwnd.0.is_null()
         && overlay.contains(cursor.x, cursor.y - overlay.slide_offset())
-}
-
-/// Whole-window opacity, for the acrylic theme's fade on hover.
-pub(super) fn set_window_alpha(alpha: f32) {
-    let mut guard = OVERLAY.lock().unwrap();
-    let Some(overlay) = guard.as_mut() else {
-        return;
-    };
-    let alpha = (alpha.clamp(0., 1.) * 255.).round() as u8;
-    if overlay.window_alpha == alpha || overlay.hwnd.0.is_null() {
-        return;
-    }
-    overlay.window_alpha = alpha;
-    overlay.apply_window_alpha();
-}
-
-/// Returns false while the HWND is not attached yet.
-pub(super) fn set_chrome(acrylic: bool, dark: bool) -> bool {
-    let mut guard = OVERLAY.lock().unwrap();
-    let Some(overlay) = guard.as_mut() else {
-        return false;
-    };
-    if overlay.acrylic != acrylic || overlay.chrome_dark != dark {
-        overlay.acrylic = acrylic;
-        overlay.chrome_dark = dark;
-        overlay.apply_chrome();
-    }
-    true
 }
 
 fn queue_action(binding: crate::OverlayActionBinding) {
@@ -660,104 +615,11 @@ impl NativeOverlay {
             if style != next_style {
                 let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_style);
                 if click_through {
-                    // Opacity lives in GPUI; this alpha enables Win32 hit testing
-                    // (and carries the acrylic theme's fade on hover).
-                    let _ = SetLayeredWindowAttributes(
-                        self.hwnd,
-                        COLORREF(0),
-                        self.window_alpha,
-                        LWA_ALPHA,
-                    );
+                    // Keep the layered window opaque. GPUI and the brush
+                    // manage hover fading independently of click-through.
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
                 }
             }
-        }
-        if self.acrylic {
-            self.apply_chrome();
-        }
-    }
-
-    fn apply_window_alpha(&self) {
-        unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
-            // Only a layered (pass-through) window has a window alpha.
-            if style & WS_EX_LAYERED.0 as i32 != 0 {
-                let _ =
-                    SetLayeredWindowAttributes(self.hwnd, COLORREF(0), self.window_alpha, LWA_ALPHA);
-            }
-        }
-    }
-
-    fn apply_chrome(&self) {
-        unsafe {
-            let extend = if self.acrylic { -1 } else { 0 };
-            let _ = DwmExtendFrameIntoClientArea(
-                self.hwnd,
-                &MARGINS {
-                    cxLeftWidth: extend,
-                    cxRightWidth: extend,
-                    cyTopHeight: extend,
-                    cyBottomHeight: extend,
-                },
-            );
-            // DWMWA_COLOR_NONE drops the hairline and any caption tint;
-            // DWMWA_COLOR_DEFAULT restores them.
-            let color: u32 = if self.acrylic {
-                0xFFFF_FFFE
-            } else {
-                0xFFFF_FFFF
-            };
-            for attribute in [DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR] {
-                let _ = DwmSetWindowAttribute(
-                    self.hwnd,
-                    attribute,
-                    &color as *const _ as _,
-                    size_of::<u32>() as u32,
-                );
-            }
-            let dark_mode = i32::from(self.chrome_dark);
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_mode as *const _ as _,
-                size_of::<i32>() as u32,
-            );
-            // ROUND is the largest radius DWM will put on a borderless popup.
-            let corners = if self.acrylic {
-                DWMWCP_ROUND
-            } else {
-                DWMWCP_DONOTROUND
-            };
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corners as *const _ as _,
-                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            );
-            let backdrop = if self.acrylic {
-                DWMSBT_TRANSIENTWINDOW
-            } else {
-                DWMSBT_NONE
-            };
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &backdrop as *const _ as _,
-                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-            );
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            // Backdrops fall back to a flat fill on inactive frames, and this
-            // window never activates; the wndproc keeps the frame "active".
-            // NC rendering stays disabled (see attach), which keeps DWM's
-            // compact inactive shadow instead of the large active-window one.
-            let _ = PostMessageW(self.hwnd, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
         }
     }
 
@@ -849,15 +711,6 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCACTIVATE => {
-            let acrylic = OVERLAY
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|overlay| overlay.acrylic);
-            let wparam = if acrylic { WPARAM(1) } else { wparam };
-            unsafe { forward_window_message(hwnd, msg, wparam, lparam) }
-        }
         WM_NCHITTEST => {
             // The transparent shadow gutter must never steal clicks from another app.
             let x = lparam.0 as i16 as i32;

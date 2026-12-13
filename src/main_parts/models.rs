@@ -1207,29 +1207,13 @@ pub struct OverlayConfig {
     pub muted_label: String,
     #[serde(default = "default_overlay_unmuted_label")]
     pub unmuted_label: String,
-    #[serde(default = "default_overlay_text_font")]
-    pub text_font: String,
-    #[serde(default = "default_overlay_text_font_weight")]
-    pub text_font_weight: u16,
     #[serde(default = "default_overlay_variant")]
     pub variant: String,
     #[serde(default = "crate::overlay_icons::default_overlay_icon_pair")]
     pub icon_pair: String,
-    #[serde(default = "default_overlay_icon_style")]
-    pub icon_style: String,
-    #[serde(default = "default_overlay_background_style")]
-    pub background_style: String,
-    #[serde(default = "default_overlay_background_opacity")]
-    pub background_opacity: u8,
-    #[serde(default = "default_overlay_content_opacity")]
-    pub content_opacity: u8,
-    #[serde(default = "default_overlay_border_radius")]
-    pub border_radius: u8,
     /// Per-theme overrides; absent entries retain the theme's original geometry.
     #[serde(default)]
     pub corner_radii: std::collections::BTreeMap<String, u8>,
-    #[serde(default = "default_overlay_show_border")]
-    pub show_border: bool,
     /// Turns see-through while the pointer is over it (pass-through mode only).
     #[serde(default = "default_true")]
     pub fade_on_hover: bool,
@@ -1279,11 +1263,6 @@ pub struct OverlayDisplay {
     pub primary: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SystemFont {
-    pub family: String,
-}
-
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
@@ -1298,17 +1277,9 @@ impl Default for OverlayConfig {
             show_text: false,
             muted_label: default_overlay_muted_label(),
             unmuted_label: default_overlay_unmuted_label(),
-            text_font: default_overlay_text_font(),
-            text_font_weight: default_overlay_text_font_weight(),
             variant: default_overlay_variant(),
             icon_pair: crate::overlay_icons::default_overlay_icon_pair(),
-            icon_style: default_overlay_icon_style(),
-            background_style: default_overlay_background_style(),
-            background_opacity: default_overlay_background_opacity(),
-            content_opacity: default_overlay_content_opacity(),
-            border_radius: default_overlay_border_radius(),
             corner_radii: std::collections::BTreeMap::new(),
-            show_border: default_overlay_show_border(),
             fade_on_hover: true,
             behaviour: default_overlay_behaviour(),
             single_click: default_overlay_single_click(),
@@ -1356,7 +1327,7 @@ fn default_overlay_scale() -> u32 {
 }
 
 fn default_overlay_theme() -> String {
-    crate::gpui_overlay::theme::CUSTOM.to_string()
+    crate::gpui_overlay::theme::DEFAULT_THEME.to_string()
 }
 
 fn default_overlay_muted_label() -> String {
@@ -1367,40 +1338,8 @@ fn default_overlay_unmuted_label() -> String {
     "Microphone on".to_string()
 }
 
-fn default_overlay_text_font() -> String {
-    gpui_overlay::fonts::DEFAULT.to_string()
-}
-
-fn default_overlay_text_font_weight() -> u16 {
-    700
-}
-
 fn default_overlay_variant() -> String {
     "MicIcon".to_string()
-}
-
-fn default_overlay_icon_style() -> String {
-    "Colored".to_string()
-}
-
-fn default_overlay_background_style() -> String {
-    "Dark".to_string()
-}
-
-fn default_overlay_background_opacity() -> u8 {
-    90
-}
-
-fn default_overlay_content_opacity() -> u8 {
-    100
-}
-
-fn default_overlay_border_radius() -> u8 {
-    6
-}
-
-fn default_overlay_show_border() -> bool {
-    true
 }
 
 fn default_overlay_behaviour() -> String {
@@ -1413,75 +1352,6 @@ fn default_overlay_single_click() -> OverlayActionBinding {
         target: None,
         target_2: None,
     }
-}
-
-pub fn system_fonts() -> Vec<SystemFont> {
-    let mut families = Vec::<String>::new();
-    unsafe {
-        let hdc = CreateCompatibleDC(None);
-        if !hdc.0.is_null() {
-            let mut logfont = LOGFONTW {
-                lfCharSet: DEFAULT_CHARSET,
-                ..Default::default()
-            };
-            let _ = EnumFontFamiliesExW(
-                hdc,
-                &mut logfont,
-                Some(collect_system_font),
-                LPARAM(&mut families as *mut _ as isize),
-                0,
-            );
-            let _ = DeleteDC(hdc);
-        }
-    }
-
-    families.extend(
-        gpui_overlay::fonts::FAMILIES
-            .iter()
-            .map(|family| (*family).to_string()),
-    );
-    families.sort_by_key(|family| family.to_ascii_lowercase());
-    families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-
-    if families.is_empty() {
-        families = vec![
-            "Segoe UI".to_string(),
-            "Arial".to_string(),
-            "Calibri".to_string(),
-            "Tahoma".to_string(),
-            "Verdana".to_string(),
-        ];
-    }
-
-    families
-        .into_iter()
-        .map(|family| SystemFont { family })
-        .collect()
-}
-
-unsafe extern "system" fn collect_system_font(
-    logfont: *const LOGFONTW,
-    _text_metric: *const TEXTMETRICW,
-    _font_type: u32,
-    lparam: LPARAM,
-) -> i32 {
-    if logfont.is_null() || lparam.0 == 0 {
-        return 1;
-    }
-
-    let families = unsafe { &mut *(lparam.0 as *mut Vec<String>) };
-    let face = unsafe { wide_buf_to_string(&(*logfont).lfFaceName) };
-    if face.is_empty() || face.starts_with('@') {
-        return 1;
-    }
-
-    families.push(face);
-    1
-}
-
-fn wide_buf_to_string(buf: &[u16]) -> String {
-    let len = buf.iter().position(|ch| *ch == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len]).trim().to_string()
 }
 
 pub fn overlay_displays() -> Vec<OverlayDisplay> {
@@ -1777,7 +1647,7 @@ fn default_volume_osd_enabled() -> bool {
 }
 
 fn default_volume_osd_theme() -> String {
-    "Windows".to_string()
+    default_overlay_theme()
 }
 
 fn default_volume_osd_display() -> String {
@@ -1979,21 +1849,6 @@ pub struct VolumeOsdConfig {
     /// Per-theme corner radius overrides, like `OverlayConfig::corner_radii`.
     #[serde(default)]
     pub corner_radii: std::collections::BTreeMap<String, u8>,
-    // Custom theme look, same fields as the mic overlay's custom theme.
-    #[serde(default = "default_overlay_text_font")]
-    pub text_font: String,
-    #[serde(default = "default_overlay_text_font_weight")]
-    pub text_font_weight: u16,
-    #[serde(default = "default_volume_osd_icon_style")]
-    pub icon_style: String,
-    #[serde(default = "default_volume_osd_background_style")]
-    pub background_style: String,
-    #[serde(default = "default_volume_osd_background_opacity")]
-    pub background_opacity: u8,
-    #[serde(default = "default_volume_osd_content_opacity")]
-    pub content_opacity: u8,
-    #[serde(default = "default_volume_osd_show_border")]
-    pub show_border: bool,
     /// Turns see-through while the pointer is over it.
     #[serde(default = "default_true")]
     pub fade_on_hover: bool,
@@ -2001,21 +1856,6 @@ pub struct VolumeOsdConfig {
 
 fn default_volume_osd_scale() -> u32 {
     100
-}
-fn default_volume_osd_icon_style() -> String {
-    "SystemColor".to_string()
-}
-fn default_volume_osd_background_style() -> String {
-    "Dark".to_string()
-}
-fn default_volume_osd_background_opacity() -> u8 {
-    96
-}
-fn default_volume_osd_content_opacity() -> u8 {
-    100
-}
-fn default_volume_osd_show_border() -> bool {
-    true
 }
 
 impl Default for VolumeOsdConfig {
@@ -2032,13 +1872,6 @@ impl Default for VolumeOsdConfig {
             show_on_lock_keys: true,
             scale: default_volume_osd_scale(),
             corner_radii: Default::default(),
-            text_font: default_overlay_text_font(),
-            text_font_weight: default_overlay_text_font_weight(),
-            icon_style: default_volume_osd_icon_style(),
-            background_style: default_volume_osd_background_style(),
-            background_opacity: default_volume_osd_background_opacity(),
-            content_opacity: default_volume_osd_content_opacity(),
-            show_border: default_volume_osd_show_border(),
             fade_on_hover: true,
         }
     }

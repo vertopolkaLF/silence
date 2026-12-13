@@ -86,7 +86,6 @@ pub(crate) fn render(
             update_and_preview(app, cx, |music| music.duration_ms = ms.clamp(1_000, 10_000));
         },
     );
-    let dim = form::governed_opacity("music-governed", music.enabled, window, cx);
     let master = form::master_switch(
         "music-master",
         "vinyl-bold",
@@ -102,7 +101,6 @@ pub(crate) fn render(
         .flex_shrink_0()
         .gap(px(form::SECTION_GAP))
         .mt(px(form::SECTION_GAP))
-        .opacity(dim)
         .child(
             form::block()
                 .child(form::section_heading("Show it when", cx))
@@ -146,6 +144,6 @@ pub(crate) fn render(
     vec![column()
         .child(form::page_title("Music", None))
         .child(master)
-        .child(governed)
+        .child(form::collapse("music-governed", music.enabled, governed, window, cx))
         .into_any_element()]
 }

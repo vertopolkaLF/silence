@@ -93,7 +93,7 @@ pub(crate) enum Command {
 pub struct VolumeOsdStyle {
     /// Catalogue id: `Windows`, `MaterialYou`, `Cute`, `CuteSticker`, `Neon`,
     /// `Brutalism`, `Terminal`, `Blueprint`, `Cassette`, `Arcade`, `Paper`,
-    /// `Frosted`, `Porcelain`, `Radar`, `Custom`.
+    /// `Frosted`, `Porcelain`, `Radar`, `Silk`, `Studio76`, `Punch`, `Orbit`, `EPaper`, `Airline`, `silence!`, `Opal`.
     pub theme: String,
     /// `Primary`, `MonitorN`, or `cursor`.
     pub display: String,
@@ -114,43 +114,12 @@ pub struct VolumeOsdStyle {
     pub show_media: bool,
     /// Turns see-through while the pointer is over the card.
     pub fade_on_hover: bool,
-    /// The Custom theme's look.
-    pub custom: CustomLook,
-}
-
-/// Same knobs as the mic overlay's Custom theme.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CustomLook {
-    pub font: String,
-    pub weight: u16,
-    /// `Colored`, `Monochrome` or `SystemColor`.
-    pub icon_style: String,
-    pub light_background: bool,
-    /// 0.0–1.0
-    pub background_opacity: f32,
-    /// 0.2–1.0, applies to the whole card.
-    pub content_opacity: f32,
-    pub border: bool,
-}
-
-impl Default for CustomLook {
-    fn default() -> Self {
-        Self {
-            font: String::new(),
-            weight: 500,
-            icon_style: "SystemColor".to_string(),
-            light_background: false,
-            background_opacity: 0.96,
-            content_opacity: 1.0,
-            border: true,
-        }
-    }
 }
 
 impl Default for VolumeOsdStyle {
     fn default() -> Self {
         Self {
-            theme: "Windows".to_string(),
+            theme: crate::gpui_overlay::theme::DEFAULT_THEME.to_string(),
             display: crate::OVERLAY_DISPLAY_PRIMARY.to_string(),
             position_x: 50.0,
             position_y: 92.0,
@@ -161,7 +130,6 @@ impl Default for VolumeOsdStyle {
             corner_radius: None,
             show_media: false,
             fade_on_hover: false,
-            custom: CustomLook::default(),
         }
     }
 }

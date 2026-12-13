@@ -486,6 +486,8 @@ fn action_card(
     let button = controls::track_pointer(
         div()
             .id(id)
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, palette.focus.hsla()))
             .h(px(38.))
             .min_w(px(88.))
             .px(px(16.))
@@ -731,6 +733,8 @@ fn confirm_dialog(
     let danger = controls::track_pointer(
         div()
             .id("general-confirm-danger")
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, palette.focus.hsla()))
             .h(px(38.))
             .px(px(16.))
             .flex()

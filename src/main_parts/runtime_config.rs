@@ -386,6 +386,7 @@ fn normalize_overlay_config(overlay: &mut OverlayConfig) {
     ) {
         overlay.variant = default_overlay_variant();
     }
+    overlay.corner_radii.remove("Custom");
     if !crate::gpui_overlay::theme::THEMES
         .iter()
         .any(|(id, _)| *id == overlay.theme)
@@ -393,7 +394,6 @@ fn normalize_overlay_config(overlay: &mut OverlayConfig) {
         overlay.theme = default_overlay_theme();
     }
     overlay.show_text = false;
-    overlay.text_font_weight = overlay.text_font_weight.clamp(100, 900);
 }
 
 fn normalize_overlay_action_binding(binding: &mut OverlayActionBinding) {
@@ -811,6 +811,7 @@ fn normalize_volume_config(volume: &mut VolumeConfig) {
     volume.wheel.step_percent = volume.wheel.step_percent.clamp(1, 100);
     volume.tray_icon.custom_color = normalize_hex_color(&volume.tray_icon.custom_color)
         .unwrap_or_else(default_volume_tray_color);
+    volume.osd.corner_radii.remove("Custom");
     if !gpui_overlay::theme::THEMES
         .iter()
         .any(|(id, _)| *id == volume.osd.theme)
@@ -826,9 +827,6 @@ fn normalize_volume_config(volume: &mut VolumeConfig) {
     volume.osd.duration_ms = volume.osd.duration_ms.min(60_000);
     volume.music.duration_ms = volume.music.duration_ms.clamp(1_000, 10_000);
     volume.osd.scale = volume.osd.scale.clamp(10, 400);
-    volume.osd.text_font_weight = volume.osd.text_font_weight.clamp(100, 900);
-    volume.osd.background_opacity = volume.osd.background_opacity.min(100);
-    volume.osd.content_opacity = volume.osd.content_opacity.clamp(20, 100);
     for radius in volume.osd.corner_radii.values_mut() {
         *radius = (*radius).min(32);
     }
@@ -979,6 +977,27 @@ fn app_config_dir() -> Result<PathBuf> {
 
 fn config_modified_time() -> Option<SystemTime> {
     config_path().ok()?.metadata().ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod overlay_theme_tests {
+    use super::*;
+
+    #[test]
+    fn default_and_retired_themes_use_silence() {
+        let mut mic = OverlayConfig::default();
+        let mut volume = VolumeConfig::default();
+        assert_eq!(mic.theme, "silence!");
+        assert_eq!(volume.osd.theme, "silence!");
+        for (saved, expected) in [("Custom", "silence!"), ("Opal", "Opal"), ("Windows", "Windows")] {
+            mic.theme = saved.into();
+            volume.osd.theme = saved.into();
+            normalize_overlay_config(&mut mic);
+            normalize_volume_config(&mut volume);
+            assert_eq!(mic.theme, expected);
+            assert_eq!(volume.osd.theme, expected);
+        }
+    }
 }
 
 #[cfg(test)]

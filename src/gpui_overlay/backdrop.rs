@@ -72,6 +72,17 @@ impl Drop for QueueOwner {
     }
 }
 
+/// Lightness the acrylic backdrop is blended to: WinUI's default acrylic
+/// luminosity colors.
+pub(super) fn glass_luminosity(light: bool) -> u8 {
+    if light { 243 } else { 44 }
+}
+
+/// Opacity of the `surface` tint over real acrylic.
+pub(super) fn glass_tint(light: bool) -> f32 {
+    if light { 0.3 } else { 0.15 }
+}
+
 /// What shows through the glass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Material {

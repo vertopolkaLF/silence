@@ -19,8 +19,8 @@ use std::{
 
 const DEFAULT_TARGET_LABEL: &str = "Default";
 const ALL_MICROPHONES_LABEL: &str = "All microphones";
-/// The editor and action picker cover the content area, right of the sidebar.
-const SIDEBAR_WIDTH: f32 = 240.;
+/// Keep the original editor width, centered with equal side margins.
+const DIALOG_MARGIN: f32 = 120.;
 /// Horizontal padding of the editor and picker columns.
 const PANEL_PADDING_X: f32 = 40.;
 
@@ -624,6 +624,8 @@ pub(crate) fn render(
         let edit_button = controls::track_pointer(
             div()
                 .id((ElementId::from(id.clone()), "edit"))
+                .tab_index(0)
+                .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                 .size(px(36.))
                 .rounded(px(8.))
                 .flex()
@@ -650,6 +652,8 @@ pub(crate) fn render(
         let delete = controls::track_pointer(
             div()
                 .id((ElementId::from(id.clone()), "remove"))
+                .tab_index(0)
+                .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                 .size(px(36.))
                 .rounded(px(8.))
                 .flex()
@@ -695,7 +699,7 @@ pub(crate) fn render(
                 .child(
                     div()
                         .flex()
-                        .opacity(0.4 + hover * 0.6)
+                        .opacity(0.78 + hover * 0.22)
                         .child(edit_button)
                         .child(delete),
                 ),
@@ -1622,6 +1626,8 @@ fn action_picker(
             controls::track_pointer(
                 div()
                     .id(id)
+                    .tab_index(0)
+                    .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                     .flex_grow(1.)
                     .flex_shrink_0()
                     .h(px(34.))
@@ -1710,6 +1716,8 @@ fn action_picker(
             let (pointer, hover, _) = controls::hover_tween(id.clone(), window, cx);
             let row = div()
                 .id(id)
+                .when(enabled, |el| el.tab_index(0)
+                    .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla())))
                 .flex()
                 .items_center()
                 .gap(px(14.))
@@ -1854,25 +1862,26 @@ fn action_picker(
         .pb(px(32.))
         .child(column);
 
-    let content_width = window.viewport_size().width.as_f32() - SIDEBAR_WIDTH;
+    let content_width = window.viewport_size().width.as_f32() - 2. * DIALOG_MARGIN;
     div()
         .id("hotkey-action-panel")
+        .track_focus(app.sections.hotkeys.focus.as_ref().unwrap())
         .absolute()
-        .top_0()
-        .left(px(SIDEBAR_WIDTH + 32. * (1. - t)))
+        .top(px(28. + 14. * (1. - t)))
+        .left(px(DIALOG_MARGIN))
         .w(px(content_width))
-        .h_full()
+        .h(window.viewport_size().height - px(56.))
+        .overflow_hidden()
         .opacity(t)
         .flex()
         .flex_col()
         .gap(px(18.))
         .pt(px(32.))
-        .rounded_tl(px(16.))
-        .rounded_bl(px(16.))
+        .rounded(px(16.))
         .bg(p.hotkey_panel_bg.hsla())
         .shadow(vec![BoxShadow {
             color: p.shadow_medium.hsla(),
-            offset: point(px(-24.), px(0.)),
+            offset: point(px(0.), px(12.)),
             blur_radius: px(54.),
             spread_radius: px(0.),
             inset: false,
@@ -1971,6 +1980,8 @@ pub(crate) fn modal_host(
     let trigger = controls::track_pointer(
         div()
             .id("hotkey-action-trigger")
+            .tab_index(0)
+            .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
             .h(px(48.))
             .w_full()
             .flex()
@@ -2015,47 +2026,15 @@ pub(crate) fn modal_host(
         open_picker(app);
         cx.notify();
     }));
-    let content_width = window.viewport_size().width.as_f32() - SIDEBAR_WIDTH;
+    let content_width = window.viewport_size().width.as_f32() - 2. * DIALOG_MARGIN;
     let recorder = record_panes(app, content_width - 2. * PANEL_PADDING_X, window, cx);
     let mut body = div()
         .flex()
         .flex_col()
         .gap(px(14.))
         .px(px(PANEL_PADDING_X))
-        .pb(px(32.))
-        .child(source)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(style::label(if gamepad {
-                    "Gamepad input"
-                } else {
-                    "Shortcut"
-                }))
-                .child(recorder),
-        );
-    if !gamepad {
-        body = body.child(
-            controls::checkbox(
-                "hotkey-ignore",
-                draft.ignore_modifiers,
-                false,
-                "Ignore modifiers",
-                window,
-                cx,
-                |app, checked, _, cx| {
-                    if let Some(d) = app.sections.hotkeys.draft.as_mut() {
-                        d.ignore_modifiers = checked;
-                    }
-                    persist(app, false, cx);
-                },
-            )
-            .mt(px(-2.)),
-        );
-    }
-    body = body.child(
+        .pb(px(32.));
+    let mut fields = super::form::group().child(
         div()
             .flex()
             .flex_col()
@@ -2063,11 +2042,12 @@ pub(crate) fn modal_host(
             .child(style::label("Action"))
             .child(trigger),
     );
+    let mut targets = div().flex().flex_col().gap(px(14.));
     if draft.action.needs_target() {
         if action_uses_volume_target(draft.action) {
             let value =
                 volume_target_value(draft.target.as_deref().unwrap_or_default(), draft.action);
-            body = body.child(controls::range(
+            targets = targets.child(controls::range(
                 "hotkey-volume",
                 value as f64,
                 RangeOptions {
@@ -2131,7 +2111,7 @@ pub(crate) fn modal_host(
                         persist(app, false, cx);
                     },
                 );
-                body = body.child(
+                targets = targets.child(
                     div()
                         .flex()
                         .flex_col()
@@ -2148,6 +2128,41 @@ pub(crate) fn modal_host(
             }
         }
     }
+    fields = fields.child(super::form::collapse_in_gap(
+        "hotkey-targets",
+        draft.action.needs_target(),
+        14.,
+        targets,
+        window,
+        cx,
+    ));
+    body = body.child(fields);
+    let ignore = controls::checkbox(
+        "hotkey-ignore",
+        draft.ignore_modifiers,
+        false,
+        "Ignore modifiers",
+        window,
+        cx,
+        |app, checked, _, cx| {
+            if let Some(d) = app.sections.hotkeys.draft.as_mut() {
+                d.ignore_modifiers = checked;
+            }
+            persist(app, false, cx);
+        },
+    );
+    let shortcut = super::form::group()
+        .child(style::label(if gamepad { "Gamepad input" } else { "Shortcut" }))
+        .child(recorder.mt(px(10.)))
+        .child(super::form::collapse_in_gap(
+            "hotkey-modifiers",
+            !gamepad,
+            12.,
+            div().child(ignore),
+            window,
+            cx,
+        ));
+    body = body.child(source).child(shortcut);
     let mut actions = div()
         .flex()
         .justify_end()
@@ -2204,23 +2219,25 @@ pub(crate) fn modal_host(
     );
     let panel = div()
         .id("hotkey-editor-panel")
-        .track_focus(app.sections.hotkeys.focus.as_ref().unwrap())
+        .when(!app.sections.hotkeys.picker, |panel| {
+            panel.track_focus(app.sections.hotkeys.focus.as_ref().unwrap())
+        })
         .absolute()
-        .top_0()
-        .left(px(SIDEBAR_WIDTH + 28. * (1. - panel_t)))
+        .top(px(28. + 14. * (1. - panel_t)))
+        .left(px(DIALOG_MARGIN))
         .w(px(content_width))
-        .h_full()
+        .h(window.viewport_size().height - px(56.))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(24.))
         .pt(px(32.))
-        .rounded_tl(px(16.))
-        .rounded_bl(px(16.))
+        .rounded(px(16.))
         .bg(p.hotkey_panel_bg.hsla())
         .opacity(panel_t)
         .shadow(vec![BoxShadow {
             color: p.shadow_medium.hsla(),
-            offset: point(px(-18.), px(0.)),
+            offset: point(px(0.), px(12.)),
             blur_radius: px(44.),
             spread_radius: px(0.),
             inset: false,
@@ -2278,7 +2295,24 @@ pub(crate) fn modal_host(
             }
         }))
         .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" && !app.sections.hotkeys.recording {
+            if event.keystroke.key == "tab" {
+                // Raw input owns Tab while recording. Otherwise keep keyboard
+                // navigation inside the currently visible layer.
+                if !app.sections.hotkeys.recording {
+                    let scope = app.sections.hotkeys.focus.as_ref().unwrap();
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    if !scope.contains_focused(window, cx) {
+                        scope.focus(window, cx);
+                        window.focus_next(cx);
+                    }
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if event.keystroke.key == "escape" && !app.sections.hotkeys.recording {
                 if app.sections.hotkeys.picker {
                     dismiss_picker(app, cx);
                 } else {
@@ -2359,7 +2393,7 @@ fn record_panes(
             ButtonKind::Secondary,
             Some("record-circle-linear"),
             Some(if recording { "Cancel" } else { "Record" }.into()),
-            s.closing.is_some(),
+            s.closing.is_some() || gamepad != active_gamepad,
             window,
             cx,
             move |app, _, window, cx| {
