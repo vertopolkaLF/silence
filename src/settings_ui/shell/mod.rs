@@ -25,6 +25,7 @@ pub(crate) fn render_main(
         app.main_intro = None;
     }
     let opacity = intro.unwrap_or(1.);
+    let panel = content::render(app, window, cx).into_any_element();
     div()
         .flex()
         .size_full()
@@ -41,6 +42,6 @@ pub(crate) fn render_main(
                 .min_w_0()
                 .h_full()
                 .opacity(opacity)
-                .child(content::render(app, window, cx)),
+                .child(panel),
         )
 }

@@ -43,26 +43,45 @@ pub(crate) fn render(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Vec<AnyElement> {
-    let module = tab.module();
-    let blocks = match tab {
-        SettingsTab::General => general::render(app, window, cx),
-        SettingsTab::Devices => devices::render(app, window, cx),
-        SettingsTab::Sounds => sounds::render(app, window, cx),
-        SettingsTab::Overlay => overlay::render(app, window, cx),
-        SettingsTab::HoldToMute => hold_to_mute::render(app, window, cx),
-        SettingsTab::TrayIcon => tray_icon::render(app, window, cx),
-        SettingsTab::AutoMute => auto_mute::render(app, window, cx),
-        SettingsTab::About => about::render(app, window, cx),
-        SettingsTab::Hotkeys => hotkeys::render(app, window, cx),
-        SettingsTab::VolumeWheel => volume::wheel::render(app, window, cx),
-        SettingsTab::VolumeOsd => volume::osd::render(app, window, cx),
-        SettingsTab::VolumeMusic => volume::music::render(app, window, cx),
-        SettingsTab::VolumeTray => volume::tray_icon::render(app, window, cx),
-    };
-    match module {
-        Some(module) => with_off_banner(app, module, blocks, window, cx),
-        None => blocks,
+    use ModuleId::{Microphone, Volume};
+    use SettingsTab::*;
+    match tab {
+        General => general::render(app, window, cx),
+        Devices => devices::render(app, window, cx),
+        Sounds => sounds::render(app, window, cx),
+        About => about::render(app, window, cx),
+        Hotkeys => hotkeys::render(app, window, cx),
+        VolumeWheel => {
+            let blocks = volume::wheel::render(app, window, cx);
+            with_off_banner(app, Volume, blocks, window, cx)
+        }
+        MicMuting => {
+            let mut blocks = vec![hold_to_mute::muting(app, window, cx)];
+            blocks.extend(hold_to_mute::render(app, window, cx));
+            blocks.extend(auto_mute::render(app, window, cx));
+            with_off_banner(app, Microphone, blocks, window, cx)
+        }
+        Overlay => overlay::render(app, window, cx),
+        TrayIcon => {
+            let mic = tray_icon::render(app, window, cx);
+            let volume = volume::tray_icon::render(app, window, cx);
+            vec![
+                group(with_off_banner(app, Microphone, mic, window, cx)),
+                group(with_off_banner(app, Volume, volume, window, cx)),
+            ]
+        }
     }
+}
+
+// One measured child per sidebar anchor, regardless of the number of cards.
+fn group(blocks: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .children(blocks)
+        .into_any_element()
 }
 
 /// Keeps the "module is turned off" notice inside the first section block so

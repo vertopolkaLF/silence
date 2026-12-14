@@ -460,7 +460,7 @@ pub(crate) fn settings_should_open_about() -> bool {
     std::env::args().any(|arg| arg == "--about" || arg == "--about-update")
 }
 
-/// Debug builds only: `--tab=<Debug name>` (e.g. `--tab=VolumeOsd`) opens
+/// Debug builds only: `--tab=<Debug name>` (e.g. `--tab=Overlay`) opens
 /// that page directly, for screenshots.
 fn debug_startup_tab() -> Option<SettingsTab> {
     if !cfg!(debug_assertions) {

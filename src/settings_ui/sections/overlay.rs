@@ -1,22 +1,77 @@
 //! Overlay settings, ported from the Dioxus section and overlay.css.
+use super::form::{
+    self, SECTION_GAP, TILE_GAP, card_field, collapse_in_gap, field, percent_slider,
+};
 use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition},
     assets::icon,
     color::{TRANSPARENT, lerp},
     controls::{
-        self, ButtonKind, RangeOptions, SelectOption, SelectOptions, TextInputEvent,
-        TextInputOptions,
+        self, ButtonKind, RangeOptions, SegmentedToggleOption, SelectOption, SelectOptions,
+        TextInputEvent, TextInputOptions,
     },
+    modules::{self, ModuleId},
     style,
     theme::Tint,
 };
-use super::form::{self, SECTION_GAP, TILE_GAP, card_field, collapse_in_gap, field, percent_slider};
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
 
+const TAB_SLIDE_DURATION: Duration = Duration::from_millis(210);
+const SLIDE_EASE: Easing = Easing::Bezier(0.22, 1., 0.36, 1.);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OverlaySubTab {
+    #[default]
+    Microphone,
+    Volume,
+    NowPlaying,
+}
+
+impl OverlaySubTab {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Microphone => "microphone",
+            Self::Volume => "volume",
+            Self::NowPlaying => "now-playing",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "volume" => Self::Volume,
+            "now-playing" => Self::NowPlaying,
+            _ => Self::Microphone,
+        }
+    }
+
+    fn order(self) -> usize {
+        match self {
+            Self::Microphone => 0,
+            Self::Volume => 1,
+            Self::NowPlaying => 2,
+        }
+    }
+
+    fn module(self) -> ModuleId {
+        match self {
+            Self::Microphone => ModuleId::Microphone,
+            Self::Volume | Self::NowPlaying => ModuleId::Volume,
+        }
+    }
+}
+
+struct TabSlide {
+    from: OverlaySubTab,
+    to: OverlaySubTab,
+    started_at: Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
+    active_tab: OverlaySubTab,
+    tab_slide: Option<TabSlide>,
     positioning: bool,
     icons_expanded: bool,
     editor: Option<OverlayActionSlot>,
@@ -55,12 +110,10 @@ fn slider(
         value_label: text.into(),
         icon: panel.then(|| "volume-loud-linear".into()),
     };
-    let on_change = move |app: &mut SettingsApp,
-                          value: f64,
-                          _: &mut Window,
-                          cx: &mut Context<SettingsApp>| {
-        app.update_config(cx, |c| change(&mut c.overlay, value))
-    };
+    let on_change =
+        move |app: &mut SettingsApp, value: f64, _: &mut Window, cx: &mut Context<SettingsApp>| {
+            app.update_config(cx, |c| change(&mut c.overlay, value))
+        };
     if panel {
         controls::range(id, value, options, window, cx, on_change).into_any_element()
     } else {
@@ -115,11 +168,144 @@ pub(crate) fn render(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Vec<AnyElement> {
+    let active_tab = app.sections.overlay.active_tab;
+
+    let tab_anim = if let Some(ts) = app.sections.overlay.tab_slide.as_ref() {
+        let raw = (ts.started_at.elapsed().as_secs_f32() / TAB_SLIDE_DURATION.as_secs_f32())
+            .clamp(0., 1.);
+        if raw < 1. {
+            window.request_animation_frame();
+            Some((ts.from, ts.to, SLIDE_EASE.apply(raw)))
+        } else {
+            app.sections.overlay.tab_slide = None;
+            None
+        }
+    } else {
+        None
+    };
+
+    let tab_switch = controls::segmented_toggle(
+        "overlay-sub-tabs",
+        active_tab.as_str(),
+        vec![
+            SegmentedToggleOption::new("microphone", "Microphone").icon("microphone-3-linear"),
+            SegmentedToggleOption::new("volume", "Volume").icon("volume-loud-linear"),
+            SegmentedToggleOption::new("now-playing", "Now playing").icon("vinyl-linear"),
+        ],
+        window,
+        cx,
+        |app, value, _, cx| {
+            let next = OverlaySubTab::from_str(&value);
+            let prev = app.sections.overlay.active_tab;
+            if prev != next {
+                app.sections.overlay.active_tab = next;
+                app.sections.overlay.tab_slide = Some(TabSlide {
+                    from: prev,
+                    to: next,
+                    started_at: Instant::now(),
+                });
+                app.sections.overlay.editor = None;
+                app.sections.overlay.editor_closing = None;
+                app.sections.overlay.picker = false;
+                app.sections.overlay.picker_closing = None;
+                app.open_select = None;
+                app.sections.themes.close();
+                cx.notify();
+            }
+        },
+    )
+    .mb(px(14.));
+
+    let off_banner = modules::off_banner(app, active_tab.module(), window, cx);
+    let incoming = render_tab(active_tab, app, window, cx);
+
+    let body: AnyElement = if let Some((from_tab, to_tab, eased)) = tab_anim
+        && from_tab != to_tab
+    {
+        let outgoing = render_tab(from_tab, app, window, cx);
+        let dir = if to_tab.order() > from_tab.order() {
+            1.
+        } else {
+            -1.
+        };
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(-28. * dir * eased))
+                    .w_full()
+                    .opacity(1. - eased)
+                    .child(outgoing),
+            )
+            .child(
+                div()
+                    .relative()
+                    .left(px(28. * dir * (1. - eased)))
+                    .opacity(eased)
+                    .child(incoming),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(incoming)
+            .into_any_element()
+    };
+
+    vec![
+        div()
+            .flex()
+            .flex_col()
+            .max_w(px(720.))
+            .w_full()
+            .flex_shrink_0()
+            .child(form::page_title("Overlay", None))
+            .child(tab_switch)
+            .children(off_banner)
+            .child(body)
+            .into_any_element(),
+    ]
+}
+
+fn render_tab(
+    tab: OverlaySubTab,
+    app: &mut SettingsApp,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let blocks = match tab {
+        OverlaySubTab::Microphone => render_microphone(app, window, cx),
+        OverlaySubTab::Volume => super::volume::osd::render(app, window, cx),
+        OverlaySubTab::NowPlaying => super::volume::music::render(app, window, cx),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .flex_shrink_0()
+        .children(blocks)
+        .into_any_element()
+}
+
+fn render_microphone(
+    app: &mut SettingsApp,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Vec<AnyElement> {
     let o = app.snapshot.config.overlay.clone();
     let p = app.palette;
     let supports_dot = o.theme == crate::gpui_overlay::theme::DEFAULT_THEME;
-    let has_icon = matches!(o.variant.as_str(), "MicIcon" | "IconText") || (!supports_dot && o.variant == "Dot");
-    let has_text = matches!(o.variant.as_str(), "IconText" | "Text") || (!supports_dot && o.variant == "Dot");
+    let has_icon = matches!(o.variant.as_str(), "MicIcon" | "IconText")
+        || (!supports_dot && o.variant == "Dot");
+    let has_text =
+        matches!(o.variant.as_str(), "IconText" | "Text") || (!supports_dot && o.variant == "Dot");
     let enable = controls::toggle("overlay-enable", o.enabled, window, cx, |app, v, _, cx| {
         app.update_config(cx, |c| c.overlay.enabled = v)
     });
@@ -210,7 +396,18 @@ pub(crate) fn render(
         .flex_col()
         .flex_shrink_0()
         .max_w(px(720.))
-        .child(form::page_title("Microphone overlay", Some(enable.into_any_element())))
+        .child(
+            form::master_switch(
+                "overlay-master",
+                "microphone-3-bold",
+                "Show microphone overlay",
+                o.enabled,
+                enable,
+                window,
+                cx,
+            )
+            .mb(px(14.)),
+        )
         .child(
             div()
                 .flex()
@@ -308,7 +505,10 @@ pub(crate) fn render(
             .bg(p.neutral_bg.hsla());
         let preview = match value {
             "MicIcon" => chip.child(mic()).into_any_element(),
-            "IconText" => chip.child(mic()).child(text(sample.clone())).into_any_element(),
+            "IconText" => chip
+                .child(mic())
+                .child(text(sample.clone()))
+                .into_any_element(),
             "Text" => chip.child(text(sample.clone())).into_any_element(),
             _ => chip
                 .child(div().size(px(10.)).rounded_full().bg(p.success.hsla()))
@@ -422,8 +622,20 @@ pub(crate) fn render(
         .child(
             form::card(cx)
                 .row(card_field("Overlay style", variants))
-                .reveal("overlay-labels", has_text, form::row_box().child(labels), window, cx)
-                .reveal("overlay-icons", has_icon, form::row_box().child(icons), window, cx)
+                .reveal(
+                    "overlay-labels",
+                    has_text,
+                    form::row_box().child(labels),
+                    window,
+                    cx,
+                )
+                .reveal(
+                    "overlay-icons",
+                    has_icon,
+                    form::row_box().child(icons),
+                    window,
+                    cx,
+                )
                 .reveal(
                     "overlay-radius-collapse",
                     crate::gpui_overlay::theme::supports_corner_radius(&o.theme),
@@ -445,7 +657,6 @@ pub(crate) fn render(
                 )),
         );
     let behaviour = behaviour(app, window, cx);
-    // Exactly one block for each SettingsTab::Overlay section, in sidebar order.
     vec![
         overview.into_any_element(),
         appearance.into_any_element(),

@@ -121,7 +121,8 @@ pub(crate) fn render(
         cx,
     );
     vec![column()
-        .child(form::page_title("Tray icon", None))
+        .pt(px(form::SECTION_GAP))
+        .child(form::page_title("Volume tray icon", None))
         .child(master)
         .child(
             form::block()

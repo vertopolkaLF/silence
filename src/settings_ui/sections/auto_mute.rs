@@ -252,6 +252,7 @@ pub(crate) fn render(
             .flex()
             .flex_col()
             .max_w(px(720.))
+            .pt(px(form::SECTION_GAP))
             .child(form::page_title("Auto mute", None))
             .child(
                 form::card(cx)

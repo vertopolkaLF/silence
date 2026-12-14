@@ -42,9 +42,13 @@ pub(crate) fn render(
     let skip = switch("music-skip", music.on_skip, window, cx, |music, value| {
         music.on_skip = value
     });
-    let up_next = switch("music-up-next", music.up_next, window, cx, |music, value| {
-        music.up_next = value
-    });
+    let up_next = switch(
+        "music-up-next",
+        music.up_next,
+        window,
+        cx,
+        |music, value| music.up_next = value,
+    );
     let on_volume = switch(
         "music-on-volume",
         music.on_volume_change,
@@ -68,7 +72,9 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| {
             let ms = (value / 500.).round() as u32 * 500;
-            app.update_config(cx, |config| config.volume.music.duration_ms = ms.clamp(1_000, 10_000));
+            app.update_config(cx, |config| {
+                config.volume.music.duration_ms = ms.clamp(1_000, 10_000)
+            });
         },
     );
     let master = form::master_switch(
@@ -126,9 +132,16 @@ pub(crate) fn render(
                     cx,
                 ))),
         );
-    vec![column()
-        .child(form::page_title("Music", None))
-        .child(master)
-        .child(form::collapse("music-governed", music.enabled, governed, window, cx))
-        .into_any_element()]
+    vec![
+        column()
+            .child(master)
+            .child(form::collapse(
+                "music-governed",
+                music.enabled,
+                governed,
+                window,
+                cx,
+            ))
+            .into_any_element(),
+    ]
 }

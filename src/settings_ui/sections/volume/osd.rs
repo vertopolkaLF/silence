@@ -109,7 +109,10 @@ pub(crate) fn render(
             .detail("Follows the pointer")
             .icon("cursor-linear"),
     );
-    if !displays.iter().any(|option| option.value.as_ref() == osd.display) {
+    if !displays
+        .iter()
+        .any(|option| option.value.as_ref() == osd.display)
+    {
         displays.push(
             SelectOption::new(osd.display.clone(), osd.display.clone()).icon("monitor-linear"),
         );
@@ -164,7 +167,18 @@ pub(crate) fn render(
     let dim = form::governed_opacity("volume-osd-governed", osd.enabled, window, cx);
 
     vec![column()
-        .child(form::page_title("Volume overlay", Some(enabled.into_any_element())))
+        .child(
+            form::master_switch(
+                "volume-osd-master",
+                "volume-loud-bold",
+                "Show volume overlay",
+                osd.enabled,
+                enabled,
+                window,
+                cx,
+            )
+            .mb(px(14.)),
+        )
         .child(
             div()
                 .flex()
@@ -299,17 +313,13 @@ fn appearance(
     );
     form::block()
         .child(form::section_heading("Appearance", cx))
-        .child(
-            form::card(cx)
-                .row(scale)
-                .reveal(
-                    "volume-osd-radius-collapse",
-                    supports_radius,
-                    radius,
-                    window,
-                    cx,
-                ),
-        )
+        .child(form::card(cx).row(scale).reveal(
+            "volume-osd-radius-collapse",
+            supports_radius,
+            radius,
+            window,
+            cx,
+        ))
 }
 
 fn visibility_key(visibility: crate::VolumeOsdVisibility) -> &'static str {

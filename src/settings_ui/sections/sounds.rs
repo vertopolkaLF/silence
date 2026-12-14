@@ -144,7 +144,7 @@ pub(crate) fn render(
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(style::group("Files", cx))
+                        .child(style::group("Sound library", cx))
                         .child(style::desc(
                             "Custom sounds for both microphone and volume",
                             cx,
@@ -171,6 +171,7 @@ pub(crate) fn render(
                     .reveal("sound-volume-row", sounds.enabled, volume, window, cx),
             )
             .into_any_element(),
+        super::hold_to_mute::sound_section(app, window, cx),
         form::block()
             .pt(px(form::SECTION_GAP))
             .child(form::section_heading("Volume", cx))
@@ -183,7 +184,13 @@ pub(crate) fn render(
                         window,
                         cx,
                     ))
-                    .reveal("sound-tick-row", app.snapshot.config.volume.sound.enabled, tick, window, cx),
+                    .reveal(
+                        "sound-tick-row",
+                        app.snapshot.config.volume.sound.enabled,
+                        tick,
+                        window,
+                        cx,
+                    ),
             )
             .into_any_element(),
         form::block()
@@ -568,6 +575,34 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         .rounded(px(14.))
         .when(count > 0, |this| this.bg(app.palette.surface_2.hsla()));
     for (index, row) in rows.into_iter().enumerate() {
+        let config = &app.snapshot.config;
+        let key = format!("custom:{}", row.sound.id);
+        let mut uses = Vec::new();
+        for (selection, label) in [
+            (Some(config.sound_settings.mute_theme.as_str()), "Mute"),
+            (Some(config.sound_settings.unmute_theme.as_str()), "Unmute"),
+            (
+                config.hold_to_mute.mute_theme_override.as_deref(),
+                "Hold mute",
+            ),
+            (
+                config.hold_to_mute.unmute_theme_override.as_deref(),
+                "Hold unmute",
+            ),
+            (
+                Some(config.volume.sound.mute_theme.as_str()),
+                "Volume change",
+            ),
+        ] {
+            if selection == Some(key.as_str()) {
+                uses.push(label);
+            }
+        }
+        let usage = if uses.is_empty() {
+            "Unused".to_string()
+        } else {
+            uses.join(", ")
+        };
         let id = format!("sounds-file-{}", row.sound.id);
         let progress = anim::tween_from(
             window,
@@ -644,8 +679,16 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
                                 .line_height(relative(1.25))
-                                .line_clamp(2)
-                                .child(row.sound.original_file_name),
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(row.sound.original_file_name))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted.hsla())
+                                        .child(usage),
+                                ),
                         )
                         .child(
                             div()

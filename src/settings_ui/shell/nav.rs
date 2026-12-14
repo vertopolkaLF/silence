@@ -1,10 +1,6 @@
 //! Sidebar tabs and the tab-switch state machine (ported from `gui/tabs.rs`).
 //! A switch slides the outgoing and incoming panels for 300ms; clicks during
 //! a slide queue only the latest destination.
-//!
-//! Microphone and Volume pages live in collapsible groups. Only one group is
-//! expanded, and choosing a page inside a closed group opens it.
-use crate::settings_ui::modules::ModuleId;
 use gpui::ScrollHandle;
 use std::time::{Duration, Instant};
 
@@ -22,16 +18,12 @@ pub(crate) enum SettingsTab {
     Hotkeys,
     General,
     Devices,
-    HoldToMute,
+    MicMuting,
     Sounds,
     Overlay,
     TrayIcon,
-    AutoMute,
     About,
     VolumeWheel,
-    VolumeOsd,
-    VolumeMusic,
-    VolumeTray,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,15 +48,11 @@ impl SettingsTab {
     pub const ALL: &'static [Self] = &[
         Self::Hotkeys,
         Self::Devices,
+        Self::MicMuting,
+        Self::VolumeWheel,
         Self::Sounds,
         Self::Overlay,
         Self::TrayIcon,
-        Self::HoldToMute,
-        Self::AutoMute,
-        Self::VolumeWheel,
-        Self::VolumeOsd,
-        Self::VolumeMusic,
-        Self::VolumeTray,
         Self::General,
         Self::About,
     ];
@@ -73,35 +61,13 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Devices => "Devices",
-            Self::HoldToMute => "Hold to mute",
+            Self::MicMuting => "Mic muting",
             Self::Hotkeys => "Hotkeys",
             Self::Sounds => "Sounds",
             Self::Overlay => "Overlay",
-            Self::TrayIcon => "Tray icon",
-            Self::AutoMute => "Auto mute",
+            Self::TrayIcon => "Tray icons",
             Self::About => "About",
             Self::VolumeWheel => "Wheel & clicks",
-            Self::VolumeOsd => "Overlay",
-            Self::VolumeMusic => "Music",
-            Self::VolumeTray => "Tray icon",
-        }
-    }
-
-    /// Group that owns this page, if it is not a global page.
-    pub fn module(self) -> Option<ModuleId> {
-        match self {
-            Self::Overlay | Self::TrayIcon | Self::HoldToMute | Self::AutoMute => {
-                Some(ModuleId::Microphone)
-            }
-            Self::VolumeWheel
-            | Self::VolumeOsd
-            | Self::VolumeMusic
-            | Self::VolumeTray => Some(ModuleId::Volume),
-            Self::Hotkeys
-            | Self::Devices
-            | Self::Sounds
-            | Self::General
-            | Self::About => None,
         }
     }
 
@@ -110,17 +76,13 @@ impl SettingsTab {
         match self {
             Self::General => "settings-linear",
             Self::Devices => "headphones-round-sound-linear",
-            Self::HoldToMute => "oven-mitts-linear",
+            Self::MicMuting => "microphone-3-linear",
             Self::Hotkeys => "keyboard-linear",
             Self::Sounds => "music-note-2-linear",
             Self::Overlay => "monitor-linear",
             Self::TrayIcon => "widget-linear",
-            Self::AutoMute => "clock-circle-linear",
             Self::About => "info-circle-linear",
             Self::VolumeWheel => "mouse-linear",
-            Self::VolumeOsd => "slider-minimalistic-horizontal-linear",
-            Self::VolumeMusic => "vinyl-linear",
-            Self::VolumeTray => "widget-linear",
         }
     }
 
@@ -129,17 +91,13 @@ impl SettingsTab {
         match self {
             Self::General => "settings-bold",
             Self::Devices => "headphones-round-sound-bold",
-            Self::HoldToMute => "oven-mitts-bold",
+            Self::MicMuting => "microphone-3-bold",
             Self::Hotkeys => "keyboard-bold",
             Self::Sounds => "music-note-2-bold",
             Self::Overlay => "monitor-bold",
             Self::TrayIcon => "widget-bold",
-            Self::AutoMute => "clock-circle-bold",
             Self::About => "info-circle-bold",
             Self::VolumeWheel => "mouse-bold",
-            Self::VolumeOsd => "slider-minimalistic-horizontal-bold",
-            Self::VolumeMusic => "vinyl-bold",
-            Self::VolumeTray => "widget-bold",
         }
     }
 
@@ -158,28 +116,29 @@ impl SettingsTab {
                 s!("general-import-export", "Import/Export"),
             ],
             Self::Devices => &[s!("devices-overview", "Devices")],
-            Self::HoldToMute => &[s!("hold-to-mute-overview", "Hold to Mute")],
+            Self::MicMuting => &[
+                s!("muting", "Muting"),
+                s!("hold", "Hold to mute"),
+                s!("auto", "Auto mute"),
+            ],
             Self::Hotkeys => &[s!("hotkeys-overview", "Hotkeys")],
             Self::Sounds => &[
                 s!("sounds-overview", "Microphone"),
+                s!("sounds-hold", "Hold to mute"),
                 s!("sounds-volume", "Volume"),
-                s!("sounds-files", "Files"),
+                s!("sounds-files", "Sound library"),
             ],
-            Self::Overlay => &[
-                s!("overlay-overview", "Overlay"),
-                s!("overlay-appearance", "Appearance"),
-                s!("overlay-behaviour", "Behaviour"),
-            ],
-            Self::TrayIcon => &[
-                s!("tray-icon-overview", "Tray Icon"),
-                s!("tray-icon-mic-in-use", "Mic in use"),
-            ],
-            Self::AutoMute => &[s!("auto-mute-overview", "Auto mute")],
+            Self::Overlay => &[s!("overlay-overview", "Overlay")],
+            Self::TrayIcon => &[s!("tray-mic", "Microphone"), s!("tray-volume", "Volume")],
             Self::About => &[s!("about-overview", "About")],
             Self::VolumeWheel => &[s!("volume-wheel", "Wheel & clicks")],
-            Self::VolumeOsd => &[s!("volume-osd", "Overlay")],
-            Self::VolumeMusic => &[s!("volume-music", "Music")],
-            Self::VolumeTray => &[s!("volume-tray-icon", "Tray icon")],
+        }
+    }
+
+    pub fn outline(self) -> &'static [SettingsSection] {
+        match self {
+            Self::MicMuting | Self::Sounds | Self::TrayIcon => self.sections(),
+            _ => &[],
         }
     }
 
@@ -195,30 +154,13 @@ impl SettingsTab {
     }
 }
 
-/// Pages inside a sidebar group, top to bottom.
-pub(crate) fn module_tabs(module: ModuleId) -> &'static [SettingsTab] {
-    match module {
-        ModuleId::Microphone => &[
-            SettingsTab::Overlay,
-            SettingsTab::TrayIcon,
-            SettingsTab::HoldToMute,
-            SettingsTab::AutoMute,
-        ],
-        ModuleId::Volume => &[
-            SettingsTab::VolumeWheel,
-            SettingsTab::VolumeOsd,
-            SettingsTab::VolumeMusic,
-            SettingsTab::VolumeTray,
-        ],
-    }
-}
-
 pub(crate) struct Nav {
     pub active_tab: SettingsTab,
     pub displayed_tab: SettingsTab,
     pub active_section: &'static str,
-    /// Microphone or Volume rows currently expanded. At most one.
-    pub expanded_module: Option<ModuleId>,
+    pub outline_open: bool,
+    pub pending_section: Option<&'static str>,
+    pub selected_section: Option<&'static str>,
     pub transition: Option<TabTransition>,
     pub transition_id: u64,
     pub pending_tab: Option<SettingsTab>,
@@ -259,7 +201,9 @@ impl Nav {
             active_tab: tab,
             displayed_tab: tab,
             active_section: tab.first_section_id(),
-            expanded_module: tab.module().or(Some(ModuleId::Microphone)),
+            outline_open: true,
+            pending_section: None,
+            selected_section: None,
             transition: None,
             transition_id: 0,
             pending_tab: None,
@@ -272,9 +216,8 @@ impl Nav {
 
     /// Sidebar click / programmatic navigation.
     pub fn select(&mut self, next: SettingsTab) {
-        if let Some(module) = next.module() {
-            self.expanded_module = Some(module);
-        }
+        self.pending_section = None;
+        self.outline_open = true;
         if let Some(current) = self.transition {
             // Clicking the in-flight destination also cancels an older request.
             self.pending_tab = (current.to != next).then_some(next);
@@ -286,24 +229,16 @@ impl Nav {
         self.start(next);
     }
 
-    /// Opens a group, or closes it when it is already the open one.
-    /// The other group closes so the sidebar never stacks both lists.
-    pub fn toggle_module_group(&mut self, module: ModuleId) {
-        if let Some(active) = self.active_tab.module() {
-            // Keep the selected page visible when switching accordions.
-            let next = if active == module { self.active_tab } else { module_tabs(module)[0] };
-            self.select(next);
-        } else if self.expanded_module == Some(module) {
-            self.expanded_module = None;
-        } else {
-            self.expanded_module = Some(module);
-        }
+    pub fn select_section(&mut self, tab: SettingsTab, id: &'static str) {
+        self.select(tab);
+        self.pending_section = Some(id);
     }
 
     fn start(&mut self, next: SettingsTab) {
         let previous = self.displayed_tab;
         self.active_tab = next;
         self.active_section = next.first_section_id();
+        self.selected_section = None;
         self.pending_tab = None;
         self.handoff_at = None;
         self.smooth_scroll = None;

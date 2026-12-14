@@ -81,26 +81,47 @@ pub(crate) fn render(
             },
         ));
     }
-    let system = system
-        .row(toggle_card(
-            "general-volume-zero",
-            "Set microphone volume to 0 when muting",
-            Some("Turn on if some apps still hear you while muted"),
-            advanced.set_mic_volume_to_zero_on_mute,
-            window,
-            cx,
-            |app, checked, _, cx| {
-                app.update_config(cx, |config| {
-                    config.advanced.set_mic_volume_to_zero_on_mute = checked
-                })
-            },
-        ));
+    use crate::settings_ui::modules::{self, ModuleId};
+    let flags = modules::flags(app);
+    let mut features = form::card(cx);
+    for (id, module) in [
+        ("feature-mic", ModuleId::Microphone),
+        ("feature-volume", ModuleId::Volume),
+    ] {
+        let locked = !flags.can_disable(module);
+        features = features.row(
+            toggle_card(
+                id,
+                module.name(),
+                locked.then_some("Keep at least one feature enabled."),
+                flags.get(module),
+                window,
+                cx,
+                move |app, enabled, _, cx| {
+                    if modules::set_enabled(app, module, enabled, cx) {
+                        cx.notify();
+                    }
+                },
+            )
+            .opacity(if locked { 0.55 } else { 1. }),
+        );
+    }
     let status = div()
         .flex()
         .flex_col()
         .max_w(px(720.))
         .child(form::page_title("General", None))
-        .child(system);
+        .child(
+            form::block()
+                .child(form::section_heading("Features", cx))
+                .child(features),
+        )
+        .child(
+            form::block()
+                .pt(px(form::SECTION_GAP))
+                .child(form::section_heading("Application", cx))
+                .child(system),
+        );
 
     let export = controls::button(
         "general-export",

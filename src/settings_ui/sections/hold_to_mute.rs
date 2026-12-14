@@ -1,29 +1,68 @@
-//! Hold to Mute tab (`src/gui/sections/hold_to_mute.rs`, `sounds.css`).
+//! Mic muting controls and the hold-specific overrides on the Sounds page.
 use super::{
     form,
     sounds::{self, PreviewState, SoundContext},
 };
 use crate::settings_ui::{
     HotkeyModalRequest, SettingsApp,
-    anim::{self, Easing, Transition},
     controls::{self, ButtonKind},
     shell::nav::SettingsTab,
 };
 use gpui::{prelude::*, *};
 
+#[derive(Default)]
 pub(crate) struct State {
     pub preview: PreviewState,
-    /// Measured expanded height; used by the CSS 0fr -> 1fr collapse port.
-    sound_settings_height: f32,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            preview: PreviewState::default(),
-            sound_settings_height: 283.05,
-        }
-    }
+fn sound_link(
+    id: &'static str,
+    section: &'static str,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Stateful<Div> {
+    controls::button(
+        id,
+        ButtonKind::Secondary,
+        Some("music-note-2-linear"),
+        Some("Sounds".into()),
+        false,
+        window,
+        cx,
+        move |app, _, _, cx| {
+            app.nav.select_section(SettingsTab::Sounds, section);
+            cx.notify();
+        },
+    )
+}
+
+pub(crate) fn muting(
+    app: &mut SettingsApp,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let zero = controls::toggle(
+        "mic-volume-zero",
+        app.snapshot.config.advanced.set_mic_volume_to_zero_on_mute,
+        window,
+        cx,
+        |app, checked, _, cx| {
+            app.update_config(cx, |c| c.advanced.set_mic_volume_to_zero_on_mute = checked)
+        },
+    );
+    form::block()
+        .child(form::page_title(
+            "Mic muting",
+            Some(sound_link("mic-sounds", "sounds-overview", window, cx).into_any_element()),
+        ))
+        .child(form::card(cx).row(form::setting_row(
+            "Set microphone volume to 0 when muting",
+            Some("Turn on if some apps still hear you while muted"),
+            zero,
+            window,
+            cx,
+        )))
+        .into_any_element()
 }
 
 pub(crate) fn render(
@@ -49,15 +88,6 @@ pub(crate) fn render(
             cx.notify();
         },
     );
-    let play = controls::toggle(
-        "hold-play-sounds",
-        hold.play_sounds,
-        window,
-        cx,
-        |app, checked, _, cx| {
-            app.update_config(cx, |config| config.hold_to_mute.play_sounds = checked)
-        },
-    );
     let overlay = controls::toggle(
         "hold-show-overlay",
         hold.show_overlay,
@@ -67,35 +97,45 @@ pub(crate) fn render(
             app.update_config(cx, |config| config.hold_to_mute.show_overlay = checked)
         },
     );
-    let options = form::card(cx)
-        .row(form::setting_row(
-            "Show overlay",
-            Some("The overlay appears while the key is held."),
-            overlay,
-            window,
-            cx,
-        ))
-        .row(form::setting_row(
-            "Play sounds",
-            Some("Mute and unmute sounds for the held key."),
-            play,
-            window,
-            cx,
-        ));
+    let options = form::card(cx).row(form::setting_row(
+        "Show overlay",
+        Some("The overlay appears while the key is held."),
+        overlay,
+        window,
+        cx,
+    ));
+    vec![
+        form::block()
+            .pt(px(form::SECTION_GAP))
+            .child(form::page_title(
+                "Hold to mute",
+                Some(configure.into_any_element()),
+            ))
+            .child(options.row(form::setting_row(
+                "Mute and unmute sounds",
+                None,
+                sound_link("hold-sounds", "sounds-hold", window, cx),
+                window,
+                cx,
+            )))
+            .into_any_element(),
+    ]
+}
 
-    let expanded = anim::tween(
+pub(crate) fn sound_section(
+    app: &mut SettingsApp,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let hold = app.snapshot.config.hold_to_mute.clone();
+    let play = controls::toggle(
+        "hold-play-sounds",
+        hold.play_sounds,
         window,
         cx,
-        "hold-sound-settings-height",
-        hold.play_sounds as u8 as f32,
-        Transition::new(220, Easing::Ease),
-    );
-    let opacity = anim::tween(
-        window,
-        cx,
-        "hold-sound-settings-opacity",
-        hold.play_sounds as u8 as f32,
-        Transition::new(180, Easing::Ease),
+        |app, checked, _, cx| {
+            app.update_config(cx, |config| config.hold_to_mute.play_sounds = checked)
+        },
     );
     if !hold.play_sounds
         && app
@@ -105,110 +145,79 @@ pub(crate) fn render(
     {
         app.open_select = None;
     }
-    let mut collapse = div()
-        .w_full()
-        .flex_shrink_0()
-        .overflow_hidden()
-        .h(px(
-            app.sections.hold_to_mute.sound_settings_height * expanded
-        ))
-        .opacity(opacity);
-    if hold.play_sounds || expanded > 0. {
-        let sounds_config = &app.snapshot.config.sound_settings;
-        let volume = hold
-            .volume_override
-            .unwrap_or(sounds_config.volume)
-            .min(100);
-        let volume_label = if hold.volume_override.is_some() {
-            format!("{volume}%")
-        } else {
-            format!("Default ({}%)", sounds_config.volume.min(100))
-        };
-        let range = controls::range_row(
-            "hold-volume",
-            f64::from(volume),
-            sounds::volume_options(volume_label),
-            window,
-            cx,
-            |app, value, _, cx| {
-                app.update_config(cx, |config| {
-                    config.hold_to_mute.volume_override = Some(value as u8)
-                })
-            },
-        );
-        let reset = controls::button(
-            "hold-volume-reset",
-            ButtonKind::Tonal,
-            None,
-            Some("Reset".into()),
-            hold.volume_override.is_none(),
-            window,
-            cx,
-            |app, _, _, cx| {
-                app.update_config(cx, |config| config.hold_to_mute.volume_override = None)
-            },
+    let sounds_config = &app.snapshot.config.sound_settings;
+    let volume = hold
+        .volume_override
+        .unwrap_or(sounds_config.volume)
+        .min(100);
+    let volume_label = if hold.volume_override.is_some() {
+        format!("{volume}%")
+    } else {
+        format!("Default ({}%)", sounds_config.volume.min(100))
+    };
+    let range = controls::range_row(
+        "hold-volume",
+        f64::from(volume),
+        sounds::volume_options(volume_label),
+        window,
+        cx,
+        |app, value, _, cx| {
+            app.update_config(cx, |config| {
+                config.hold_to_mute.volume_override = Some(value as u8)
+            })
+        },
+    );
+    let reset = controls::button(
+        "hold-volume-reset",
+        ButtonKind::Tonal,
+        None,
+        Some("Reset".into()),
+        hold.volume_override.is_none(),
+        window,
+        cx,
+        |app, _, _, cx| app.update_config(cx, |config| config.hold_to_mute.volume_override = None),
+    )
+    // Same corners as the bar it ends.
+    .rounded(px(10.));
+    let mute = sounds::sound_picker(
+        "hold-mute",
+        "Mute sound",
+        true,
+        SoundContext::HoldToMute,
+        app,
+        window,
+        cx,
+    );
+    let unmute = sounds::sound_picker(
+        "hold-unmute",
+        "Unmute sound",
+        false,
+        SoundContext::HoldToMute,
+        app,
+        window,
+        cx,
+    );
+    form::block()
+        .pt(px(form::SECTION_GAP))
+        .child(form::section_heading("Hold to mute", cx))
+        .child(
+            form::card(cx)
+                .row(form::setting_row(
+                    "Play sounds while holding",
+                    Some("Use the microphone defaults or choose separate sounds."),
+                    play,
+                    window,
+                    cx,
+                ))
+                .reveal("hold-mute-row", hold.play_sounds, mute, window, cx)
+                .reveal("hold-unmute-row", hold.play_sounds, unmute, window, cx)
+                .reveal(
+                    "hold-volume-row",
+                    hold.play_sounds,
+                    range.pr(px(10.)).child(reset.px(px(14.))),
+                    window,
+                    cx,
+                ),
         )
-        // Same corners as the bar it ends.
-        .rounded(px(10.));
-        let mute = sounds::sound_picker(
-            "hold-mute",
-            "Mute sound",
-            true,
-            SoundContext::HoldToMute,
-            app,
-            window,
-            cx,
-        );
-        let unmute = sounds::sound_picker(
-            "hold-unmute",
-            "Unmute sound",
-            false,
-            SoundContext::HoldToMute,
-            app,
-            window,
-            cx,
-        );
-        // The gap above is inside the measured height, so the closed block
-        // leaves no hole under the card.
-        let content = form::block()
-            .pt(px(form::SECTION_GAP))
-            .child(form::section_heading("Sounds", cx))
-            // Reset ends the volume row, as it ends the two sound rows.
-            .child(
-                form::card(cx)
-                    .row(mute)
-                    .row(unmute)
-                    .row(range.pr(px(10.)).child(reset.px(px(14.)))),
-            );
-        let app_entity = cx.weak_entity();
-        collapse = collapse.child(
-            div()
-                .w_full()
-                .on_children_prepainted(move |bounds, _, cx| {
-                    if let Some(bounds) = bounds.first() {
-                        let height = bounds.size.height.as_f32();
-                        let _ = app_entity.update(cx, |app, cx| {
-                            if (app.sections.hold_to_mute.sound_settings_height - height).abs()
-                                > 0.1
-                            {
-                                app.sections.hold_to_mute.sound_settings_height = height;
-                                cx.notify();
-                            }
-                        });
-                    }
-                })
-                .child(content),
-        );
-    }
-    vec![
-        div()
-            .w_full()
-            .max_w(px(720.))
-            .flex()
-            .flex_col()
-            .child(form::page_title("Hold to mute", Some(configure.into_any_element())))
-            .child(options)
-            .child(collapse)
-            .into_any_element(),
-    ]
+        .into_any_element()
 }

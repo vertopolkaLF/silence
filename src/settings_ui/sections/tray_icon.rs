@@ -167,7 +167,7 @@ pub(crate) fn render(
         .flex_col()
         .flex_shrink_0()
         .max_w(px(720.))
-        .child(form::page_title("Tray icon", None))
+        .child(form::page_title("Microphone tray icon", None))
         .child(
             form::block()
                 .child(
