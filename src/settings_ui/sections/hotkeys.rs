@@ -9,7 +9,7 @@ use crate::settings_ui::{
         TextInputEvent, TextInputOptions,
     },
     live, style,
-    theme::Tint,
+    theme::{Palette, Tint},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -562,12 +562,7 @@ pub(crate) fn render(
             .flex()
             .flex_col()
             .gap(px(2.))
-            .flex_grow(1.)
-            .flex_basis(px(0.))
-            .map(|mut el| {
-                el.style().flex_grow = Some(1.2);
-                el
-            })
+            .flex_1()
             .min_w_0()
             .child(style::label(b.action.label()).text_ellipsis())
             .when(b.action.needs_target(), |el| {
@@ -588,6 +583,19 @@ pub(crate) fn render(
                         )),
                 )
             });
+        let identity = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .flex_grow(1.)
+            .flex_basis(px(0.))
+            .map(|mut el| {
+                el.style().flex_grow = Some(1.2);
+                el
+            })
+            .min_w_0()
+            .child(action_icon_badge(b.action, p))
+            .child(title);
         let display = key_display(
             app,
             &format!("row-{}", b.id),
@@ -692,9 +700,9 @@ pub(crate) fn render(
                 .gap(px(10.))
                 .min_w_0()
                 .h(px(58.))
-                .pl(px(18.))
+                .pl(px(14.))
                 .pr(px(8.))
-                .child(title)
+                .child(identity)
                 .child(shortcut)
                 .child(
                     div()
@@ -902,6 +910,23 @@ fn action_icon(action: crate::HotkeyAction) -> &'static str {
         OpenSettings => "settings-linear",
         OpenDevices => "headphones-round-sound-linear",
     }
+}
+
+fn action_icon_badge(action: crate::HotkeyAction, p: Palette) -> Div {
+    div()
+        .size(px(34.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(9.))
+        .bg(p.tint(p.accent, Tint::Selected, p.surface_3).hsla())
+        .child(
+            svg()
+                .path(icon(action_icon(action)))
+                .size(px(19.))
+                .text_color(p.accent_text.hsla()),
+        )
 }
 
 fn action_options() -> Vec<SelectOption> {
@@ -1735,22 +1760,7 @@ fn action_picker(
                 }
                 .hsla())
                 .when(!enabled, |el| el.opacity(0.55))
-                .child(
-                    div()
-                        .size(px(34.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(9.))
-                        .bg(p.tint(p.accent, Tint::Selected, p.surface_3).hsla())
-                        .child(
-                            svg()
-                                .path(icon(action_icon(row_action)))
-                                .size(px(19.))
-                                .text_color(p.accent_text.hsla()),
-                        ),
-                )
+                .child(action_icon_badge(row_action, p))
                 .child(
                     div()
                         .flex_1()
