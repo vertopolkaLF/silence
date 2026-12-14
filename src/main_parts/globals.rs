@@ -31,6 +31,9 @@ static TRAY_DEVICE_COMMANDS: Lazy<Mutex<HashMap<usize, TrayDeviceCommand>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static CAPTURE_PREMUTE_VOLUMES: Lazy<Mutex<HashMap<String, f32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static ENDPOINT_MUTE_GENERATIONS: Lazy<Mutex<HashMap<String, u64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static NEXT_ENDPOINT_MUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
 static PENDING_NOTIFICATION_ACTION: Lazy<Mutex<Option<NotificationAction>>> =
     Lazy::new(|| Mutex::new(None));
 static SETTINGS_ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);

@@ -768,27 +768,118 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
     let mut muted = requested;
     let mut changed = false;
     let mut endpoints = Vec::new();
+    let mut pending_verification = None;
     let result = (|| -> Result<()> {
         let all_microphones = is_all_microphones_target(target);
-        if all_microphones && muted.is_none() {
-            muted = Some(!current_mute_state()?);
-        }
-        let mut apply = |endpoint_id: &str, volume: &IAudioEndpointVolume| -> Result<()> {
+        if all_microphones {
+            if muted.is_none() {
+                muted = Some(!current_mute_state()?);
+            }
+            let next = muted.expect("hold target mute state resolved");
+            let volumes = active_capture_device_volumes()?.collect::<Vec<_>>();
+            anyhow::ensure!(!volumes.is_empty(), "no active microphones");
+            let mut written = Vec::with_capacity(volumes.len());
+            let mut first_error = None;
+            let mut succeeded = 0;
+            let mut failed = 0;
+            for entry in volumes {
+                match entry {
+                    Ok((endpoint_id, volume)) => match unsafe { volume.GetMute() } {
+                        Ok(current) => {
+                            let previous = current.as_bool();
+                            // Keep the original state even if verification fails after setting mute.
+                            endpoints.push((endpoint_id.clone(), previous));
+                            if previous != next {
+                                match write_capture_mute(&volume, &endpoint_id, next).with_context(
+                                    || format!("change mute on capture endpoint {endpoint_id}"),
+                                ) {
+                                    Ok(generation) => {
+                                        changed = true;
+                                        written.push((endpoint_id, volume, generation));
+                                    }
+                                    Err(err) => {
+                                        failed += 1;
+                                        first_error.get_or_insert(err);
+                                    }
+                                }
+                            } else {
+                                succeeded += 1;
+                            }
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            first_error.get_or_insert(anyhow::Error::from(err).context(format!(
+                                "change mute on capture endpoint {endpoint_id}"
+                            )));
+                        }
+                    },
+                    Err(err) => {
+                        failed += 1;
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+            let mut pending = Vec::new();
+            for (endpoint_id, volume, generation) in written {
+                match finish_capture_mute_verification(&volume, &endpoint_id, next, generation)
+                    .with_context(|| format!("change mute on capture endpoint {endpoint_id}"))
+                {
+                    Ok(MuteWriteOutcome::Confirmed) => succeeded += 1,
+                    Ok(MuteWriteOutcome::Pending(target)) => pending.push(target),
+                    Err(err) => {
+                        failed += 1;
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+            if let Some(err) = first_error {
+                if !pending.is_empty() {
+                    pending_verification = Some(PendingMuteVerification::new(
+                        pending,
+                        next,
+                        succeeded,
+                        MuteVerifyKind::SyncOnly,
+                    ));
+                }
+                return if succeeded > 0 {
+                    Err(err.context(PartialCaptureMute { succeeded, failed }))
+                } else {
+                    Err(err)
+                };
+            }
+            if !pending.is_empty() {
+                pending_verification = Some(PendingMuteVerification::new(
+                    pending,
+                    next,
+                    succeeded,
+                    MuteVerifyKind::Standard {
+                        notify_failure: true,
+                    },
+                ));
+            }
+            Ok(())
+        } else {
+            let (volume, endpoint_id) = capture_volume_with_id(target)?;
             let previous = unsafe { volume.GetMute()?.as_bool() };
             let next = *muted.get_or_insert(!previous);
             // Keep the original state even if verification fails after setting mute.
-            endpoints.push((endpoint_id.to_string(), previous));
+            endpoints.push((endpoint_id.clone(), previous));
             if previous != next {
-                apply_capture_mute(volume, endpoint_id, next)?;
+                if let MuteWriteOutcome::Pending(target) =
+                    apply_capture_mute(&volume, &endpoint_id, next)?
+                {
+                    pending_verification = Some(PendingMuteVerification::new(
+                        vec![target],
+                        next,
+                        0,
+                        MuteVerifyKind::Standard {
+                            notify_failure: true,
+                        },
+                    ));
+                }
                 changed = true;
             }
             Ok(())
-        };
-        if all_microphones {
-            for_each_active_capture_volume(apply)
-        } else {
-            let (volume, endpoint_id) = capture_volume_with_id(target)?;
-            apply(&endpoint_id, &volume)
         }
     })();
     if !endpoints.is_empty() {
@@ -818,6 +909,9 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
             report_mute_failure(muted, &err);
         }
     }
+    if let Some(job) = pending_verification {
+        queue_mute_verification(job);
+    }
 }
 
 fn forget_held_endpoint(holds: &mut Vec<ActiveHoldHotkey>, endpoint: &str) {
@@ -842,6 +936,22 @@ fn manual_mute_overrides_nested_holds_only_on_its_own_device() {
     forget_held_endpoint(&mut holds, "mic");
     assert_eq!(holds.len(), 1);
     assert_eq!(holds[0].endpoints, vec![("other".to_string(), true)]);
+}
+
+fn record_hold_restore_failure(endpoint: &str, previous: bool, err: &anyhow::Error) {
+    // A device unplugged during push-to-talk may remember its open
+    // state. Remute on reconnect. Never unmute a returning device.
+    if previous {
+        STATE
+            .lock()
+            .unwrap()
+            .pending_hold_remutes
+            .insert(endpoint.to_string(), MuteRetry::after_failure(None, Instant::now()));
+        post_mute_failure(HOLD_REMUTE_FAILED);
+    } else {
+        report_mute_failure(Some(false), err);
+    }
+    eprintln!("failed to restore hold microphone {endpoint}: {err:#}");
 }
 
 fn release_hold_hotkey(id: &str) {
@@ -872,25 +982,36 @@ fn release_hold_hotkey(id: &str) {
         restore
     };
     let mut changed = None;
+    let mut written = Vec::with_capacity(restore.len());
     for (endpoint, previous) in restore {
-        match restore_hold_endpoint(&endpoint, previous) {
-            Ok(true) => changed = Some(previous),
-            Ok(false) => {}
-            Err(err) => {
-                // A device unplugged during push-to-talk may remember its open
-                // state. Remute on reconnect. Never unmute a returning device.
-                if previous {
-                    STATE
-                        .lock()
-                        .unwrap()
-                        .pending_hold_remutes
-                        .insert(endpoint.clone(), MuteRetry::after_failure(None, Instant::now()));
-                    post_mute_failure(HOLD_REMUTE_FAILED);
-                } else {
-                    report_mute_failure(Some(false), &err);
-                }
-                eprintln!("failed to restore hold microphone {endpoint}: {err:#}");
+        let step = (|| -> Result<Option<(String, IAudioEndpointVolume, bool, u64)>> {
+            let (volume, id) = capture_volume_with_id(Some(&endpoint))?;
+            if unsafe { volume.GetMute()?.as_bool() } == previous {
+                return Ok(None);
             }
+            let generation = write_capture_mute(&volume, &id, previous)?;
+            Ok(Some((id, volume, previous, generation)))
+        })();
+        match step {
+            Ok(Some(item)) => written.push(item),
+            Ok(None) => {}
+            Err(err) => record_hold_restore_failure(&endpoint, previous, &err),
+        }
+    }
+    let mut pending_jobs = Vec::new();
+    for (id, volume, previous, generation) in written {
+        match finish_capture_mute_verification(&volume, &id, previous, generation) {
+            Ok(MuteWriteOutcome::Confirmed) => changed = Some(previous),
+            Ok(MuteWriteOutcome::Pending(target)) => {
+                changed = Some(previous);
+                pending_jobs.push(PendingMuteVerification::new(
+                    vec![target],
+                    previous,
+                    0,
+                    MuteVerifyKind::HoldRelease { previous },
+                ));
+            }
+            Err(err) => record_hold_restore_failure(&id, previous, &err),
         }
     }
     if let Some(muted) = changed {
@@ -898,15 +1019,26 @@ fn release_hold_hotkey(id: &str) {
     } else {
         apply_overlay_visibility();
     }
+    for job in pending_jobs {
+        queue_mute_verification(job);
+    }
 }
 
-fn restore_hold_endpoint(endpoint: &str, previous: bool) -> Result<bool> {
+enum HoldRestoreOutcome {
+    Unchanged,
+    ConfirmedChanged,
+    Pending(PendingMuteTarget),
+}
+
+fn restore_hold_endpoint(endpoint: &str, previous: bool) -> Result<HoldRestoreOutcome> {
     let (volume, id) = capture_volume_with_id(Some(endpoint))?;
     if unsafe { volume.GetMute()?.as_bool() } == previous {
-        return Ok(false);
+        return Ok(HoldRestoreOutcome::Unchanged);
     }
-    apply_capture_mute(&volume, &id, previous)?;
-    Ok(true)
+    match apply_capture_mute(&volume, &id, previous)? {
+        MuteWriteOutcome::Confirmed => Ok(HoldRestoreOutcome::ConfirmedChanged),
+        MuteWriteOutcome::Pending(target) => Ok(HoldRestoreOutcome::Pending(target)),
+    }
 }
 
 fn retry_hold_remutes(device_changed: bool) {
@@ -925,16 +1057,36 @@ fn retry_hold_remutes(device_changed: bool) {
     if endpoints.is_empty() {
         return;
     }
+    let mut pending_jobs = Vec::new();
     for id in endpoints {
-        let restored = restore_hold_endpoint(&id, true).is_ok();
+        let outcome = restore_hold_endpoint(&id, true);
         let mut state = STATE.lock().unwrap();
-        if restored {
-            state.pending_hold_remutes.remove(&id);
-        } else if let Some(retry) = state.pending_hold_remutes.get_mut(&id) {
-            *retry = MuteRetry::after_failure(Some(*retry), now);
+        match outcome {
+            Ok(HoldRestoreOutcome::Unchanged | HoldRestoreOutcome::ConfirmedChanged) => {
+                state.pending_hold_remutes.remove(&id);
+            }
+            Ok(HoldRestoreOutcome::Pending(target)) => {
+                if let Some(retry) = state.pending_hold_remutes.get_mut(&id) {
+                    retry.due = now + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS + 250);
+                }
+                pending_jobs.push(PendingMuteVerification::new(
+                    vec![target],
+                    true,
+                    0,
+                    MuteVerifyKind::HoldRetry,
+                ));
+            }
+            Err(_) => {
+                if let Some(retry) = state.pending_hold_remutes.get_mut(&id) {
+                    *retry = MuteRetry::after_failure(Some(*retry), now);
+                }
+            }
         }
     }
     clear_resolved_hold_warning();
+    for job in pending_jobs {
+        queue_mute_verification(job);
+    }
 }
 
 fn publish_hold_mute_state(muted: bool, changed: bool) {

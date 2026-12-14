@@ -10,6 +10,8 @@ use gpui::{prelude::*, *};
 
 const MIN_MINUTES: u16 = 1;
 const MAX_MINUTES: u16 = 1440;
+const MIN_SECONDS: u16 = 1;
+const MAX_SECONDS: u16 = 120;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -17,6 +19,10 @@ pub(crate) struct State {
     backing_minutes: Option<u16>,
     input: Option<Entity<TextInput>>,
     focused: bool,
+    seconds: String,
+    backing_seconds: Option<u16>,
+    seconds_input: Option<Entity<TextInput>>,
+    seconds_focused: bool,
 }
 
 fn apply_minutes(app: &mut SettingsApp, value: &str, cx: &mut Context<SettingsApp>) {
@@ -30,24 +36,65 @@ fn apply_minutes(app: &mut SettingsApp, value: &str, cx: &mut Context<SettingsAp
     }
 }
 
+fn stepped_numeric_draft(draft: &str, saved: u16, min: u16, max: u16, up: bool) -> u16 {
+    let trimmed = draft.trim();
+    let base = if !trimmed.is_empty() && trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        trimmed.parse::<u16>().unwrap_or(u16::MAX).clamp(min, max)
+    } else {
+        saved.clamp(min, max)
+    };
+    if up {
+        base.saturating_add(1).min(max)
+    } else {
+        base.saturating_sub(1).max(min)
+    }
+}
+
 /// One minute up or down, from the − / + buttons or the arrow keys.
 fn step_minutes(app: &mut SettingsApp, up: bool, window: &mut Window, cx: &mut Context<SettingsApp>) {
-    let old = app
-        .snapshot
-        .config
-        .auto_mute
-        .after_inactivity_minutes
-        .clamp(MIN_MINUTES, MAX_MINUTES);
-    let value = if up {
-        (old + 1).min(MAX_MINUTES)
-    } else {
-        (old - 1).max(MIN_MINUTES)
-    };
-    let value = value.to_string();
+    let value = stepped_numeric_draft(
+        &app.sections.auto_mute.minutes,
+        app.snapshot.config.auto_mute.after_inactivity_minutes,
+        MIN_MINUTES,
+        MAX_MINUTES,
+        up,
+    )
+    .to_string();
     app.sections.auto_mute.minutes = value.clone();
     apply_minutes(app, &value, cx);
     cx.defer_in(window, move |app, _, cx| {
         if let Some(input) = &app.sections.auto_mute.input {
+            input.update(cx, |input, cx| input.set_value(value, cx));
+        }
+    });
+    cx.notify();
+}
+
+fn apply_seconds(app: &mut SettingsApp, value: &str, cx: &mut Context<SettingsApp>) {
+    if let Ok(value) = value.parse::<u16>()
+        && (MIN_SECONDS..=MAX_SECONDS).contains(&value)
+    {
+        app.sections.auto_mute.backing_seconds = Some(value);
+        if app.snapshot.config.auto_mute.after_silence_seconds != value {
+            app.update_config(cx, |c| c.auto_mute.after_silence_seconds = value);
+        }
+    }
+}
+
+/// One second up or down, mirroring `step_minutes` for the speech timeout.
+fn step_seconds(app: &mut SettingsApp, up: bool, window: &mut Window, cx: &mut Context<SettingsApp>) {
+    let value = stepped_numeric_draft(
+        &app.sections.auto_mute.seconds,
+        app.snapshot.config.auto_mute.after_silence_seconds,
+        MIN_SECONDS,
+        MAX_SECONDS,
+        up,
+    )
+    .to_string();
+    app.sections.auto_mute.seconds = value.clone();
+    apply_seconds(app, &value, cx);
+    cx.defer_in(window, move |app, _, cx| {
+        if let Some(input) = &app.sections.auto_mute.seconds_input {
             input.update(cx, |input, cx| input.set_value(value, cx));
         }
     });
@@ -190,7 +237,13 @@ pub(crate) fn render(
         config.after_silence_enabled,
         window,
         cx,
-        |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.after_silence_enabled = value),
+        |app, value, window, cx| {
+            if !value && app.sections.auto_mute.seconds_focused {
+                app.sections.auto_mute.seconds_focused = false;
+                app.focus_handle.focus(window, cx);
+            }
+            app.update_config(cx, |c| c.auto_mute.after_silence_enabled = value);
+        },
     );
     let only_in_use = controls::toggle(
         "auto-mute-speech-in-use",
@@ -199,23 +252,112 @@ pub(crate) fn render(
         cx,
         |app, value, _, cx| app.update_config(cx, |c| c.auto_mute.speech_only_when_in_use = value),
     );
-    let seconds = config.after_silence_seconds.clamp(1, 120);
-    let timeout = controls::range_row(
-        "auto-mute-speech-timeout",
-        f64::from(seconds),
-        controls::RangeOptions {
-            min: 1.,
-            max: 120.,
-            step: 1.,
-            label: "Time without speech".into(),
-            value_label: format!("{seconds} s").into(),
-            icon: None,
+    // The speech timeout is typed/stepped like the inactivity minutes
+    // above: hitting an exact small value such as 5 s on a 1-120
+    // slider is fiddly, while a number field takes it directly.
+    let speech_enabled = config.after_silence_enabled;
+    let seconds = config
+        .after_silence_seconds
+        .clamp(MIN_SECONDS, MAX_SECONDS);
+    if app.sections.auto_mute.backing_seconds != Some(seconds) {
+        app.sections.auto_mute.backing_seconds = Some(seconds);
+        if !app.sections.auto_mute.seconds_focused {
+            app.sections.auto_mute.seconds = seconds.to_string();
+        }
+    }
+    let seconds_draft = app.sections.auto_mute.seconds.clone();
+    let seconds_text_input = controls::text_input(
+        "auto-mute-speech-seconds-input",
+        seconds_draft,
+        TextInputOptions {
+            disabled: !speech_enabled,
+            numeric: Some(NumericInput {
+                min: u64::from(MIN_SECONDS),
+                max: u64::from(MAX_SECONDS),
+            }),
+            centered: true,
+            ..Default::default()
         },
         window,
         cx,
-        |app, value, _, cx| {
-            app.update_config(cx, |c| c.auto_mute.after_silence_seconds = value.round() as u16)
+        |app, event, window, cx| {
+            if !app.snapshot.config.auto_mute.after_silence_enabled {
+                if matches!(event, TextInputEvent::Blur(_)) {
+                    app.sections.auto_mute.seconds_focused = false;
+                    app.sections.auto_mute.seconds = app
+                        .snapshot
+                        .config
+                        .auto_mute
+                        .after_silence_seconds
+                        .clamp(MIN_SECONDS, MAX_SECONDS)
+                        .to_string();
+                    cx.notify();
+                }
+                return;
+            }
+            match event {
+                TextInputEvent::Change(value) => {
+                    app.sections.auto_mute.seconds = value.to_string();
+                    apply_seconds(app, &value, cx);
+                }
+                TextInputEvent::Focus => app.sections.auto_mute.seconds_focused = true,
+                TextInputEvent::Blur(value) => {
+                    app.sections.auto_mute.seconds_focused = false;
+                    app.sections.auto_mute.seconds = value.to_string();
+                    apply_seconds(app, &value, cx);
+                }
+                TextInputEvent::Enter(value) => {
+                    app.sections.auto_mute.seconds = value.to_string();
+                    apply_seconds(app, &value, cx);
+                }
+                TextInputEvent::Up | TextInputEvent::Down => {
+                    step_seconds(app, matches!(event, TextInputEvent::Up), window, cx);
+                }
+                TextInputEvent::Escape => {
+                    let value = app
+                        .snapshot
+                        .config
+                        .auto_mute
+                        .after_silence_seconds
+                        .clamp(MIN_SECONDS, MAX_SECONDS)
+                        .to_string();
+                    app.sections.auto_mute.seconds = value.clone();
+                    cx.defer_in(window, move |app, window, cx| {
+                        if let Some(input) = &app.sections.auto_mute.seconds_input {
+                            input.update(cx, |input, cx| input.set_value(value, cx));
+                        }
+                        app.focus_handle.focus(window, cx);
+                    });
+                }
+            }
+            cx.notify();
         },
+    );
+    app.sections.auto_mute.seconds_input = Some(seconds_text_input.clone());
+    let seconds_stepper = controls::stepper(
+        "auto-mute-speech-seconds",
+        &seconds_text_input,
+        u64::from(seconds),
+        u64::from(MIN_SECONDS),
+        u64::from(MAX_SECONDS),
+        !speech_enabled,
+        window,
+        cx,
+        |app, up, window, cx| step_seconds(app, up, window, cx),
+    );
+    let timeout = form::setting_row(
+        "Time without speech",
+        None,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .flex_shrink_0()
+            .child(style::desc("after", cx))
+            .child(seconds_stepper)
+            .child(style::desc("s", cx)),
+        window,
+        cx,
     );
     let sounds = controls::toggle(
         "auto-mute-sounds",
@@ -311,4 +453,71 @@ pub(crate) fn render(
             )
             .into_any_element(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_MINUTES, MAX_SECONDS, MIN_MINUTES, MIN_SECONDS, stepped_numeric_draft};
+
+    #[test]
+    fn stepped_numeric_draft_steps_from_clamped_draft_or_saved_fallback() {
+        assert_eq!(
+            stepped_numeric_draft("15", 15, MIN_SECONDS, MAX_SECONDS, true),
+            16
+        );
+        assert_eq!(
+            stepped_numeric_draft("15", 15, MIN_SECONDS, MAX_SECONDS, false),
+            14
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("150", 15, MIN_SECONDS, MAX_SECONDS, true),
+            120
+        );
+        assert_eq!(
+            stepped_numeric_draft("150", 15, MIN_SECONDS, MAX_SECONDS, false),
+            119
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("999999", 15, MIN_SECONDS, MAX_SECONDS, true),
+            120
+        );
+        assert_eq!(
+            stepped_numeric_draft("999999", 15, MIN_SECONDS, MAX_SECONDS, false),
+            119
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("0", 15, MIN_SECONDS, MAX_SECONDS, true),
+            2
+        );
+        assert_eq!(
+            stepped_numeric_draft("0", 15, MIN_SECONDS, MAX_SECONDS, false),
+            1
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("", 15, MIN_SECONDS, MAX_SECONDS, true),
+            16
+        );
+        assert_eq!(
+            stepped_numeric_draft("", 15, MIN_SECONDS, MAX_SECONDS, false),
+            14
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("1", 15, MIN_SECONDS, MAX_SECONDS, false),
+            1
+        );
+        assert_eq!(
+            stepped_numeric_draft("120", 15, MIN_SECONDS, MAX_SECONDS, true),
+            120
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("2000", 200, MIN_MINUTES, MAX_MINUTES, true),
+            1440
+        );
+    }
 }

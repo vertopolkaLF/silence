@@ -299,6 +299,99 @@ pub(crate) fn indicator_device_id(setting: &str, hotkeys: &[HotkeyBinding]) -> O
     }
 }
 
+const MUTE_VERIFY_POLL_MS: u64 = 50;
+const MUTE_VERIFY_TIMEOUT_MS: u64 = 1_000;
+
+fn bump_endpoint_mute_generation(device_id: &str) -> u64 {
+    let generation = NEXT_ENDPOINT_MUTE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    ENDPOINT_MUTE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(device_id.to_string(), generation);
+    generation
+}
+
+fn endpoint_mute_generation(device_id: &str) -> u64 {
+    ENDPOINT_MUTE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(device_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+struct PendingMuteTarget {
+    device_id: String,
+    muted: bool,
+    generation: u64,
+    last_seen: Option<bool>,
+}
+
+enum MuteWriteOutcome {
+    Confirmed,
+    Pending(PendingMuteTarget),
+}
+
+#[derive(Clone, Copy)]
+enum MuteVerifyKind {
+    SyncOnly,
+    Standard { notify_failure: bool },
+    SpeechAutoMute {
+        notify_failure: bool,
+        previous_retry: Option<MuteRetry>,
+    },
+    HoldRelease { previous: bool },
+    HoldRetry,
+    InactivityAutoMute { activity: Option<InputActivity> },
+}
+
+struct PendingMuteVerification {
+    targets: Vec<PendingMuteTarget>,
+    expected_muted: bool,
+    succeeded_so_far: usize,
+    kind: MuteVerifyKind,
+    deadline: Instant,
+    failed: Vec<(String, u64, anyhow::Error)>,
+}
+
+impl PendingMuteVerification {
+    fn new(
+        targets: Vec<PendingMuteTarget>,
+        expected_muted: bool,
+        succeeded_so_far: usize,
+        kind: MuteVerifyKind,
+    ) -> Self {
+        Self {
+            targets,
+            expected_muted,
+            succeeded_so_far,
+            kind,
+            deadline: Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS),
+            failed: Vec::new(),
+        }
+    }
+}
+
+fn format_mute_mismatch_error(last_seen: Option<bool>) -> anyhow::Error {
+    anyhow::anyhow!(
+        "microphone did not accept the requested mute state (still reports {})",
+        last_seen
+            .map(|m| if m { "muted" } else { "live" })
+            .unwrap_or("unknown")
+    )
+}
+
+fn verify_mute_readback(
+    muted: bool,
+    read_same: impl FnOnce() -> Result<bool>,
+    read_fresh: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if read_same()? == muted {
+        return Ok(true);
+    }
+    Ok(read_fresh()? == muted)
+}
+
 fn set_mute_to_inverse(device_id: Option<&str>) -> Result<bool> {
     change_capture_mute(device_id, None, true)
 }
@@ -312,20 +405,36 @@ fn change_capture_mute(
     requested: Option<bool>,
     notify_failure: bool,
 ) -> Result<bool> {
+    change_capture_mute_with_kind(
+        device_id,
+        requested,
+        MuteVerifyKind::Standard { notify_failure },
+    )
+}
+
+fn change_capture_mute_with_kind(
+    device_id: Option<&str>,
+    requested: Option<bool>,
+    kind: MuteVerifyKind,
+) -> Result<bool> {
+    let notify_failure = match kind {
+        MuteVerifyKind::Standard { notify_failure }
+        | MuteVerifyKind::SpeechAutoMute { notify_failure, .. } => notify_failure,
+        MuteVerifyKind::SyncOnly
+        | MuteVerifyKind::HoldRelease { .. }
+        | MuteVerifyKind::HoldRetry
+        | MuteVerifyKind::InactivityAutoMute { .. } => true,
+    };
     let mut attempted = requested;
-    let result = (|| -> Result<bool> {
+    let result = (|| -> Result<(bool, Option<PendingMuteVerification>)> {
         if is_all_microphones_target(device_id) {
             let next = match requested {
                 Some(muted) => muted,
                 None => !current_mute_state()?,
             };
             attempted = Some(next);
-            for_each_active_capture_volume(|id, volume| {
-                apply_capture_mute(volume, id, next)?;
-                clear_capture_mute_tracking(id);
-                Ok(())
-            })?;
-            return Ok(next);
+            let pending = apply_all_capture_mutes(next, kind)?;
+            return Ok((next, pending));
         }
         let (volume, id) = capture_volume_with_id(device_id.filter(|id| !id.is_empty()))?;
         let next = match requested {
@@ -333,14 +442,20 @@ fn change_capture_mute(
             None => unsafe { !volume.GetMute()?.as_bool() },
         };
         attempted = Some(next);
-        apply_capture_mute(&volume, &id, next)?;
+        let outcome = apply_capture_mute(&volume, &id, next)?;
         clear_capture_mute_tracking(&id);
-        Ok(next)
+        let pending = match outcome {
+            MuteWriteOutcome::Confirmed => None,
+            MuteWriteOutcome::Pending(target) => {
+                Some(PendingMuteVerification::new(vec![target], next, 0, kind))
+            }
+        };
+        Ok((next, pending))
     })();
-    match &result {
-        Ok(muted) => {
+    match result {
+        Ok((muted, pending)) => {
             // A quick mute/unmute pair can fall entirely between tray refreshes.
-            if *muted
+            if muted
                 && voice_capture_mode() != VoiceCaptureMode::Off
                 && (device_id.is_none_or(str::is_empty)
                     || is_all_microphones_target(device_id)
@@ -349,18 +464,84 @@ fn change_capture_mute(
                 STATE.lock().unwrap().voice_live_since_ms = None;
             }
             // A successful later action must also cancel warning messages still in the queue.
+            // Bump before queueing deferred checks so fast worker errors aren't suppressed.
             MUTE_OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             clear_mute_failure_notice();
+            if let Some(job) = pending {
+                queue_mute_verification(job);
+            }
+            Ok(muted)
         }
         Err(err) => {
             // A batch can succeed on the indicator's microphone before another fails.
             set_global_mute_state(indicator_mute_state().ok(), false);
             if notify_failure {
-                report_mute_failure(attempted, err);
+                report_mute_failure(attempted, &err);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn apply_all_capture_mutes(
+    muted: bool,
+    kind: MuteVerifyKind,
+) -> Result<Option<PendingMuteVerification>> {
+    let volumes = active_capture_device_volumes()?.collect::<Vec<_>>();
+    anyhow::ensure!(!volumes.is_empty(), "no active microphones");
+    let mut written = Vec::with_capacity(volumes.len());
+    let mut first_error = None;
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for entry in volumes {
+        let result = entry.and_then(|(id, volume)| {
+            let generation = write_capture_mute(&volume, &id, muted)
+                .with_context(|| format!("change mute on capture endpoint {id}"))?;
+            Ok((id, volume, generation))
+        });
+        match result {
+            Ok(item) => written.push(item),
+            Err(err) => {
+                failed += 1;
+                first_error.get_or_insert(err);
             }
         }
     }
-    result
+    let mut pending = Vec::new();
+    for (id, volume, generation) in written {
+        match finish_capture_mute_verification(&volume, &id, muted, generation)
+            .with_context(|| format!("change mute on capture endpoint {id}"))
+        {
+            Ok(MuteWriteOutcome::Confirmed) => {
+                clear_capture_mute_tracking(&id);
+                succeeded += 1;
+            }
+            Ok(MuteWriteOutcome::Pending(target)) => {
+                clear_capture_mute_tracking(&id);
+                pending.push(target);
+            }
+            Err(err) => {
+                failed += 1;
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        if !pending.is_empty() {
+            queue_mute_verification(PendingMuteVerification::new(
+                pending,
+                muted,
+                succeeded,
+                MuteVerifyKind::SyncOnly,
+            ));
+        }
+        return if succeeded > 0 {
+            Err(err.context(PartialCaptureMute { succeeded, failed }))
+        } else {
+            Err(err)
+        };
+    }
+    Ok((!pending.is_empty()).then(|| PendingMuteVerification::new(pending, muted, succeeded, kind)))
 }
 
 fn clear_capture_mute_tracking(id: &str) {
@@ -373,29 +554,76 @@ fn clear_capture_mute_tracking(id: &str) {
     }
 }
 
-fn set_capture_endpoint_mute(volume: &IAudioEndpointVolume, muted: bool) -> Result<()> {
-    unsafe {
-        volume.SetMute(muted, null()).context("set microphone mute")?;
-        anyhow::ensure!(
-            volume.GetMute().context("verify microphone mute")?.as_bool() == muted,
-            "microphone did not accept the requested mute state"
-        );
-    }
-    Ok(())
-}
-
-fn apply_capture_mute(volume: &IAudioEndpointVolume, device_id: &str, muted: bool) -> Result<()> {
+fn write_capture_mute(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+) -> Result<u64> {
     if !muted {
         restore_premute_capture_volume(device_id, volume).context("restore microphone gain")?;
     }
-    set_capture_endpoint_mute(volume, muted)?;
-    if muted
+    let generation = bump_endpoint_mute_generation(device_id);
+    unsafe {
+        volume.SetMute(muted, null()).context("set microphone mute")?;
+    }
+    Ok(generation)
+}
+
+fn verify_capture_mute_now(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+    generation: u64,
+) -> Result<MuteWriteOutcome> {
+    // Some endpoints (notably Bluetooth hands-free, e.g. AirPods) cache the mute
+    // state on the existing IAudioEndpointVolume activation and refresh it
+    // asynchronously. Checking a freshly activated endpoint confirms those
+    // immediately without sleeping; genuinely delayed endpoints fall back to the
+    // background audio worker.
+    let confirmed = verify_mute_readback(
+        muted,
+        || unsafe { Ok(volume.GetMute().context("verify microphone mute")?.as_bool()) },
+        || {
+            let fresh = capture_volume(Some(device_id))?;
+            unsafe { Ok(fresh.GetMute().context("verify microphone mute")?.as_bool()) }
+        },
+    )?;
+    if confirmed {
+        Ok(MuteWriteOutcome::Confirmed)
+    } else {
+        Ok(MuteWriteOutcome::Pending(PendingMuteTarget {
+            device_id: device_id.to_string(),
+            muted,
+            generation,
+            last_seen: Some(!muted),
+        }))
+    }
+}
+
+fn finish_capture_mute_verification(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+    generation: u64,
+) -> Result<MuteWriteOutcome> {
+    let outcome = verify_capture_mute_now(volume, device_id, muted, generation)?;
+    if matches!(outcome, MuteWriteOutcome::Confirmed)
+        && muted
         && capture_volume_zero_mute_enabled()
-        && let Err(err) = enforce_capture_mute_volume(device_id, volume)
+        && let Err(err) = zero_capture_mute_volume(device_id, volume)
     {
         eprintln!("failed to update microphone gain: {err:#}");
     }
-    Ok(())
+    Ok(outcome)
+}
+
+fn apply_capture_mute(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+) -> Result<MuteWriteOutcome> {
+    let generation = write_capture_mute(volume, device_id, muted)?;
+    finish_capture_mute_verification(volume, device_id, muted, generation)
 }
 
 fn enforce_capture_mute_volumes() -> Result<()> {
@@ -414,18 +642,24 @@ fn enforce_capture_mute_volumes() -> Result<()> {
     Ok(())
 }
 
-fn enforce_capture_mute_volume(device_id: &str, volume: &IAudioEndpointVolume) -> Result<bool> {
+fn zero_capture_mute_volume(device_id: &str, volume: &IAudioEndpointVolume) -> Result<()> {
     unsafe {
-        if !volume.GetMute()?.as_bool() {
-            return Ok(false);
-        }
-
         let scalar = volume.GetMasterVolumeLevelScalar()?;
         if scalar > f32::EPSILON {
             volume.SetMasterVolumeLevelScalar(0.0, null())?;
             ensure_premute_capture_volume(device_id, scalar);
         }
     }
+    Ok(())
+}
+
+fn enforce_capture_mute_volume(device_id: &str, volume: &IAudioEndpointVolume) -> Result<bool> {
+    unsafe {
+        if !volume.GetMute()?.as_bool() {
+            return Ok(false);
+        }
+    }
+    zero_capture_mute_volume(device_id, volume)?;
     Ok(true)
 }
 
@@ -987,34 +1221,6 @@ fn active_capture_device_volumes()
     }
 }
 
-fn for_each_active_capture_volume(
-    mut apply: impl FnMut(&str, &IAudioEndpointVolume) -> Result<()>,
-) -> Result<()> {
-    let mut volumes = active_capture_device_volumes()?.peekable();
-    anyhow::ensure!(volumes.peek().is_some(), "no active microphones");
-    let mut first_error = None;
-    let mut succeeded = 0;
-    let mut failed = 0;
-    for volume in volumes {
-        let result = volume.and_then(|(id, volume)| {
-            apply(&id, &volume)
-                .with_context(|| format!("change mute on capture endpoint {id}"))
-        });
-        match result {
-            Ok(()) => succeeded += 1,
-            Err(err) => {
-                failed += 1;
-                first_error.get_or_insert(err);
-            }
-        }
-    }
-    match first_error {
-        Some(err) if succeeded > 0 => Err(err.context(PartialCaptureMute { succeeded, failed })),
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
 #[derive(Debug)]
 struct PartialCaptureMute {
     succeeded: usize,
@@ -1330,5 +1536,57 @@ mod indicator_device_tests {
             indicator_device_id("mic-b", &hotkeys).as_deref(),
             Some("mic-b")
         );
+    }
+}
+
+#[cfg(test)]
+mod mute_readback_tests {
+    use super::*;
+
+    #[test]
+    fn immediate_match_skips_fresh_activation() {
+        let mut fresh_called = false;
+        let confirmed = verify_mute_readback(
+            true,
+            || Ok(true),
+            || {
+                fresh_called = true;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(confirmed);
+        assert!(!fresh_called);
+    }
+
+    #[test]
+    fn stale_same_activation_uses_fresh_activation() {
+        let confirmed = verify_mute_readback(true, || Ok(false), || Ok(true)).unwrap();
+        assert!(confirmed);
+    }
+
+    #[test]
+    fn mismatch_on_both_activations_defers_to_worker() {
+        let confirmed = verify_mute_readback(false, || Ok(true), || Ok(true)).unwrap();
+        assert!(!confirmed);
+    }
+
+    #[test]
+    fn readback_errors_propagate() {
+        let err_same = verify_mute_readback(
+            true,
+            || anyhow::bail!("same read failed"),
+            || Ok(true),
+        )
+        .unwrap_err();
+        assert!(err_same.to_string().contains("same read failed"));
+
+        let err_fresh = verify_mute_readback(
+            true,
+            || Ok(false),
+            || anyhow::bail!("fresh read failed"),
+        )
+        .unwrap_err();
+        assert!(err_fresh.to_string().contains("fresh read failed"));
     }
 }
