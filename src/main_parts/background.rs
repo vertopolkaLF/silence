@@ -17,6 +17,8 @@ enum AudioJob {
     HandsfreeChanged,
     /// Re-read "microphone in use" now instead of at the next poll.
     MicInUse,
+    /// Finish confirming endpoints whose mute state stayed stale after SetMute.
+    VerifyMute(PendingMuteVerification),
 }
 
 /// Start both threads. Tray process only; later calls are free.
@@ -84,12 +86,234 @@ fn refresh_mic_in_use_state() {
     }
 }
 
+fn queue_mute_verification(job: PendingMuteVerification) {
+    if !send_audio_job(AudioJob::VerifyMute(job)) {
+        eprintln!("audio worker unavailable; skipping deferred mute verification");
+    }
+}
+
 fn send_audio_job(job: AudioJob) -> bool {
     AUDIO_JOBS
         .lock()
         .unwrap()
         .as_ref()
         .is_some_and(|jobs| jobs.send(job).is_ok())
+}
+
+struct VerifyStepResult {
+    confirmed: Vec<(String, u64)>,
+    finished: bool,
+}
+
+fn step_pending_mute_verification(
+    job: &mut PendingMuteVerification,
+    now: Instant,
+    current_generation: impl Fn(&str) -> u64,
+    mut read_mute: impl FnMut(&str) -> Result<bool>,
+) -> VerifyStepResult {
+    let mut confirmed = Vec::new();
+    let mut remaining = Vec::with_capacity(job.targets.len());
+    for mut target in std::mem::take(&mut job.targets) {
+        if current_generation(&target.device_id) != target.generation {
+            continue;
+        }
+        match read_mute(&target.device_id) {
+            Ok(actual) if actual == target.muted => {
+                job.succeeded_so_far += 1;
+                confirmed.push((target.device_id, target.generation));
+            }
+            Ok(actual) => {
+                target.last_seen = Some(actual);
+                if now >= job.deadline {
+                    let err = format_mute_mismatch_error(target.last_seen)
+                        .context(format!("change mute on capture endpoint {}", target.device_id));
+                    job.failed.push((target.device_id, target.generation, err));
+                } else {
+                    remaining.push(target);
+                }
+            }
+            Err(err) => {
+                let err = err.context(format!("verify mute on capture endpoint {}", target.device_id));
+                job.failed.push((target.device_id, target.generation, err));
+            }
+        }
+    }
+    job.targets = remaining;
+    VerifyStepResult {
+        confirmed,
+        finished: job.targets.is_empty(),
+    }
+}
+
+fn build_verification_error(
+    succeeded_so_far: usize,
+    mut failed: Vec<(String, u64, anyhow::Error)>,
+) -> Option<anyhow::Error> {
+    let failed_count = failed.len();
+    let first_err = failed.drain(..1).next()?.2;
+    Some(if succeeded_so_far > 0 {
+        first_err.context(PartialCaptureMute {
+            succeeded: succeeded_so_far,
+            failed: failed_count,
+        })
+    } else {
+        first_err
+    })
+}
+
+fn finish_failed_mute_verification(job: PendingMuteVerification, now: Instant) {
+    let expected_muted = job.expected_muted;
+    let kind = job.kind;
+    let succeeded_so_far = job.succeeded_so_far;
+    let mut failed = job.failed;
+    failed.retain(|(id, generation, _)| endpoint_mute_generation(id) == *generation);
+    let failed_ids: Vec<String> = failed.iter().map(|(id, _, _)| id.clone()).collect();
+    let Some(err) = build_verification_error(succeeded_so_far, failed) else {
+        return;
+    };
+    let current_hwnd = || {
+        STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hwnd
+    };
+    match kind {
+        MuteVerifyKind::SyncOnly => {
+            eprintln!("deferred mute verification failed: {err:#}");
+            post_audio_window_message(current_hwnd(), WM_AUDIO_MUTE_STATE_CHANGED);
+        }
+        MuteVerifyKind::Standard { notify_failure } => {
+            post_audio_window_message(current_hwnd(), WM_AUDIO_MUTE_STATE_CHANGED);
+            if notify_failure {
+                report_mute_failure(Some(expected_muted), &err);
+            } else {
+                eprintln!("microphone mute verification failed: {err:#}");
+            }
+        }
+        MuteVerifyKind::SpeechAutoMute {
+            notify_failure,
+            previous_retry,
+        } => {
+            let hwnd = {
+                let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let prev = previous_retry.or(state.speech_mute_retry);
+                state.speech_mute_retry = Some(MuteRetry::after_failure(prev, now));
+                state.hwnd
+            };
+            post_audio_window_message(hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+            if notify_failure {
+                report_mute_failure(Some(true), &err);
+            } else {
+                eprintln!("failed to apply speech-silence auto-mute: {err:#}");
+            }
+        }
+        MuteVerifyKind::HoldRelease { previous: true } => {
+            let mut any_inserted = false;
+            let hwnd = {
+                let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                for id in failed_ids {
+                    if !capture_endpoint_has_hold(&state, &id) {
+                        state
+                            .pending_hold_remutes
+                            .insert(id, MuteRetry::after_failure(None, now));
+                        any_inserted = true;
+                    }
+                }
+                state.hwnd
+            };
+            if any_inserted {
+                post_mute_failure(HOLD_REMUTE_FAILED);
+            }
+            post_audio_window_message(hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+            eprintln!("failed to restore hold microphone: {err:#}");
+        }
+        MuteVerifyKind::HoldRelease { previous: false } => {
+            post_audio_window_message(current_hwnd(), WM_AUDIO_MUTE_STATE_CHANGED);
+            report_mute_failure(Some(false), &err);
+        }
+        MuteVerifyKind::HoldRetry => {
+            let hwnd = {
+                let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                for id in failed_ids {
+                    if let Some(retry) = state.pending_hold_remutes.get_mut(&id) {
+                        *retry = MuteRetry::after_failure(Some(*retry), now);
+                    }
+                }
+                state.hwnd
+            };
+            post_audio_window_message(hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+            eprintln!("failed to retry hold microphone remute: {err:#}");
+        }
+        MuteVerifyKind::InactivityAutoMute { .. } => {
+            post_audio_window_message(current_hwnd(), WM_AUDIO_MUTE_STATE_CHANGED);
+            report_mute_failure(Some(true), &err);
+        }
+    }
+}
+
+fn poll_pending_mute_verifications(jobs: &mut Vec<PendingMuteVerification>, now: Instant) {
+    let mut finished = Vec::new();
+    let mut active = Vec::with_capacity(jobs.len());
+    for mut job in std::mem::take(jobs) {
+        let step = step_pending_mute_verification(
+            &mut job,
+            now,
+            endpoint_mute_generation,
+            |id| {
+                let volume = capture_volume(Some(id))?;
+                unsafe { Ok(volume.GetMute().context("verify microphone mute")?.as_bool()) }
+            },
+        );
+        if !step.confirmed.is_empty() {
+            let confirmed_ids: Vec<String> = step
+                .confirmed
+                .into_iter()
+                .filter(|(id, generation)| endpoint_mute_generation(id) == *generation)
+                .map(|(id, _)| id)
+                .collect();
+            if !confirmed_ids.is_empty() {
+                let hwnd = {
+                    let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match job.kind {
+                        MuteVerifyKind::HoldRelease { previous: true }
+                        | MuteVerifyKind::HoldRetry => {
+                            for id in &confirmed_ids {
+                                state.pending_hold_remutes.remove(id);
+                            }
+                        }
+                        MuteVerifyKind::InactivityAutoMute {
+                            activity: Some(activity),
+                        } => {
+                            for id in &confirmed_ids {
+                                if state.last_auto_mute_attempt.as_ref().is_some_and(
+                                    |(last_id, last_activity)| {
+                                        last_id == id && *last_activity == activity
+                                    },
+                                ) && !capture_endpoint_has_hold(&state, id)
+                                {
+                                    state.auto_muted_endpoint = Some(id.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    state.hwnd
+                };
+                post_audio_window_message(hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+            }
+        }
+        if step.finished {
+            finished.push(job);
+        } else {
+            active.push(job);
+        }
+    }
+    *jobs = active;
+    for job in finished {
+        if !job.failed.is_empty() {
+            finish_failed_mute_verification(job, now);
+        }
+    }
 }
 
 fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
@@ -99,11 +323,18 @@ fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
         return;
     }
     let interval = Duration::from_millis(MIC_IN_USE_REFRESH_MS);
+    let verify_interval = Duration::from_millis(MUTE_VERIFY_POLL_MS);
     let mut next_poll = Instant::now();
+    let mut next_verify = Instant::now();
     // Unknown until the first reading, so that one is always posted.
     let mut last_in_use: Option<bool> = None;
+    let mut pending_verifications: Vec<PendingMuteVerification> = Vec::new();
     loop {
-        let wait = next_poll.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let mut wait = next_poll.saturating_duration_since(now);
+        if !pending_verifications.is_empty() {
+            wait = wait.min(next_verify.saturating_duration_since(now));
+        }
         let mut poll_now = false;
         match jobs.recv_timeout(wait) {
             Ok(job) => {
@@ -120,11 +351,26 @@ fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
                             poll_now = true;
                             last_in_use = None;
                         }
+                        AudioJob::VerifyMute(verification) => {
+                            if pending_verifications.is_empty() {
+                                next_verify = Instant::now() + verify_interval;
+                            }
+                            pending_verifications.push(verification);
+                        }
                     }
                 }
             }
-            Err(flume::RecvTimeoutError::Timeout) => poll_now = true,
+            Err(flume::RecvTimeoutError::Timeout) => {
+                poll_now = Instant::now() >= next_poll;
+            }
             Err(flume::RecvTimeoutError::Disconnected) => break,
+        }
+        let now = Instant::now();
+        if !pending_verifications.is_empty() && now >= next_verify {
+            poll_pending_mute_verifications(&mut pending_verifications, now);
+            if !pending_verifications.is_empty() {
+                next_verify = Instant::now() + verify_interval;
+            }
         }
         if !poll_now {
             continue;
@@ -151,5 +397,207 @@ fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
                 let _ = PostMessageW(hwnd, WM_MIC_IN_USE, WPARAM(in_use as usize), LPARAM(0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mute_verification_tests {
+    use super::*;
+
+    fn target(id: &str, muted: bool, generation: u64) -> PendingMuteTarget {
+        PendingMuteTarget {
+            device_id: id.to_string(),
+            muted,
+            generation,
+            last_seen: Some(!muted),
+        }
+    }
+
+    #[test]
+    fn deferred_verification_confirms_on_later_tick() {
+        let start = Instant::now();
+        let mut job = PendingMuteVerification {
+            targets: vec![target("bt-mic", true, 1)],
+            expected_muted: true,
+            succeeded_so_far: 0,
+            kind: MuteVerifyKind::Standard {
+                notify_failure: true,
+            },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+
+        let first = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(50),
+            |_| 1,
+            |_| Ok(false),
+        );
+        assert!(first.confirmed.is_empty());
+        assert!(!first.finished);
+        assert_eq!(job.targets.len(), 1);
+
+        let second = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(100),
+            |_| 1,
+            |_| Ok(true),
+        );
+        assert_eq!(second.confirmed, vec![("bt-mic".to_string(), 1)]);
+        assert!(second.finished);
+        assert_eq!(job.succeeded_so_far, 1);
+        assert!(job.failed.is_empty());
+    }
+
+    #[test]
+    fn superseded_target_is_dropped_without_error() {
+        let start = Instant::now();
+        let mut job = PendingMuteVerification {
+            targets: vec![target("bt-mic", true, 1)],
+            expected_muted: true,
+            succeeded_so_far: 0,
+            kind: MuteVerifyKind::Standard {
+                notify_failure: true,
+            },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+
+        let mut probed = false;
+        let step = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_secs(2),
+            |_| 2,
+            |_| {
+                probed = true;
+                Ok(false)
+            },
+        );
+        assert!(!probed);
+        assert!(step.confirmed.is_empty());
+        assert!(step.finished);
+        assert!(job.failed.is_empty());
+    }
+
+    #[test]
+    fn deadline_expiry_reports_last_seen_state_and_partial_context() {
+        let start = Instant::now();
+        let mut job = PendingMuteVerification {
+            targets: vec![target("mic-confirm", true, 1), target("mic-stuck", true, 2)],
+            expected_muted: true,
+            succeeded_so_far: 1,
+            kind: MuteVerifyKind::Standard {
+                notify_failure: true,
+            },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+
+        let early = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(50),
+            |id| if id == "mic-confirm" { 1 } else { 2 },
+            |id| Ok(id == "mic-confirm"),
+        );
+        assert_eq!(early.confirmed, vec![("mic-confirm".to_string(), 1)]);
+        assert!(!early.finished);
+        assert_eq!(job.succeeded_so_far, 2);
+
+        let expired = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_secs(1),
+            |_| 2,
+            |_| Ok(false),
+        );
+        assert!(expired.confirmed.is_empty());
+        assert!(expired.finished);
+        assert_eq!(job.failed.len(), 1);
+        let msg = format!("{:#}", job.failed[0].2);
+        assert!(msg.contains("still reports live"), "unexpected message: {msg}");
+
+        let combined = build_verification_error(job.succeeded_so_far, job.failed).unwrap();
+        let partial = combined.downcast_ref::<PartialCaptureMute>().unwrap();
+        assert_eq!(partial.succeeded, 2);
+        assert_eq!(partial.failed, 1);
+
+        // Also verify unmute timeout wording.
+        let mut unmute_job = PendingMuteVerification {
+            targets: vec![target("mic-stuck", false, 3)],
+            expected_muted: false,
+            succeeded_so_far: 0,
+            kind: MuteVerifyKind::Standard {
+                notify_failure: true,
+            },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+        let unmute_expired = step_pending_mute_verification(
+            &mut unmute_job,
+            start + Duration::from_secs(1),
+            |_| 3,
+            |_| Ok(true),
+        );
+        assert!(unmute_expired.finished);
+        assert!(format!("{:#}", unmute_job.failed[0].2).contains("still reports muted"));
+    }
+
+    #[test]
+    fn multiple_pending_endpoints_share_one_deadline() {
+        let start = Instant::now();
+        let mut job = PendingMuteVerification {
+            targets: vec![target("bt-1", true, 1), target("bt-2", true, 2)],
+            expected_muted: true,
+            succeeded_so_far: 0,
+            kind: MuteVerifyKind::Standard {
+                notify_failure: true,
+            },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+
+        let before_deadline = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(950),
+            |id| if id == "bt-1" { 1 } else { 2 },
+            |_| Ok(false),
+        );
+        assert!(!before_deadline.finished);
+        assert!(job.failed.is_empty());
+        assert_eq!(job.targets.len(), 2);
+
+        let at_deadline = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(1000),
+            |id| if id == "bt-1" { 1 } else { 2 },
+            |_| Ok(false),
+        );
+        assert!(at_deadline.finished);
+        assert_eq!(job.failed.len(), 2);
+    }
+
+    #[test]
+    fn probe_error_fails_immediately_without_waiting_for_deadline() {
+        let start = Instant::now();
+        let mut job = PendingMuteVerification {
+            targets: vec![target("bt-mic", true, 1)],
+            expected_muted: true,
+            succeeded_so_far: 0,
+            kind: MuteVerifyKind::Standard {
+                notify_failure: true,
+            },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+
+        let step = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(50),
+            |_| 1,
+            |_| anyhow::bail!("device disconnected"),
+        );
+        assert!(step.finished);
+        assert_eq!(job.failed.len(), 1);
+        let msg = format!("{:#}", job.failed[0].2);
+        assert!(msg.contains("device disconnected"));
     }
 }

@@ -36,20 +36,30 @@ fn apply_minutes(app: &mut SettingsApp, value: &str, cx: &mut Context<SettingsAp
     }
 }
 
+fn stepped_numeric_draft(draft: &str, saved: u16, min: u16, max: u16, up: bool) -> u16 {
+    let trimmed = draft.trim();
+    let base = if !trimmed.is_empty() && trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        trimmed.parse::<u16>().unwrap_or(u16::MAX).clamp(min, max)
+    } else {
+        saved.clamp(min, max)
+    };
+    if up {
+        base.saturating_add(1).min(max)
+    } else {
+        base.saturating_sub(1).max(min)
+    }
+}
+
 /// One minute up or down, from the − / + buttons or the arrow keys.
 fn step_minutes(app: &mut SettingsApp, up: bool, window: &mut Window, cx: &mut Context<SettingsApp>) {
-    let old = app
-        .snapshot
-        .config
-        .auto_mute
-        .after_inactivity_minutes
-        .clamp(MIN_MINUTES, MAX_MINUTES);
-    let value = if up {
-        (old + 1).min(MAX_MINUTES)
-    } else {
-        (old - 1).max(MIN_MINUTES)
-    };
-    let value = value.to_string();
+    let value = stepped_numeric_draft(
+        &app.sections.auto_mute.minutes,
+        app.snapshot.config.auto_mute.after_inactivity_minutes,
+        MIN_MINUTES,
+        MAX_MINUTES,
+        up,
+    )
+    .to_string();
     app.sections.auto_mute.minutes = value.clone();
     apply_minutes(app, &value, cx);
     cx.defer_in(window, move |app, _, cx| {
@@ -73,18 +83,14 @@ fn apply_seconds(app: &mut SettingsApp, value: &str, cx: &mut Context<SettingsAp
 
 /// One second up or down, mirroring `step_minutes` for the speech timeout.
 fn step_seconds(app: &mut SettingsApp, up: bool, window: &mut Window, cx: &mut Context<SettingsApp>) {
-    let old = app
-        .snapshot
-        .config
-        .auto_mute
-        .after_silence_seconds
-        .clamp(MIN_SECONDS, MAX_SECONDS);
-    let value = if up {
-        (old + 1).min(MAX_SECONDS)
-    } else {
-        (old - 1).max(MIN_SECONDS)
-    };
-    let value = value.to_string();
+    let value = stepped_numeric_draft(
+        &app.sections.auto_mute.seconds,
+        app.snapshot.config.auto_mute.after_silence_seconds,
+        MIN_SECONDS,
+        MAX_SECONDS,
+        up,
+    )
+    .to_string();
     app.sections.auto_mute.seconds = value.clone();
     apply_seconds(app, &value, cx);
     cx.defer_in(window, move |app, _, cx| {
@@ -446,4 +452,71 @@ pub(crate) fn render(
             )
             .into_any_element(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_MINUTES, MAX_SECONDS, MIN_MINUTES, MIN_SECONDS, stepped_numeric_draft};
+
+    #[test]
+    fn stepped_numeric_draft_steps_from_clamped_draft_or_saved_fallback() {
+        assert_eq!(
+            stepped_numeric_draft("15", 15, MIN_SECONDS, MAX_SECONDS, true),
+            16
+        );
+        assert_eq!(
+            stepped_numeric_draft("15", 15, MIN_SECONDS, MAX_SECONDS, false),
+            14
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("150", 15, MIN_SECONDS, MAX_SECONDS, true),
+            120
+        );
+        assert_eq!(
+            stepped_numeric_draft("150", 15, MIN_SECONDS, MAX_SECONDS, false),
+            119
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("999999", 15, MIN_SECONDS, MAX_SECONDS, true),
+            120
+        );
+        assert_eq!(
+            stepped_numeric_draft("999999", 15, MIN_SECONDS, MAX_SECONDS, false),
+            119
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("0", 15, MIN_SECONDS, MAX_SECONDS, true),
+            2
+        );
+        assert_eq!(
+            stepped_numeric_draft("0", 15, MIN_SECONDS, MAX_SECONDS, false),
+            1
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("", 15, MIN_SECONDS, MAX_SECONDS, true),
+            16
+        );
+        assert_eq!(
+            stepped_numeric_draft("", 15, MIN_SECONDS, MAX_SECONDS, false),
+            14
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("1", 15, MIN_SECONDS, MAX_SECONDS, false),
+            1
+        );
+        assert_eq!(
+            stepped_numeric_draft("120", 15, MIN_SECONDS, MAX_SECONDS, true),
+            120
+        );
+
+        assert_eq!(
+            stepped_numeric_draft("2000", 200, MIN_MINUTES, MAX_MINUTES, true),
+            1440
+        );
+    }
 }
