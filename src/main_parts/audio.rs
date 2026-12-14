@@ -376,12 +376,31 @@ fn clear_capture_mute_tracking(id: &str) {
 fn set_capture_endpoint_mute(volume: &IAudioEndpointVolume, muted: bool) -> Result<()> {
     unsafe {
         volume.SetMute(muted, null()).context("set microphone mute")?;
-        anyhow::ensure!(
-            volume.GetMute().context("verify microphone mute")?.as_bool() == muted,
-            "microphone did not accept the requested mute state"
+        // Some endpoints (notably Bluetooth hands-free, e.g. AirPods)
+        // cache the mute state on this activation and refresh it
+        // asynchronously: an immediate read-back returns the *previous*
+        // state for ~100 ms, which falsely reported every mute/unmute
+        // of such a mic as failed ("Couldn't mute microphone") even
+        // though the device applied it. Poll briefly instead; wired
+        // devices match on the first read and never wait.
+        const VERIFY_ATTEMPTS: usize = 20;
+        const VERIFY_DELAY_MS: u64 = 50;
+        let mut last_seen = None;
+        for attempt in 0..VERIFY_ATTEMPTS {
+            let current = volume.GetMute().context("verify microphone mute")?.as_bool();
+            if current == muted {
+                return Ok(());
+            }
+            last_seen = Some(current);
+            if attempt + 1 < VERIFY_ATTEMPTS {
+                thread::sleep(Duration::from_millis(VERIFY_DELAY_MS));
+            }
+        }
+        anyhow::bail!(
+            "microphone did not accept the requested mute state (still reports {})",
+            last_seen.map(|m| if m { "muted" } else { "live" }).unwrap_or("unknown")
         );
     }
-    Ok(())
 }
 
 fn apply_capture_mute(volume: &IAudioEndpointVolume, device_id: &str, muted: bool) -> Result<()> {
