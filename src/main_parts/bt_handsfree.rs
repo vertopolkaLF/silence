@@ -78,19 +78,56 @@ fn disable_bluetooth_handsfree_endpoints() -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandsfreeRestoreOutcome {
+    Restored,
+    Missing,
+    RetryLater,
+}
+
+fn reconcile_restored_handsfree_ids(
+    disabled: Vec<String>,
+    mut try_enable: impl FnMut(&str) -> HandsfreeRestoreOutcome,
+) -> (Vec<String>, bool) {
+    let mut kept = Vec::new();
+    for id in &disabled {
+        if try_enable(id) == HandsfreeRestoreOutcome::RetryLater {
+            kept.push(id.clone());
+        }
+    }
+    let changed = kept != disabled;
+    (kept, changed)
+}
+
+fn endpoint_exists(id: &str) -> Option<bool> {
+    let enumerator = audio_device_enumerator().ok()?;
+    let wide_id = wide(id);
+    match unsafe { enumerator.GetDevice(PCWSTR(wide_id.as_ptr())) } {
+        Ok(_) => Some(true),
+        Err(err) if err.code() == win32_not_found() => Some(false),
+        Err(_) => None,
+    }
+}
+
 fn restore_bluetooth_handsfree_endpoints() -> Result<()> {
     let disabled = load_handsfree_disabled_ids();
     if disabled.is_empty() {
         return Ok(());
     }
-    let mut kept = Vec::new();
-    for id in disabled {
-        if let Err(err) = set_endpoint_visibility(&id, true) {
-            eprintln!("failed to re-enable hands-free endpoint {id}: {err:?}");
-            kept.push(id);
+    let (kept, changed) = reconcile_restored_handsfree_ids(disabled, |id| {
+        match set_endpoint_visibility(id, true) {
+            Ok(()) => HandsfreeRestoreOutcome::Restored,
+            Err(_) if endpoint_exists(id) == Some(false) => HandsfreeRestoreOutcome::Missing,
+            Err(err) => {
+                eprintln!("failed to re-enable hands-free endpoint {id}: {err:?}");
+                HandsfreeRestoreOutcome::RetryLater
+            }
         }
+    });
+    if changed {
+        save_handsfree_disabled_ids(&kept)?;
     }
-    save_handsfree_disabled_ids(&kept)
+    Ok(())
 }
 
 fn bluetooth_handsfree_endpoints() -> Result<Vec<(String, DEVICE_STATE)>> {
@@ -166,4 +203,33 @@ fn save_handsfree_disabled_ids(ids: &[String]) -> Result<()> {
         return Ok(());
     }
     write_json_atomically(&path, &ids).context("write hands-free endpoint list")
+}
+
+#[cfg(test)]
+mod bt_handsfree_tests {
+    use super::*;
+
+    #[test]
+    fn prunes_restored_and_missing_endpoints_without_unnecessary_writes() {
+        let initial = vec![
+            "restored".to_string(),
+            "missing".to_string(),
+            "transient".to_string(),
+        ];
+        let (kept, changed) = reconcile_restored_handsfree_ids(initial, |id| match id {
+            "restored" => HandsfreeRestoreOutcome::Restored,
+            "missing" => HandsfreeRestoreOutcome::Missing,
+            _ => HandsfreeRestoreOutcome::RetryLater,
+        });
+        assert_eq!(kept, vec!["transient".to_string()]);
+        assert!(changed);
+
+        let unchanged_input = vec!["transient".to_string()];
+        let (kept_again, changed_again) =
+            reconcile_restored_handsfree_ids(unchanged_input, |_| {
+                HandsfreeRestoreOutcome::RetryLater
+            });
+        assert_eq!(kept_again, vec!["transient".to_string()]);
+        assert!(!changed_again);
+    }
 }

@@ -152,6 +152,8 @@ FunctionEnd
 Section "Uninstall"
     !insertmacro RemoveLegacyStartupTask
     nsExec::ExecToLog 'taskkill.exe /f /im "silence.exe"'
+    IfFileExists "$INSTDIR\silence.exe" 0 +2
+        nsExec::ExecToLog '"$INSTDIR\silence.exe" --restore-handsfree'
     RMDir /r "$INSTDIR"
     RMDir /r "$SMPROGRAMS\silence!"
     Delete "$DESKTOP\silence!.lnk"

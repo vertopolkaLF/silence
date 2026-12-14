@@ -1186,15 +1186,15 @@ fn append_input_device_menu(
         return;
     }
 
-    for (index, device) in devices.iter().enumerate() {
+    let pairs: Vec<(&str, &str)> = devices
+        .iter()
+        .map(|device| (device.name.as_str(), device.system_name.as_str()))
+        .collect();
+    let labels = disambiguated_device_labels(&pairs, name_display);
+    for (index, (device, label)) in devices.iter().zip(labels).enumerate() {
         let command_id = ID_MENU_INPUT_DEVICE_BASE + index;
         commands.insert(command_id, TrayDeviceCommand::Input(device.id.clone()));
-        append_device_menu_item(
-            menu,
-            command_id,
-            &device.display_name(name_display),
-            device.is_default,
-        );
+        append_device_menu_item(menu, command_id, &label, device.is_default);
     }
 }
 
@@ -1209,15 +1209,15 @@ fn append_output_device_menu(
         return;
     }
 
-    for (index, device) in devices.iter().enumerate() {
+    let pairs: Vec<(&str, &str)> = devices
+        .iter()
+        .map(|device| (device.name.as_str(), device.system_name.as_str()))
+        .collect();
+    let labels = disambiguated_device_labels(&pairs, name_display);
+    for (index, (device, label)) in devices.iter().zip(labels).enumerate() {
         let command_id = ID_MENU_OUTPUT_DEVICE_BASE + index;
         commands.insert(command_id, TrayDeviceCommand::Output(device.id.clone()));
-        append_device_menu_item(
-            menu,
-            command_id,
-            &device.display_name(name_display),
-            device.is_default,
-        );
+        append_device_menu_item(menu, command_id, &label, device.is_default);
     }
 }
 

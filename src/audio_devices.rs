@@ -178,6 +178,7 @@ pub struct DeviceEntry {
     pub state: DeviceState,
     pub is_default: bool,
     pub is_default_comm: bool,
+    pub is_bluetooth_handsfree: bool,
     pub form_factor: EndpointFormFactorKind,
 }
 
@@ -235,19 +236,26 @@ impl AudioFormatOption {
 
     pub fn label(&self) -> String {
         let quality = match (self.valid_bits, self.sample_rate) {
+            (16, 8000) => "Telephone Quality",
+            (16, 16000) => "Tape Recorder Quality",
             (16, 44100) => "CD Quality",
             (16, 48000) => "DVD Quality",
             (24, 48000) | (24, 96000) | (24, 192000) | (32, 48000) | (32, 96000)
             | (32, 192000) => "Studio Quality",
             _ => "",
         };
-        if quality.is_empty() {
+        let base = if quality.is_empty() {
             format!("{} bit, {} Hz", self.valid_bits, self.sample_rate)
         } else {
             format!(
                 "{} bit, {} Hz ({quality})",
                 self.valid_bits, self.sample_rate
             )
+        };
+        if self.channels == 1 {
+            format!("1 channel, {base}")
+        } else {
+            base
         }
     }
 }
@@ -344,6 +352,7 @@ pub fn list_devices(
             let (name, system_name) =
                 crate::endpoint_device_display_names(&device, fallback_name);
             let form_factor = read_form_factor(&device);
+            let is_bluetooth_handsfree = crate::is_bluetooth_handsfree_endpoint(&device);
             let is_default = state.is_active() && default_id.as_deref() == Some(id.as_str());
             let is_default_comm =
                 state.is_active() && default_comm_id.as_deref() == Some(id.as_str());
@@ -355,6 +364,7 @@ pub fn list_devices(
                 state,
                 is_default,
                 is_default_comm,
+                is_bluetooth_handsfree,
                 form_factor,
             });
         }
@@ -412,57 +422,96 @@ pub fn set_device_enabled(device_id: &str, enabled: bool) -> Result<()> {
     crate::set_endpoint_visibility(device_id, enabled)
 }
 
+enum CaptureMeterCommand {
+    Sync(Vec<String>),
+    Reset,
+}
+
+static METER_TX: OnceLock<flume::Sender<CaptureMeterCommand>> = OnceLock::new();
+static LAST_METER_IDS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
 /// Keeps lightweight silent WASAPI capture streams open for visible input
 /// devices so `IAudioMeterInformation::GetPeakValue()` reports live levels
 /// even when no other app is recording from the microphone.
 /// Pass an empty slice to stop and release all capture streams immediately.
 pub fn sync_capture_meter_streams(input_ids: &[String]) {
-    static TX: OnceLock<flume::Sender<Vec<String>>> = OnceLock::new();
-    static LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == input_ids {
+        let mut last = LAST_METER_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(input_ids) {
             return;
         }
-        *last = input_ids.to_vec();
+        *last = Some(input_ids.to_vec());
     }
 
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = flume::unbounded::<Vec<String>>();
+    let tx = METER_TX.get_or_init(|| {
+        let (tx, rx) = flume::unbounded::<CaptureMeterCommand>();
         thread::spawn(move || capture_meter_worker(rx));
         tx
     });
-    let _ = tx.send(input_ids.to_vec());
+    let _ = tx.send(CaptureMeterCommand::Sync(input_ids.to_vec()));
 }
 
-fn capture_meter_worker(rx: flume::Receiver<Vec<String>>) {
+/// Drops and invalidates active capture meter streams so reconnected devices
+/// with the same endpoint ID recreate fresh `IAudioClient` handles.
+pub fn reset_capture_meter_streams() {
+    {
+        let mut last = LAST_METER_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        *last = None;
+    }
+    if let Some(tx) = METER_TX.get() {
+        let _ = tx.send(CaptureMeterCommand::Reset);
+    }
+}
+
+fn capture_meter_worker(rx: flume::Receiver<CaptureMeterCommand>) {
     let Ok(_com) = crate::ComApartment::join_mta() else {
         return;
     };
     let mut active: HashMap<String, IAudioClient> = HashMap::new();
-    while let Ok(mut desired) = rx.recv() {
-        // Coalesce rapid updates to the latest desired set.
+    while let Ok(first_cmd) = rx.recv() {
+        let mut reset_requested = false;
+        let mut latest_sync: Option<Vec<String>> = None;
+        let apply_cmd =
+            |cmd: CaptureMeterCommand, reset_requested: &mut bool, latest_sync: &mut Option<Vec<String>>| match cmd {
+                CaptureMeterCommand::Reset => {
+                    *reset_requested = true;
+                    *latest_sync = None;
+                }
+                CaptureMeterCommand::Sync(desired) => {
+                    *latest_sync = Some(desired);
+                }
+            };
+        apply_cmd(first_cmd, &mut reset_requested, &mut latest_sync);
+        // Coalesce rapid updates while preserving Reset-before-Sync ordering.
         while let Ok(newer) = rx.try_recv() {
-            desired = newer;
+            apply_cmd(newer, &mut reset_requested, &mut latest_sync);
         }
-        let wanted: HashSet<&str> = desired.iter().map(String::as_str).collect();
-        active.retain(|id, client| {
-            if wanted.contains(id.as_str()) {
-                true
-            } else {
+        if reset_requested {
+            for (_, client) in active.drain() {
                 unsafe {
                     let _ = client.Stop();
                 }
-                false
             }
-        });
-        for id in desired {
-            if active.contains_key(&id) {
-                continue;
-            }
-            if let Ok(client) = start_silent_capture_stream(&id) {
-                active.insert(id, client);
+        }
+        if let Some(desired) = latest_sync {
+            let wanted: HashSet<&str> = desired.iter().map(String::as_str).collect();
+            active.retain(|id, client| {
+                if wanted.contains(id.as_str()) {
+                    true
+                } else {
+                    unsafe {
+                        let _ = client.Stop();
+                    }
+                    false
+                }
+            });
+            for id in desired {
+                if active.contains_key(&id) {
+                    continue;
+                }
+                if let Ok(client) = start_silent_capture_stream(&id) {
+                    active.insert(id, client);
+                }
             }
         }
     }
@@ -482,6 +531,9 @@ fn start_silent_capture_stream(device_id: &str) -> Result<IAudioClient> {
             .context("get capture device for meter")?;
         if device.GetState().ok() != Some(DEVICE_STATE_ACTIVE) {
             anyhow::bail!("capture device not active");
+        }
+        if crate::is_bluetooth_handsfree_endpoint(&device) {
+            anyhow::bail!("skip silent capture stream on Bluetooth hands-free endpoint");
         }
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
@@ -1097,8 +1149,8 @@ fn play_test_tone_blocking(device_id: &str) -> Result<()> {
             frame_cursor += u64::from(to_write);
         }
 
-        // Let the buffer drain before stopping.
-        thread::sleep(Duration::from_millis(220));
+        // Let the buffer drain before stopping (Bluetooth A2DP sinks can buffer >250ms).
+        thread::sleep(Duration::from_millis(450));
         let _ = client.Stop();
     }
     Ok(())
@@ -1186,7 +1238,7 @@ fn activate_endpoint_volume(device_id: &str) -> Result<IAudioEndpointVolume> {
     }
 }
 
-unsafe fn read_form_factor(device: &IMMDevice) -> EndpointFormFactorKind {
+pub(crate) unsafe fn read_form_factor(device: &IMMDevice) -> EndpointFormFactorKind {
     let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
         return EndpointFormFactorKind::Other;
     };
@@ -1338,12 +1390,17 @@ unsafe fn probe_supported_formats(
         .map(|f| (f.channels, f.channel_mask))
         .unwrap_or((2, 0x3));
 
+    let probe_hfp_rates = current.is_some_and(|f| f.sample_rate < 44100)
+        || unsafe { crate::is_bluetooth_handsfree_endpoint(device) };
     const BIT_DEPTHS: &[(u16, u16)] = &[(16, 16), (24, 24), (32, 24), (32, 32)];
-    const SAMPLE_RATES: &[u32] = &[44100, 48000, 88200, 96000, 176400, 192000];
+    const SAMPLE_RATES: &[u32] = &[8000, 16000, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
 
     let mut supported = Vec::new();
     for &(container_bits, valid_bits) in BIT_DEPTHS {
         for &rate in SAMPLE_RATES {
+            if rate < 44100 && !probe_hfp_rates {
+                continue;
+            }
             // Avoid duplicate (24-in-24 vs 24-in-32) for the same valid_bits + rate.
             if supported
                 .iter()
@@ -1543,4 +1600,45 @@ unsafe fn walk_incoming_parts(device: &IMMDevice) -> Vec<IPart> {
         result.push(part);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_labels_describe_hfp_mono_and_standard_rates() {
+        let hfp_8k = AudioFormatOption {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            valid_bits: 16,
+            channel_mask: 0x4,
+            is_float: false,
+        };
+        assert_eq!(hfp_8k.label(), "1 channel, 16 bit, 8000 Hz (Telephone Quality)");
+
+        let hfp_16k = AudioFormatOption {
+            channels: 1,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            valid_bits: 16,
+            channel_mask: 0x4,
+            is_float: false,
+        };
+        assert_eq!(
+            hfp_16k.label(),
+            "1 channel, 16 bit, 16000 Hz (Tape Recorder Quality)"
+        );
+
+        let stereo_48k = AudioFormatOption {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            valid_bits: 16,
+            channel_mask: 0x3,
+            is_float: false,
+        };
+        assert_eq!(stereo_48k.label(), "16 bit, 48000 Hz (DVD Quality)");
+    }
 }

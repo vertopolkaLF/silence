@@ -287,6 +287,15 @@ enum VoiceCaptureMode {
     Always,
 }
 
+fn filter_external_capture_sessions(
+    mut pids: Vec<u32>,
+    is_own_process: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    retain_external_capture_sessions(&mut pids);
+    pids.retain(|pid| !is_own_process(*pid));
+    pids
+}
+
 impl VoiceCaptureMode {
     fn from_settings(microphone: bool, settings: &AutoMuteSettings) -> Self {
         if !microphone || !settings.after_silence_enabled {
@@ -303,8 +312,13 @@ impl VoiceCaptureMode {
             Self::Off => Ok(false),
             Self::Always => Ok(true),
             Self::WhileInUse => {
-                let mut pids = unsafe { capture_device_active_session_process_ids(device)? };
-                retain_external_capture_sessions(&mut pids);
+                let pids = unsafe { capture_device_active_session_process_ids(device)? };
+                let pids = filter_external_capture_sessions(pids, |pid| {
+                    process_image(pid)
+                        .exe_name
+                        .as_deref()
+                        .is_some_and(is_own_executable_name)
+                });
                 Ok(!pids.is_empty())
             }
         }
@@ -316,9 +330,37 @@ fn voice_capture_mode() -> VoiceCaptureMode {
     VoiceCaptureMode::from_settings(state.modules.microphone, &state.auto_mute)
 }
 
-fn default_input_in_use() -> Result<bool> {
-    let device = unsafe { capture_device(&audio_device_enumerator()?, None)? };
+fn active_voice_capture_device_id() -> Option<String> {
+    VOICE_CAPTURE_DEVICE_ID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn voice_capture_device_in_use(device_id: Option<&str>) -> Result<bool> {
+    let device = unsafe { capture_device(&audio_device_enumerator()?, device_id)? };
     VoiceCaptureMode::WhileInUse.allows(&device)
+}
+
+unsafe fn select_voice_capture_device(
+    enumerator: &IMMDeviceEnumerator,
+    mode: VoiceCaptureMode,
+) -> Result<Option<(IMMDevice, String)>> {
+    let console = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+        .context("get default capture endpoint for speech detection")?;
+    let console_id = unsafe { endpoint_device_id(&console)? };
+    if mode.allows(&console)? {
+        return Ok(Some((console, console_id)));
+    }
+    if mode == VoiceCaptureMode::WhileInUse
+        && let Ok(comm) = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
+        && let Ok(comm_id) = unsafe { endpoint_device_id(&comm) }
+        && comm_id != console_id
+        && mode.allows(&comm)?
+    {
+        return Ok(Some((comm, comm_id)));
+    }
+    Ok(None)
 }
 
 fn ensure_voice_monitor_started() {
@@ -346,22 +388,21 @@ fn voice_monitor_loop() {
             }
         }
         VOICE_STREAM_ALIVE.store(false, Ordering::Relaxed);
+        *VOICE_CAPTURE_DEVICE_ID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
 fn run_voice_capture_session(mode: VoiceCaptureMode) -> Result<()> {
     unsafe {
         let enumerator = audio_device_enumerator()?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .context("get default capture endpoint for speech detection")?;
         // Inspect sessions before opening a stream. A call on a different
-        // input must never activate the default microphone.
-        if !mode.allows(&device)? {
+        // input must never activate an idle microphone.
+        let Some((device, device_id)) = select_voice_capture_device(&enumerator, mode)? else {
             thread::sleep(Duration::from_millis(250));
             return Ok(());
-        }
-        let device_id = endpoint_device_id(&device)?;
+        };
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .context("activate capture client for speech detection")?;
@@ -395,6 +436,9 @@ fn run_voice_capture_session(mode: VoiceCaptureMode) -> Result<()> {
             .context("start capture for speech detection")?;
 
         reset_voice_speech_timer();
+        *VOICE_CAPTURE_DEVICE_ID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(device_id.clone());
         VOICE_STREAM_ALIVE.store(true, Ordering::Release);
         let mut detector = SpeechDetector::new();
         detector.reset(voice_now_ms());
@@ -410,8 +454,11 @@ fn run_voice_capture_session(mode: VoiceCaptureMode) -> Result<()> {
                     break;
                 }
                 if last_check.elapsed() >= Duration::from_millis(250) {
-                    let default = capture_device(&enumerator, None)?;
-                    if endpoint_device_id(&default)? != device_id || !mode.allows(&device)? {
+                    let Some((_, selected_id)) = select_voice_capture_device(&enumerator, mode)?
+                    else {
+                        break;
+                    };
+                    if selected_id != device_id {
                         break;
                     }
                     last_check = Instant::now();
@@ -458,6 +505,9 @@ fn run_voice_capture_session(mode: VoiceCaptureMode) -> Result<()> {
 
         let _ = client.Stop();
         VOICE_STREAM_ALIVE.store(false, Ordering::Relaxed);
+        *VOICE_CAPTURE_DEVICE_ID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         session
     }
 }
@@ -577,6 +627,16 @@ mod voice_activity_tests {
             VoiceCaptureMode::from_settings(false, &settings),
             VoiceCaptureMode::Off
         );
+    }
+
+    #[test]
+    fn filter_external_capture_sessions_drops_own_and_sibling_processes() {
+        let own = std::process::id();
+        let sibling = own.wrapping_add(100).max(10);
+        let external = own.wrapping_add(200).max(20);
+        let pids = vec![0, own, sibling, external, sibling, external];
+        let filtered = filter_external_capture_sessions(pids, |pid| pid == sibling);
+        assert_eq!(filtered, vec![external]);
     }
 
     struct XorShift(u64);

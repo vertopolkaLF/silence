@@ -461,6 +461,10 @@ pub(crate) fn render(
             if audio_devices::set_device_mute(&mute_id_cb, next_muted).is_ok() {
                 if let Some(open) = app.sections.devices.open_properties_mut() {
                     open.props.muted = next_muted;
+                    open.pending_mute = Some((
+                        next_muted,
+                        std::time::Instant::now() + std::time::Duration::from_secs(1),
+                    ));
                 }
                 cx.notify();
             }
@@ -1092,31 +1096,57 @@ pub(crate) fn render(
 
     // 4. Device state (Enable / Disable)
     if entry.state.is_active() || entry.state.is_disabled() {
-        let is_enabled = entry.state.is_active();
-        let vis_dev_id = id.clone();
-        let vis_toggle = controls::toggle(
-            SharedString::from(format!("props-enabled-{id}")),
-            is_enabled,
-            window,
-            cx,
-            move |app, value, _, cx| {
-                if audio_devices::set_device_enabled(&vis_dev_id, value).is_ok() {
-                    app.refresh_devices(cx);
-                    app.sections.devices.refresh_open_properties();
-                    cx.notify();
-                }
-            },
-        );
+        let blocked_by_hq = app.snapshot.config.advanced.block_bluetooth_handsfree
+            && entry.is_bluetooth_handsfree
+            && entry.state.is_disabled();
+        let row = if blocked_by_hq {
+            let blocked_pill = div()
+                .h(px(26.))
+                .px(px(11.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .bg(p.surface_3.hsla())
+                .text_size(px(12.))
+                .font_weight(FontWeight(600.))
+                .text_color(p.muted.hsla())
+                .child("Blocked");
+            form::setting_row(
+                "Use this device (enabled)",
+                Some("Disabled while \"Keep Bluetooth headphones in high quality\" is on in Devices."),
+                blocked_pill,
+                window,
+                cx,
+            )
+        } else {
+            let is_enabled = entry.state.is_active();
+            let vis_dev_id = id.clone();
+            let vis_toggle = controls::toggle(
+                SharedString::from(format!("props-enabled-{id}")),
+                is_enabled,
+                window,
+                cx,
+                move |app, value, _, cx| {
+                    if audio_devices::set_device_enabled(&vis_dev_id, value).is_ok() {
+                        app.refresh_devices(cx);
+                        app.sections.devices.refresh_open_properties();
+                        cx.notify();
+                    }
+                },
+            );
+            form::setting_row(
+                "Use this device (enabled)",
+                Some("Disabling hides the device from Windows and apps until re-enabled"),
+                vis_toggle,
+                window,
+                cx,
+            )
+        };
         sections_col = sections_col.child(
             form::block()
                 .child(form::section_heading("Device state", cx))
-                .child(form::card(cx).row(form::setting_row(
-                    "Use this device (enabled)",
-                    Some("Disabling hides the device from Windows and apps until re-enabled"),
-                    vis_toggle,
-                    window,
-                    cx,
-                ))),
+                .child(form::card(cx).row(row)),
         );
     }
 

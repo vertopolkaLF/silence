@@ -55,6 +55,7 @@ pub(crate) struct OpenDevice {
     pub id: String,
     pub input: bool,
     pub props: DeviceProperties,
+    pub pending_mute: Option<(bool, std::time::Instant)>,
     pub listen_access_denied: bool,
     pub spatial_error: Option<String>,
     pub renaming: bool,
@@ -132,6 +133,7 @@ impl State {
                 id,
                 input,
                 props,
+                pending_mute: None,
                 listen_access_denied: false,
                 spatial_error: None,
                 renaming: false,
@@ -188,11 +190,18 @@ impl State {
         let Some(open) = self.open_device.as_mut() else {
             return false;
         };
-        if let Ok(props) = audio_devices::read_device_properties(&open.id, open.input)
-            && open.props != props
-        {
-            open.props = props;
-            return true;
+        if let Ok(mut props) = audio_devices::read_device_properties(&open.id, open.input) {
+            if let Some((expected, deadline)) = open.pending_mute {
+                if props.muted == expected || std::time::Instant::now() >= deadline {
+                    open.pending_mute = None;
+                } else {
+                    props.muted = expected;
+                }
+            }
+            if open.props != props {
+                open.props = props;
+                return true;
+            }
         }
         false
     }
@@ -208,7 +217,17 @@ impl State {
                 return (Vec::new(), Vec::new());
             }
             let ids = vec![open.id.clone()];
-            let inputs = if open.input { ids.clone() } else { Vec::new() };
+            let is_bt_handsfree = open.input
+                && snapshot
+                    .all_input_devices
+                    .iter()
+                    .find(|d| d.id == open.id)
+                    .is_some_and(|d| d.is_bluetooth_handsfree);
+            let inputs = if open.input && !is_bt_handsfree {
+                ids.clone()
+            } else {
+                Vec::new()
+            };
             return (ids, inputs);
         }
         let list = match self.active_tab {
@@ -221,7 +240,10 @@ impl State {
             .map(|d| d.id.clone())
             .collect();
         let inputs = if self.active_tab == DeviceFlowTab::Input {
-            ids.clone()
+            list.iter()
+                .filter(|d| d.state.is_active() && !d.is_bluetooth_handsfree)
+                .map(|d| d.id.clone())
+                .collect()
         } else {
             Vec::new()
         };
@@ -1244,29 +1266,47 @@ fn device_row(
             .children(favorite)
             .child(chevron)
     } else if is_disabled {
-        let enable_id = ElementId::from((key.clone(), "enable"));
-        let (en_ptr, en_hover, _) = controls::hover_tween(enable_id.clone(), window, cx);
-        let enable_dev_id = entry.id.clone();
-        let enable_btn = controls::track_pointer(
+        let blocked_by_hq = app.snapshot.config.advanced.block_bluetooth_handsfree
+            && entry.is_bluetooth_handsfree;
+        let state_control = if blocked_by_hq {
             div()
-                .id(enable_id)
                 .h(px(28.))
                 .px(px(12.))
                 .rounded_full()
                 .flex()
                 .items_center()
-                .bg(lerp(p.surface_3, p.accent_soft, en_hover).hsla())
-                .text_size(px(12.5))
-                .font_weight(FontWeight(620.))
-                .text_color(lerp(p.text, p.accent_text, en_hover).hsla())
-                .child("Enable"),
-            en_ptr,
-        )
-        .on_click(cx.listener(move |app, _, _, cx| {
-            cx.stop_propagation();
-            let _ = audio_devices::set_device_enabled(&enable_dev_id, true);
-            app.refresh_devices(cx);
-        }));
+                .bg(p.surface_3.hsla())
+                .text_size(px(12.))
+                .font_weight(FontWeight(600.))
+                .text_color(p.muted.hsla())
+                .child("Blocked by HQ mode")
+                .into_any_element()
+        } else {
+            let enable_id = ElementId::from((key.clone(), "enable"));
+            let (en_ptr, en_hover, _) = controls::hover_tween(enable_id.clone(), window, cx);
+            let enable_dev_id = entry.id.clone();
+            controls::track_pointer(
+                div()
+                    .id(enable_id)
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .bg(lerp(p.surface_3, p.accent_soft, en_hover).hsla())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight(620.))
+                    .text_color(lerp(p.text, p.accent_text, en_hover).hsla())
+                    .child("Enable"),
+                en_ptr,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                let _ = audio_devices::set_device_enabled(&enable_dev_id, true);
+                app.refresh_devices(cx);
+            }))
+            .into_any_element()
+        };
 
         let chevron = div()
             .size(px(28.))
@@ -1286,7 +1326,7 @@ fn device_row(
             .items_center()
             .flex_shrink_0()
             .gap(px(4.))
-            .child(enable_btn)
+            .child(state_control)
             .child(chevron)
     } else {
         // Disconnected
@@ -1586,6 +1626,9 @@ fn render_context_menu(
         ));
     }
 
+    let blocked_by_hq = app.snapshot.config.advanced.block_bluetooth_handsfree
+        && entry.is_bluetooth_handsfree
+        && disabled;
     if active {
         let id = entry.id.clone();
         group_state.push(ctx_item(
@@ -1602,7 +1645,7 @@ fn render_context_menu(
                 app.refresh_devices(cx);
             },
         ));
-    } else if disabled {
+    } else if disabled && !blocked_by_hq {
         let id = entry.id.clone();
         group_state.push(ctx_item(
             "ctx-enable",

@@ -784,18 +784,23 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
             let mut failed = 0;
             for entry in volumes {
                 match entry {
-                    Ok((endpoint_id, volume)) => match unsafe { volume.GetMute() } {
-                        Ok(current) => {
-                            let previous = current.as_bool();
+                    Ok((endpoint_id, volume)) => match effective_capture_mute(&volume, &endpoint_id)
+                    {
+                        Ok(previous) => {
                             // Keep the original state even if verification fails after setting mute.
                             endpoints.push((endpoint_id.clone(), previous));
                             if previous != next {
                                 match write_capture_mute(&volume, &endpoint_id, next).with_context(
                                     || format!("change mute on capture endpoint {endpoint_id}"),
                                 ) {
-                                    Ok(generation) => {
+                                    Ok((generation, was_pending_opposite)) => {
                                         changed = true;
-                                        written.push((endpoint_id, volume, generation));
+                                        written.push((
+                                            endpoint_id,
+                                            volume,
+                                            generation,
+                                            was_pending_opposite,
+                                        ));
                                     }
                                     Err(err) => {
                                         failed += 1;
@@ -808,7 +813,7 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
                         }
                         Err(err) => {
                             failed += 1;
-                            first_error.get_or_insert(anyhow::Error::from(err).context(format!(
+                            first_error.get_or_insert(err.context(format!(
                                 "change mute on capture endpoint {endpoint_id}"
                             )));
                         }
@@ -819,10 +824,18 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
                     }
                 }
             }
+            let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
             let mut pending = Vec::new();
-            for (endpoint_id, volume, generation) in written {
-                match finish_capture_mute_verification(&volume, &endpoint_id, next, generation)
-                    .with_context(|| format!("change mute on capture endpoint {endpoint_id}"))
+            for (endpoint_id, volume, generation, was_pending_opposite) in written {
+                match finish_capture_mute_verification(
+                    &volume,
+                    &endpoint_id,
+                    next,
+                    generation,
+                    was_pending_opposite,
+                    deadline,
+                )
+                .with_context(|| format!("change mute on capture endpoint {endpoint_id}"))
                 {
                     Ok(MuteWriteOutcome::Confirmed) => succeeded += 1,
                     Ok(MuteWriteOutcome::Pending(target)) => pending.push(target),
@@ -839,6 +852,7 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
                         next,
                         succeeded,
                         MuteVerifyKind::SyncOnly,
+                        deadline,
                     ));
                 }
                 return if succeeded > 0 {
@@ -855,18 +869,20 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
                     MuteVerifyKind::Standard {
                         notify_failure: true,
                     },
+                    deadline,
                 ));
             }
             Ok(())
         } else {
             let (volume, endpoint_id) = capture_volume_with_id(target)?;
-            let previous = unsafe { volume.GetMute()?.as_bool() };
+            let previous = effective_capture_mute(&volume, &endpoint_id)?;
             let next = *muted.get_or_insert(!previous);
             // Keep the original state even if verification fails after setting mute.
             endpoints.push((endpoint_id.clone(), previous));
             if previous != next {
+                let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
                 if let MuteWriteOutcome::Pending(target) =
-                    apply_capture_mute(&volume, &endpoint_id, next)?
+                    apply_capture_mute(&volume, &endpoint_id, next, deadline)?
                 {
                     pending_verification = Some(PendingMuteVerification::new(
                         vec![target],
@@ -875,6 +891,7 @@ fn start_hold_hotkey(id: &str, target: Option<&str>, requested: Option<bool>) {
                         MuteVerifyKind::Standard {
                             notify_failure: true,
                         },
+                        deadline,
                     ));
                 }
                 changed = true;
@@ -984,13 +1001,19 @@ fn release_hold_hotkey(id: &str) {
     let mut changed = None;
     let mut written = Vec::with_capacity(restore.len());
     for (endpoint, previous) in restore {
-        let step = (|| -> Result<Option<(String, IAudioEndpointVolume, bool, u64)>> {
+        let step = (|| -> Result<Option<(String, IAudioEndpointVolume, bool, u64, bool)>> {
             let (volume, id) = capture_volume_with_id(Some(&endpoint))?;
-            if unsafe { volume.GetMute()?.as_bool() } == previous {
+            if effective_capture_mute(&volume, &id)? == previous {
                 return Ok(None);
             }
-            let generation = write_capture_mute(&volume, &id, previous)?;
-            Ok(Some((id, volume, previous, generation)))
+            let (generation, was_pending_opposite) = write_capture_mute(&volume, &id, previous)?;
+            Ok(Some((
+                id,
+                volume,
+                previous,
+                generation,
+                was_pending_opposite,
+            )))
         })();
         match step {
             Ok(Some(item)) => written.push(item),
@@ -998,9 +1021,17 @@ fn release_hold_hotkey(id: &str) {
             Err(err) => record_hold_restore_failure(&endpoint, previous, &err),
         }
     }
+    let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
     let mut pending_jobs = Vec::new();
-    for (id, volume, previous, generation) in written {
-        match finish_capture_mute_verification(&volume, &id, previous, generation) {
+    for (id, volume, previous, generation, was_pending_opposite) in written {
+        match finish_capture_mute_verification(
+            &volume,
+            &id,
+            previous,
+            generation,
+            was_pending_opposite,
+            deadline,
+        ) {
             Ok(MuteWriteOutcome::Confirmed) => changed = Some(previous),
             Ok(MuteWriteOutcome::Pending(target)) => {
                 changed = Some(previous);
@@ -1009,6 +1040,7 @@ fn release_hold_hotkey(id: &str) {
                     previous,
                     0,
                     MuteVerifyKind::HoldRelease { previous },
+                    deadline,
                 ));
             }
             Err(err) => record_hold_restore_failure(&id, previous, &err),
@@ -1027,17 +1059,18 @@ fn release_hold_hotkey(id: &str) {
 enum HoldRestoreOutcome {
     Unchanged,
     ConfirmedChanged,
-    Pending(PendingMuteTarget),
+    Pending(PendingMuteTarget, Instant),
 }
 
 fn restore_hold_endpoint(endpoint: &str, previous: bool) -> Result<HoldRestoreOutcome> {
     let (volume, id) = capture_volume_with_id(Some(endpoint))?;
-    if unsafe { volume.GetMute()?.as_bool() } == previous {
+    if effective_capture_mute(&volume, &id)? == previous {
         return Ok(HoldRestoreOutcome::Unchanged);
     }
-    match apply_capture_mute(&volume, &id, previous)? {
+    let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
+    match apply_capture_mute(&volume, &id, previous, deadline)? {
         MuteWriteOutcome::Confirmed => Ok(HoldRestoreOutcome::ConfirmedChanged),
-        MuteWriteOutcome::Pending(target) => Ok(HoldRestoreOutcome::Pending(target)),
+        MuteWriteOutcome::Pending(target) => Ok(HoldRestoreOutcome::Pending(target, deadline)),
     }
 }
 
@@ -1065,7 +1098,7 @@ fn retry_hold_remutes(device_changed: bool) {
             Ok(HoldRestoreOutcome::Unchanged | HoldRestoreOutcome::ConfirmedChanged) => {
                 state.pending_hold_remutes.remove(&id);
             }
-            Ok(HoldRestoreOutcome::Pending(target)) => {
+            Ok(HoldRestoreOutcome::Pending(target, deadline)) => {
                 if let Some(retry) = state.pending_hold_remutes.get_mut(&id) {
                     retry.due = now + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS + 250);
                 }
@@ -1074,6 +1107,7 @@ fn retry_hold_remutes(device_changed: bool) {
                     true,
                     0,
                     MuteVerifyKind::HoldRetry,
+                    deadline,
                 ));
             }
             Err(_) => {

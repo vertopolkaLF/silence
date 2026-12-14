@@ -19,6 +19,7 @@ thread_local! {
 }
 static VOICE_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 static VOICE_STREAM_ALIVE: AtomicBool = AtomicBool::new(false);
+static VOICE_CAPTURE_DEVICE_ID: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 /// GetTickCount64 time (ms) of the last confirmed speech, published
 /// by the voice capture thread (voice_activity.rs).
 static VOICE_LAST_SPEECH_MS: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +35,14 @@ static CAPTURE_PREMUTE_VOLUMES: Lazy<Mutex<HashMap<String, f32>>> =
 static ENDPOINT_MUTE_GENERATIONS: Lazy<Mutex<HashMap<String, u64>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static NEXT_ENDPOINT_MUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingEndpointMute {
+    muted: bool,
+    generation: u64,
+    deadline: Instant,
+}
+static PENDING_ENDPOINT_MUTES: Lazy<Mutex<HashMap<String, PendingEndpointMute>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 static PENDING_NOTIFICATION_ACTION: Lazy<Mutex<Option<NotificationAction>>> =
     Lazy::new(|| Mutex::new(None));
 static SETTINGS_ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);

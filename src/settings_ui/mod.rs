@@ -72,6 +72,7 @@ fn active_render_devices(entries: &[crate::audio_devices::DeviceEntry]) -> Vec<c
             name: entry.name.clone(),
             system_name: entry.system_name.clone(),
             is_default: entry.is_default,
+            form_factor: entry.form_factor,
         })
         .collect()
 }

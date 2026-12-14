@@ -134,12 +134,8 @@ fn play_mute_failure_sound() {
             "mute_failure.wav".to_string(),
             include_bytes!("../../assets/sounds/mute_failure.wav"),
         )?;
-        let mut audio = AUDIO_ENGINE.lock().unwrap();
-        let engine = audio
-            .as_mut()
-            .context("audio engine unavailable for mute warning")?;
         // Error feedback is independent of normal mute/unmute sounds and their themes.
-        engine.play_sound(sound, f32::from(volume.min(100)) / 100.0)?;
+        play_sound_async(sound, f32::from(volume.min(100)) / 100.0);
         Ok(())
     })();
     if let Err(err) = result {

@@ -57,8 +57,8 @@ use windows::{
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback},
             IAudioCaptureClient, IAudioClient, WAVEFORMATEX,
             IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-            IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, eCapture, eConsole,
-            eRender,
+            IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, eCapture,
+            eCommunications, eConsole, eRender,
         },
         System::{
             Com::{

@@ -24,6 +24,7 @@ pub enum VolumeChangeSource {
 pub struct OutputVolumeState {
     pub device_id: String,
     pub device_name: String,
+    pub form_factor: audio_devices::EndpointFormFactorKind,
     pub level: f32,
     pub muted: bool,
 }
@@ -33,6 +34,7 @@ impl Default for OutputVolumeState {
         Self {
             device_id: String::new(),
             device_name: String::new(),
+            form_factor: audio_devices::EndpointFormFactorKind::Other,
             level: 0.0,
             muted: false,
         }
@@ -102,6 +104,7 @@ impl AudioNotificationRegistration {
         }
 
         let device_name = endpoint_friendly_name(&device);
+        let form_factor = unsafe { audio_devices::read_form_factor(&device) };
         let volume: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
             .context("activate render endpoint volume")?;
         let generation = self.render_generation.wrapping_add(1).max(1);
@@ -143,10 +146,12 @@ impl AudioNotificationRegistration {
         self.render_volume_callback = Some(callback);
         self.render_device_id = Some(device_id.clone());
         self.render_device_name = Some(device_name.clone());
+        self.render_form_factor = form_factor;
         self.render_generation = generation;
         Ok(RenderVolumeBind::Bound(OutputVolumeState {
             device_id,
             device_name,
+            form_factor,
             level: level.clamp(0.0, 1.0),
             muted,
         }))
@@ -156,6 +161,7 @@ impl AudioNotificationRegistration {
         self.unregister_render_volume_callback();
         self.render_device_id = None;
         self.render_device_name = None;
+        self.render_form_factor = audio_devices::EndpointFormFactorKind::Other;
         self.render_generation = self.render_generation.wrapping_add(1);
     }
 
@@ -172,10 +178,13 @@ impl AudioNotificationRegistration {
         }
     }
 
-    fn render_identity(&self) -> Option<(String, String, u64)> {
+    fn render_identity(
+        &self,
+    ) -> Option<(String, String, audio_devices::EndpointFormFactorKind, u64)> {
         Some((
             self.render_device_id.clone()?,
             self.render_device_name.clone().unwrap_or_default(),
+            self.render_form_factor,
             self.render_generation,
         ))
     }
@@ -370,12 +379,21 @@ pub(crate) fn popup_output_devices() -> Vec<PopupOutputDevice> {
         .advanced
         .audio_device_name_display
         .clone();
-    let mut devices: Vec<_> = render_devices()
-        .unwrap_or_default()
+    let raw_devices = render_devices().unwrap_or_default();
+    let pairs: Vec<(&str, &str)> = raw_devices
+        .iter()
+        .map(|device| (device.name.as_str(), device.system_name.as_str()))
+        .collect();
+    let labels = disambiguated_device_labels(&pairs, &mode);
+    let mut devices: Vec<_> = raw_devices
         .into_iter()
-        .map(|device| PopupOutputDevice {
-            kind: output_device_kind(&format!("{} {}", device.name, device.system_name)),
-            name: device.display_name(&mode),
+        .zip(labels)
+        .map(|(device, label)| PopupOutputDevice {
+            kind: output_device_kind_for(
+                device.form_factor,
+                &format!("{} {}", device.name, device.system_name),
+            ),
+            name: label,
             id: device.id,
             is_default: device.is_default,
         })
@@ -469,7 +487,7 @@ pub fn on_output_device_changed(state: &OutputVolumeState) {
     if show_device && !state.device_id.is_empty() {
         show_volume_osd(volume_osd::VolumeOsdContent::Device {
             name: output_display_name(state),
-            kind: output_device_kind(&state.device_name),
+            kind: output_device_kind_for(state.form_factor, &state.device_name),
             percent: output_percent(state),
             muted: state.muted,
         });
@@ -597,6 +615,22 @@ fn output_display_name(state: &OutputVolumeState) -> String {
 
 fn output_percent(state: &OutputVolumeState) -> u8 {
     (state.level.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+fn output_device_kind_for(
+    form_factor: audio_devices::EndpointFormFactorKind,
+    name: &str,
+) -> volume_osd::DeviceKind {
+    match form_factor {
+        audio_devices::EndpointFormFactorKind::Headphones
+        | audio_devices::EndpointFormFactorKind::Headset => volume_osd::DeviceKind::Headphones,
+        audio_devices::EndpointFormFactorKind::Monitor => volume_osd::DeviceKind::Display,
+        audio_devices::EndpointFormFactorKind::Speakers => match output_device_kind(name) {
+            kind @ (volume_osd::DeviceKind::Headphones | volume_osd::DeviceKind::Display) => kind,
+            _ => volume_osd::DeviceKind::Speakers,
+        },
+        _ => output_device_kind(name),
+    }
 }
 
 /// Friendly names are all we have cheaply; good enough to pick a glyph.
@@ -807,7 +841,7 @@ pub(crate) fn handle_output_volume_message(wparam: WPARAM, lparam: LPARAM) {
     if !level.is_finite() {
         return;
     }
-    let Some((device_id, device_name, bound_generation)) = render_identity() else {
+    let Some((device_id, device_name, form_factor, bound_generation)) = render_identity() else {
         return;
     };
     if generation != (bound_generation & RENDER_GENERATION_MASK) {
@@ -817,6 +851,7 @@ pub(crate) fn handle_output_volume_message(wparam: WPARAM, lparam: LPARAM) {
         OutputVolumeState {
             device_id,
             device_name,
+            form_factor,
             level: level.clamp(0.0, 1.0),
             muted,
         },
@@ -941,7 +976,7 @@ fn output_snapshot_changed(previous: &OutputVolumeState, next: &OutputVolumeStat
         || (previous.level - next.level).abs() > 0.0005
 }
 
-fn render_identity() -> Option<(String, String, u64)> {
+fn render_identity() -> Option<(String, String, audio_devices::EndpointFormFactorKind, u64)> {
     AUDIO_NOTIFICATION_REGISTRATION
         .with(|registration| registration.borrow().as_ref().and_then(|registration| registration.render_identity()))
 }
@@ -961,11 +996,13 @@ fn read_bound_render_state() -> Result<OutputVolumeState> {
             .clone()
             .context("render device is not bound")?;
         let device_name = registration.render_device_name.clone().unwrap_or_default();
+        let form_factor = registration.render_form_factor;
         let level = unsafe { volume.GetMasterVolumeLevelScalar().context("read render volume")? };
         let muted = unsafe { volume.GetMute().context("read render mute")?.as_bool() };
         Ok(OutputVolumeState {
             device_id,
             device_name,
+            form_factor,
             level: level.clamp(0.0, 1.0),
             muted,
         })
@@ -1106,4 +1143,34 @@ fn error_is_missing_endpoint(err: &anyhow::Error) -> bool {
 fn windows_error_code(err: &anyhow::Error) -> Option<HRESULT> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<windows::core::Error>().map(|error| error.code()))
+}
+
+#[cfg(test)]
+mod output_device_kind_tests {
+    use super::*;
+
+    #[test]
+    fn form_factor_detects_renamed_bluetooth_headphones() {
+        assert_eq!(
+            output_device_kind_for(
+                audio_devices::EndpointFormFactorKind::Headphones,
+                "Sony WF (WF-1000XM5)",
+            ),
+            volume_osd::DeviceKind::Headphones
+        );
+        assert_eq!(
+            output_device_kind_for(
+                audio_devices::EndpointFormFactorKind::Headset,
+                "Headset",
+            ),
+            volume_osd::DeviceKind::Headphones
+        );
+        assert_eq!(
+            output_device_kind_for(
+                audio_devices::EndpointFormFactorKind::Speakers,
+                "Big Sound (Realtek(R) Audio)",
+            ),
+            volume_osd::DeviceKind::Speakers
+        );
+    }
 }

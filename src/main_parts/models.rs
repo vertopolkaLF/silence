@@ -939,6 +939,7 @@ struct AudioNotificationRegistration {
     render_volume: Option<IAudioEndpointVolume>,
     render_device_id: Option<String>,
     render_device_name: Option<String>,
+    render_form_factor: audio_devices::EndpointFormFactorKind,
     render_generation: u64,
     properties_volume: Option<(String, IAudioEndpointVolume)>,
     properties_callback: IAudioEndpointVolumeCallback,
@@ -972,6 +973,7 @@ impl AudioNotificationRegistration {
             render_volume: None,
             render_device_id: None,
             render_device_name: None,
+            render_form_factor: audio_devices::EndpointFormFactorKind::Other,
             render_generation: 0,
             properties_volume: None,
             properties_callback: windows_core::ComObject::new(AudioEndpointVolumeSink {
@@ -992,7 +994,12 @@ impl AudioNotificationRegistration {
             }
         };
         let device_id = unsafe { endpoint_device_id(&device)? };
-        if self.device_id.as_deref() == Some(device_id.as_str()) {
+        if self.device_id.as_deref() == Some(device_id.as_str())
+            && self
+                .volume
+                .as_ref()
+                .is_some_and(|volume| unsafe { volume.GetMute() }.is_ok())
+        {
             return Ok(());
         }
 
@@ -2116,6 +2123,7 @@ pub struct AudioDevice {
     pub name: String,
     pub system_name: String,
     pub is_default: bool,
+    pub form_factor: audio_devices::EndpointFormFactorKind,
 }
 
 impl MicDevice {

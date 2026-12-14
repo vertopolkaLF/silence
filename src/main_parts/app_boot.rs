@@ -293,20 +293,85 @@ unsafe extern "system" fn settings_window_proc(
 
 struct AudioEngine {
     cached_sounds: HashMap<String, SamplesBuffer>,
-    active_sinks: Vec<ActiveSink>,
     preview_sink: Option<ActiveSink>,
 }
 
 struct ActiveSink {
-    sink: MixerDeviceSink,
+    _sink: MixerDeviceSink,
     finishes_at: Instant,
+}
+
+static SOUND_PLAYBACK_TX: std::sync::OnceLock<flume::Sender<(SamplesBuffer, f32)>> =
+    std::sync::OnceLock::new();
+
+fn open_active_sink(sound: SamplesBuffer, volume: f32) -> Result<(ActiveSink, Duration)> {
+    let mut sink =
+        DeviceSinkBuilder::open_default_sink().context("open default audio stream")?;
+    sink.log_on_drop(false);
+
+    let clip_duration = sound.total_duration().unwrap_or(Duration::from_secs(1));
+    sink.mixer().add(sound.amplify(volume));
+    Ok((
+        ActiveSink {
+            _sink: sink,
+            finishes_at: Instant::now() + clip_duration + Duration::from_millis(250),
+        },
+        clip_duration,
+    ))
+}
+
+fn play_sound_async(sound: SamplesBuffer, volume: f32) {
+    let tx = SOUND_PLAYBACK_TX.get_or_init(|| {
+        let (tx, rx) = flume::unbounded::<(SamplesBuffer, f32)>();
+        if let Err(err) = std::thread::Builder::new()
+            .name("silence-sound-playback".to_string())
+            .spawn(move || run_sound_playback_worker(rx))
+        {
+            eprintln!("failed to spawn sound playback worker: {err:#}");
+        }
+        tx
+    });
+    let _ = tx.send((sound, volume));
+}
+
+fn run_sound_playback_worker(rx: flume::Receiver<(SamplesBuffer, f32)>) {
+    if let Err(err) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+        eprintln!("failed to initialize COM on sound playback worker: {err:#}");
+    }
+
+    let mut active_sinks: Vec<ActiveSink> = Vec::new();
+    loop {
+        let now = Instant::now();
+        active_sinks.retain(|sink| sink.finishes_at > now);
+
+        let next_sound = if let Some(next_deadline) =
+            active_sinks.iter().map(|sink| sink.finishes_at).min()
+        {
+            match rx.recv_timeout(next_deadline.saturating_duration_since(now)) {
+                Ok(item) => Some(item),
+                Err(flume::RecvTimeoutError::Timeout) => None,
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(item) => Some(item),
+                Err(_) => break,
+            }
+        };
+
+        if let Some((sound, volume)) = next_sound {
+            match open_active_sink(sound, volume) {
+                Ok((active, _)) => active_sinks.push(active),
+                Err(err) => eprintln!("failed to play sound cue: {err:#}"),
+            }
+        }
+    }
 }
 
 impl AudioEngine {
     fn new() -> Result<Self> {
         Ok(Self {
             cached_sounds: HashMap::new(),
-            active_sinks: Vec::new(),
             preview_sink: None,
         })
     }
@@ -333,35 +398,10 @@ impl AudioEngine {
         Ok(sound)
     }
 
-    fn play_sound(&mut self, sound: SamplesBuffer, volume: f32) -> Result<Duration> {
-        self.prune_finished_sinks();
-
-        let mut sink =
-            DeviceSinkBuilder::open_default_sink().context("open default audio stream")?;
-        sink.log_on_drop(false);
-
-        let clip_duration = sound.total_duration().unwrap_or(Duration::from_secs(1));
-        sink.mixer().add(sound.amplify(volume));
-        self.active_sinks.push(ActiveSink {
-            sink,
-            finishes_at: Instant::now() + clip_duration + Duration::from_millis(250),
-        });
-        Ok(clip_duration)
-    }
-
     fn play_preview_sound(&mut self, sound: SamplesBuffer, volume: f32) -> Result<Duration> {
         self.stop_preview_sound();
-
-        let mut sink =
-            DeviceSinkBuilder::open_default_sink().context("open default audio stream")?;
-        sink.log_on_drop(false);
-
-        let clip_duration = sound.total_duration().unwrap_or(Duration::from_secs(1));
-        sink.mixer().add(sound.amplify(volume));
-        self.preview_sink = Some(ActiveSink {
-            sink,
-            finishes_at: Instant::now() + clip_duration + Duration::from_millis(250),
-        });
+        let (active, clip_duration) = open_active_sink(sound, volume)?;
+        self.preview_sink = Some(active);
         Ok(clip_duration)
     }
 
@@ -371,7 +411,6 @@ impl AudioEngine {
 
     fn prune_finished_sinks(&mut self) {
         let now = Instant::now();
-        self.active_sinks.retain(|sink| sink.finishes_at > now);
         if self
             .preview_sink
             .as_ref()
@@ -500,6 +539,12 @@ fn main() -> Result<()> {
     // tray app is left alone.
     if std::env::args().any(|arg| arg == "--volume-osd-demo") {
         return volume_osd::run_demo();
+    }
+
+    if std::env::args().any(|arg| arg == "--restore-handsfree") {
+        let _com = ComApartment::join_mta()?;
+        restore_bluetooth_handsfree_endpoints()?;
+        return Ok(());
     }
 
     if let Some(action) = notification_action_from_args(std::env::args().skip(1)) {

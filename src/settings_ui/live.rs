@@ -97,6 +97,7 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                     cx.notify();
                 }
                 if events.contains(&LiveEvent::EndpointsChanged) {
+                    crate::audio_devices::reset_capture_meter_streams();
                     crate::rebind_settings_audio_notifications();
                     crate::watch_settings_device_properties(None);
                     crate::watch_settings_device_properties(

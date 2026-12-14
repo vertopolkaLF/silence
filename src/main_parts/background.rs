@@ -119,8 +119,13 @@ fn step_pending_mute_verification(
         }
         match read_mute(&target.device_id) {
             Ok(actual) if actual == target.muted => {
-                job.succeeded_so_far += 1;
-                confirmed.push((target.device_id, target.generation));
+                if target.confirm_not_before.is_some_and(|settle| now < settle) {
+                    target.last_seen = Some(actual);
+                    remaining.push(target);
+                } else {
+                    job.succeeded_so_far += 1;
+                    confirmed.push((target.device_id, target.generation));
+                }
             }
             Ok(actual) => {
                 target.last_seen = Some(actual);
@@ -167,6 +172,9 @@ fn finish_failed_mute_verification(job: PendingMuteVerification, now: Instant) {
     let succeeded_so_far = job.succeeded_so_far;
     let mut failed = job.failed;
     failed.retain(|(id, generation, _)| endpoint_mute_generation(id) == *generation);
+    for (id, generation, _) in &failed {
+        clear_pending_endpoint_mute(id, Some(*generation));
+    }
     let failed_ids: Vec<String> = failed.iter().map(|(id, _, _)| id.clone()).collect();
     let Some(err) = build_verification_error(succeeded_so_far, failed) else {
         return;
@@ -193,6 +201,7 @@ fn finish_failed_mute_verification(job: PendingMuteVerification, now: Instant) {
         MuteVerifyKind::SpeechAutoMute {
             notify_failure,
             previous_retry,
+            play_sound: _,
         } => {
             let hwnd = {
                 let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -251,6 +260,29 @@ fn finish_failed_mute_verification(job: PendingMuteVerification, now: Instant) {
     }
 }
 
+fn finish_confirmed_mute_verification(job: PendingMuteVerification) {
+    match job.kind {
+        MuteVerifyKind::SpeechAutoMute { play_sound, .. } => {
+            let hwnd = {
+                let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.voice_live_since_ms = None;
+                state.speech_mute_retry = None;
+                state.hwnd
+            };
+            post_audio_window_message(hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+            if play_sound {
+                play_auto_mute_sound();
+            }
+        }
+        MuteVerifyKind::InactivityAutoMute { play_sound, .. } => {
+            if play_sound {
+                play_auto_mute_sound();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn poll_pending_mute_verifications(jobs: &mut Vec<PendingMuteVerification>, now: Instant) {
     let mut finished = Vec::new();
     let mut active = Vec::with_capacity(jobs.len());
@@ -269,7 +301,10 @@ fn poll_pending_mute_verifications(jobs: &mut Vec<PendingMuteVerification>, now:
                 .confirmed
                 .into_iter()
                 .filter(|(id, generation)| endpoint_mute_generation(id) == *generation)
-                .map(|(id, _)| id)
+                .map(|(id, generation)| {
+                    clear_pending_endpoint_mute(&id, Some(generation));
+                    id
+                })
                 .collect();
             if !confirmed_ids.is_empty() {
                 let hwnd = {
@@ -283,6 +318,7 @@ fn poll_pending_mute_verifications(jobs: &mut Vec<PendingMuteVerification>, now:
                         }
                         MuteVerifyKind::InactivityAutoMute {
                             activity: Some(activity),
+                            ..
                         } => {
                             for id in &confirmed_ids {
                                 if state.last_auto_mute_attempt.as_ref().is_some_and(
@@ -312,6 +348,8 @@ fn poll_pending_mute_verifications(jobs: &mut Vec<PendingMuteVerification>, now:
     for job in finished {
         if !job.failed.is_empty() {
             finish_failed_mute_verification(job, now);
+        } else if job.succeeded_so_far > 0 {
+            finish_confirmed_mute_verification(job);
         }
     }
 }
@@ -410,6 +448,7 @@ mod mute_verification_tests {
             muted,
             generation,
             last_seen: Some(!muted),
+            confirm_not_before: None,
         }
     }
 
@@ -599,5 +638,55 @@ mod mute_verification_tests {
         assert_eq!(job.failed.len(), 1);
         let msg = format!("{:#}", job.failed[0].2);
         assert!(msg.contains("device disconnected"));
+    }
+
+    #[test]
+    fn confirm_not_before_waits_for_settle_window_and_catches_delayed_reversal() {
+        let start = Instant::now();
+        let settle = start + Duration::from_millis(200);
+        let mut job = PendingMuteVerification {
+            targets: vec![PendingMuteTarget {
+                device_id: "bt-mic".to_string(),
+                muted: true,
+                generation: 2,
+                last_seen: None,
+                confirm_not_before: Some(settle),
+            }],
+            expected_muted: true,
+            succeeded_so_far: 0,
+            kind: MuteVerifyKind::HoldRelease { previous: true },
+            deadline: start + Duration::from_secs(1),
+            failed: Vec::new(),
+        };
+
+        // At 50 ms, stale true before an earlier unmute arrived must not confirm yet.
+        let early = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(50),
+            |_| 2,
+            |_| Ok(true),
+        );
+        assert!(!early.finished);
+        assert!(early.confirmed.is_empty());
+
+        // At 120 ms, the delayed unmute lands on the endpoint; still waiting.
+        let flipped = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(120),
+            |_| 2,
+            |_| Ok(false),
+        );
+        assert!(!flipped.finished);
+        assert!(flipped.confirmed.is_empty());
+
+        // At 220 ms, the remute settles and confirms once past confirm_not_before.
+        let settled = step_pending_mute_verification(
+            &mut job,
+            start + Duration::from_millis(220),
+            |_| 2,
+            |_| Ok(true),
+        );
+        assert!(settled.finished);
+        assert_eq!(settled.confirmed, vec![("bt-mic".to_string(), 2)]);
     }
 }

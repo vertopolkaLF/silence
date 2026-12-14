@@ -91,8 +91,12 @@ fn evaluate_auto_mute_silence() {
         state.auto_mute.clone()
     };
     ensure_voice_monitor_started();
+    let monitored_id = active_voice_capture_device_id();
+    if capture_endpoint_has_pending_mute(monitored_id.as_deref()) {
+        return;
+    }
     let live = VOICE_STREAM_ALIVE.load(Ordering::Acquire)
-        && matches!(current_mute_state(), Ok(false));
+        && matches!(mic_mute_state(monitored_id.as_deref()), Ok(false));
     let retry = {
         let mut state = STATE.lock().unwrap();
         let listening = live && state.active_hold_hotkeys.is_empty();
@@ -113,30 +117,38 @@ fn evaluate_auto_mute_silence() {
         return;
     }
     // A call can end between the capture worker's session checks.
-    if settings.speech_only_when_in_use && !default_input_in_use().unwrap_or(false) {
+    if settings.speech_only_when_in_use
+        && !voice_capture_device_in_use(monitored_id.as_deref()).unwrap_or(false)
+    {
         let mut state = STATE.lock().unwrap();
         state.voice_live_since_ms = None;
         state.speech_mute_retry = None;
         return;
     }
     // Warn once per silence period, even when the device keeps rejecting mute.
-    if let Err(err) = change_capture_mute_with_kind(
+    match change_capture_mute_with_kind(
         Some(HOTKEY_TARGET_ALL_MICROPHONES),
         Some(true),
         MuteVerifyKind::SpeechAutoMute {
             notify_failure: retry.is_none(),
+            play_sound: settings.play_sounds,
             previous_retry: retry,
         },
     ) {
-        STATE.lock().unwrap().speech_mute_retry =
-            Some(MuteRetry::after_failure(retry, Instant::now()));
-        eprintln!("failed to apply speech-silence auto-mute: {err:?}");
-        return;
-    }
-    STATE.lock().unwrap().speech_mute_retry = None;
-    set_global_mute_state(indicator_mute_state().ok(), true);
-    if settings.play_sounds {
-        play_auto_mute_sound();
+        Ok(outcome) => {
+            if !outcome.pending {
+                STATE.lock().unwrap().speech_mute_retry = None;
+                if settings.play_sounds {
+                    play_auto_mute_sound();
+                }
+            }
+            set_global_mute_state(indicator_mute_state().ok(), true);
+        }
+        Err(err) => {
+            STATE.lock().unwrap().speech_mute_retry =
+                Some(MuteRetry::after_failure(retry, Instant::now()));
+            eprintln!("failed to apply speech-silence auto-mute: {err:?}");
+        }
     }
 }
 
@@ -193,6 +205,7 @@ fn evaluate_auto_mute_inactivity() {
 }
 
 fn apply_auto_mute(play_sound: bool, idle_activity: Option<InputActivity>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
     let result =
         (|| -> Result<Option<(String, Option<PendingMuteTarget>)>> {
             let (volume, id) = match capture_volume_with_id(None) {
@@ -212,10 +225,10 @@ fn apply_auto_mute(play_sound: bool, idle_activity: Option<InputActivity>) -> Re
                 }
                 state.last_auto_mute_attempt = Some((id.clone(), activity));
             }
-            if unsafe { volume.GetMute()?.as_bool() } {
+            if effective_capture_mute(&volume, &id)? {
                 return Ok(None);
             }
-            let pending = match apply_capture_mute(&volume, &id, true)? {
+            let pending = match apply_capture_mute(&volume, &id, true, deadline)? {
                 MuteWriteOutcome::Confirmed => None,
                 MuteWriteOutcome::Pending(target) => Some(target),
             };
@@ -224,6 +237,7 @@ fn apply_auto_mute(play_sound: bool, idle_activity: Option<InputActivity>) -> Re
     let Some((id, pending)) = result.inspect_err(|err| report_mute_failure(Some(true), err))? else {
         return Ok(());
     };
+    let is_pending = pending.is_some();
     if let Some(target) = pending {
         queue_mute_verification(PendingMuteVerification::new(
             vec![target],
@@ -231,14 +245,16 @@ fn apply_auto_mute(play_sound: bool, idle_activity: Option<InputActivity>) -> Re
             0,
             MuteVerifyKind::InactivityAutoMute {
                 activity: idle_activity,
+                play_sound,
             },
+            deadline,
         ));
     } else {
         STATE.lock().unwrap().auto_muted_endpoint = idle_activity.map(|_| id);
     }
     set_global_mute_state(indicator_mute_state().ok(), true);
 
-    if play_sound {
+    if !is_pending && play_sound {
         play_auto_mute_sound();
     }
 
