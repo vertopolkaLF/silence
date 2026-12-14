@@ -50,8 +50,8 @@ impl SettingsTab {
         Self::Devices,
         Self::MicMuting,
         Self::VolumeWheel,
-        Self::Sounds,
         Self::Overlay,
+        Self::Sounds,
         Self::TrayIcon,
         Self::General,
         Self::About,
@@ -61,13 +61,13 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Devices => "Devices",
-            Self::MicMuting => "Mic muting",
+            Self::MicMuting => "Microphone",
             Self::Hotkeys => "Hotkeys",
             Self::Sounds => "Sounds",
             Self::Overlay => "Overlay",
             Self::TrayIcon => "Tray icons",
             Self::About => "About",
-            Self::VolumeWheel => "Wheel & clicks",
+            Self::VolumeWheel => "Volume",
         }
     }
 
@@ -82,7 +82,7 @@ impl SettingsTab {
             Self::Overlay => "monitor-linear",
             Self::TrayIcon => "widget-linear",
             Self::About => "info-circle-linear",
-            Self::VolumeWheel => "mouse-linear",
+            Self::VolumeWheel => "volume-loud-linear",
         }
     }
 
@@ -97,7 +97,7 @@ impl SettingsTab {
             Self::Overlay => "monitor-bold",
             Self::TrayIcon => "widget-bold",
             Self::About => "info-circle-bold",
-            Self::VolumeWheel => "mouse-bold",
+            Self::VolumeWheel => "volume-loud-bold",
         }
     }
 
@@ -128,18 +128,34 @@ impl SettingsTab {
                 s!("sounds-volume", "Volume"),
                 s!("sounds-files", "Sound library"),
             ],
-            Self::Overlay => &[s!("overlay-overview", "Overlay")],
+            Self::Overlay => &[
+                s!("overlay-mic", "Microphone"),
+                s!("overlay-volume", "Volume"),
+                s!("overlay-music", "Now playing"),
+            ],
             Self::TrayIcon => &[s!("tray-mic", "Microphone"), s!("tray-volume", "Volume")],
             Self::About => &[s!("about-overview", "About")],
-            Self::VolumeWheel => &[s!("volume-wheel", "Wheel & clicks")],
+            Self::VolumeWheel => &[
+                s!("volume-wheel", "Scroll wheel"),
+                s!("volume-clicks", "Tray icon clicks"),
+                s!("volume-popup", "Slider popup"),
+            ],
         }
     }
 
     pub fn outline(self) -> &'static [SettingsSection] {
         match self {
-            Self::MicMuting | Self::Sounds | Self::TrayIcon => self.sections(),
+            Self::MicMuting | Self::VolumeWheel | Self::Overlay | Self::Sounds | Self::TrayIcon => {
+                self.sections()
+            }
             _ => &[],
         }
+    }
+
+    /// Tabs whose sidebar outline switches sub-pages instead of scrolling one
+    /// stacked page.
+    pub fn is_subpage_outline(self) -> bool {
+        matches!(self, Self::Overlay)
     }
 
     pub fn first_section_id(self) -> &'static str {

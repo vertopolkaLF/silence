@@ -8,7 +8,7 @@ use crate::settings_ui::{
     assets::icon,
     color::{TRANSPARENT, lerp},
     controls::{
-        self, ButtonKind, RangeOptions, SegmentedToggleOption, SelectOption, SelectOptions,
+        self, ButtonKind, RangeOptions, SelectOption, SelectOptions,
         TextInputEvent, TextInputOptions,
     },
     modules::{self, ModuleId},
@@ -30,19 +30,27 @@ enum OverlaySubTab {
 }
 
 impl OverlaySubTab {
-    fn as_str(self) -> &'static str {
+    fn section_id(self) -> &'static str {
         match self {
-            Self::Microphone => "microphone",
-            Self::Volume => "volume",
-            Self::NowPlaying => "now-playing",
+            Self::Microphone => "overlay-mic",
+            Self::Volume => "overlay-volume",
+            Self::NowPlaying => "overlay-music",
         }
     }
 
-    fn from_str(value: &str) -> Self {
-        match value {
-            "volume" => Self::Volume,
-            "now-playing" => Self::NowPlaying,
+    fn from_section_id(id: &str) -> Self {
+        match id {
+            "overlay-volume" => Self::Volume,
+            "overlay-music" => Self::NowPlaying,
             _ => Self::Microphone,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Microphone => "Microphone overlay",
+            Self::Volume => "Volume overlay",
+            Self::NowPlaying => "Now playing",
         }
     }
 
@@ -79,6 +87,35 @@ pub(crate) struct State {
     picker: bool,
     picker_closing: Option<Instant>,
     focus_pending: bool,
+}
+
+impl State {
+    pub(crate) fn active_section_id(&self) -> &'static str {
+        self.active_tab.section_id()
+    }
+}
+
+/// Switches the active overlay sub-page from the sidebar outline.
+pub(crate) fn select_section(app: &mut SettingsApp, id: &'static str) {
+    let next = OverlaySubTab::from_section_id(id);
+    let prev = app.sections.overlay.active_tab;
+    app.nav.active_section = next.section_id();
+    if prev != next {
+        app.sections.overlay.active_tab = next;
+        app.sections.overlay.tab_slide = Some(TabSlide {
+            from: prev,
+            to: next,
+            started_at: Instant::now(),
+        });
+        app.sections.overlay.editor = None;
+        app.sections.overlay.editor_closing = None;
+        app.sections.overlay.picker = false;
+        app.sections.overlay.picker_closing = None;
+        app.open_select = None;
+        app.sections.themes.close();
+        app.nav.smooth_scroll = None;
+        app.nav.scroll.set_offset(point(px(0.), px(0.)));
+    }
 }
 
 fn slider(
@@ -184,38 +221,6 @@ pub(crate) fn render(
         None
     };
 
-    let tab_switch = controls::segmented_toggle(
-        "overlay-sub-tabs",
-        active_tab.as_str(),
-        vec![
-            SegmentedToggleOption::new("microphone", "Microphone").icon("microphone-3-linear"),
-            SegmentedToggleOption::new("volume", "Volume").icon("volume-loud-linear"),
-            SegmentedToggleOption::new("now-playing", "Now playing").icon("vinyl-linear"),
-        ],
-        window,
-        cx,
-        |app, value, _, cx| {
-            let next = OverlaySubTab::from_str(&value);
-            let prev = app.sections.overlay.active_tab;
-            if prev != next {
-                app.sections.overlay.active_tab = next;
-                app.sections.overlay.tab_slide = Some(TabSlide {
-                    from: prev,
-                    to: next,
-                    started_at: Instant::now(),
-                });
-                app.sections.overlay.editor = None;
-                app.sections.overlay.editor_closing = None;
-                app.sections.overlay.picker = false;
-                app.sections.overlay.picker_closing = None;
-                app.open_select = None;
-                app.sections.themes.close();
-                cx.notify();
-            }
-        },
-    )
-    .mb(px(14.));
-
     let off_banner = modules::off_banner(app, active_tab.module(), window, cx);
     let incoming = render_tab(active_tab, app, window, cx);
 
@@ -266,8 +271,7 @@ pub(crate) fn render(
             .max_w(px(720.))
             .w_full()
             .flex_shrink_0()
-            .child(form::page_title("Overlay", None))
-            .child(tab_switch)
+            .child(form::page_title(active_tab.title(), None))
             .children(off_banner)
             .child(body)
             .into_any_element(),

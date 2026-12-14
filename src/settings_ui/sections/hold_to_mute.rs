@@ -5,7 +5,7 @@ use super::{
 };
 use crate::settings_ui::{
     HotkeyModalRequest, SettingsApp,
-    controls::{self, ButtonKind},
+    controls::{self, ButtonKind, SelectOptions},
     shell::nav::SettingsTab,
 };
 use gpui::{prelude::*, *};
@@ -41,6 +41,23 @@ pub(crate) fn muting(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> AnyElement {
+    let indicator = controls::select(
+        "mic-indicator-device",
+        app.snapshot.config.advanced.indicator_device.clone(),
+        SelectOptions::new(super::devices::indicator_device_options(
+            &app.snapshot.devices,
+            &app.snapshot.config.hotkeys,
+            &app.snapshot.config.advanced.indicator_device,
+            &app.snapshot.config.advanced.audio_device_name_display,
+        ))
+        .row("Microphone for tray and overlay"),
+        app,
+        window,
+        cx,
+        |app, value, _, cx| {
+            app.update_config(cx, |c| c.advanced.indicator_device = value.to_string())
+        },
+    );
     let zero = controls::toggle(
         "mic-volume-zero",
         app.snapshot.config.advanced.set_mic_volume_to_zero_on_mute,
@@ -52,16 +69,20 @@ pub(crate) fn muting(
     );
     form::block()
         .child(form::page_title(
-            "Mic muting",
+            "Microphone",
             Some(sound_link("mic-sounds", "sounds-overview", window, cx).into_any_element()),
         ))
-        .child(form::card(cx).row(form::setting_row(
-            "Set microphone volume to 0 when muting",
-            Some("Turn on if some apps still hear you while muted"),
-            zero,
-            window,
-            cx,
-        )))
+        .child(
+            form::card(cx)
+                .row(indicator)
+                .row(form::setting_row(
+                    "Set microphone volume to 0 when muting",
+                    Some("Turn on if some apps still hear you while muted"),
+                    zero,
+                    window,
+                    cx,
+                )),
+        )
         .into_any_element()
 }
 

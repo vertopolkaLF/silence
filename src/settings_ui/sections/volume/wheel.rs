@@ -4,6 +4,7 @@ use super::column;
 use crate::settings_ui::{
     SettingsApp,
     controls::{self, SelectOption, SelectOptions},
+    style,
 };
 use gpui::{prelude::*, *};
 
@@ -153,29 +154,120 @@ pub(crate) fn render(
         cx,
         |clicks, action| clicks.middle = action,
     );
-    vec![column()
-        .child(form::page_title("Wheel & clicks", None))
-        .child(
-            form::block().child(
-                form::card(cx)
-                    .row(zone)
-                    .row(step)
-                    .row(form::setting_row(
-                        "Per-app volume on the taskbar",
-                        Some("Scroll over an app's taskbar button to change only that app's volume."),
-                        app_buttons,
-                        window,
-                        cx,
-                    )),
-            ),
-        )
+    let wheel_block = column()
+        .child(form::page_title("Volume", None).mb(px(style::TITLE_GAP - form::TILE_GAP)))
         .child(
             form::block()
-                .mt(px(SECTION_GAP))
-                .child(form::section_heading("Clicks", cx))
+                .child(form::section_heading("Scroll wheel", cx))
+                .child(
+                    form::card(cx)
+                        .row(zone)
+                        .row(step)
+                        .row(form::setting_row(
+                            "Per-app volume on the taskbar",
+                            Some("Scroll over an app's taskbar button to change only that app's volume."),
+                            app_buttons,
+                            window,
+                            cx,
+                        )),
+                ),
+        )
+        .into_any_element();
+    let clicks_block = column()
+        .pt(px(SECTION_GAP))
+        .child(
+            form::block()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .pl(px(form::ROW_PAD))
+                        .child(style::group("Tray icon clicks", cx))
+                        .child(style::desc(
+                            "Actions when clicking the volume icon in the system tray.",
+                            cx,
+                        )),
+                )
                 .child(form::card(cx).row(left).row(double).row(middle)),
         )
-        .into_any_element()]
+        .into_any_element();
+    let popup_block = slider_popup_block(app, window, cx).into_any_element();
+    vec![wheel_block, clicks_block, popup_block]
+}
+
+/// The slider popup opened by clicking the volume tray icon.
+fn slider_popup_block(
+    app: &mut SettingsApp,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let popup = app.snapshot.config.volume.popup.clone();
+    let layout = controls::select(
+        "volume-popup-layout",
+        match popup.layout {
+            crate::VolumePopupLayout::Compact => "Compact",
+            crate::VolumePopupLayout::Labeled => "Labeled",
+        },
+        SelectOptions::new(vec![
+            SelectOption::new("Compact", "Compact: names on hover"),
+            SelectOption::new("Labeled", "App names above sliders"),
+        ])
+        .row("Layout"),
+        app,
+        window,
+        cx,
+        |app, value, _, cx| {
+            let layout = if value.as_ref() == "Labeled" {
+                crate::VolumePopupLayout::Labeled
+            } else {
+                crate::VolumePopupLayout::Compact
+            };
+            app.update_config(cx, |config| config.volume.popup.layout = layout);
+        },
+    );
+    let header = controls::toggle(
+        "volume-popup-header",
+        popup.device_header,
+        window,
+        cx,
+        |app, checked, _, cx| {
+            app.update_config(cx, |config| config.volume.popup.device_header = checked);
+        },
+    );
+    let device_at_bottom = controls::toggle(
+        "volume-popup-device-bottom",
+        popup.device_at_bottom,
+        window,
+        cx,
+        |app, checked, _, cx| {
+            app.update_config(cx, |config| config.volume.popup.device_at_bottom = checked);
+        },
+    );
+    column()
+        .pt(px(SECTION_GAP))
+        .child(
+            form::block()
+                .child(form::section_heading("Slider popup", cx))
+                .child(
+                    form::card(cx)
+                        .row(layout)
+                        .row(form::setting_row(
+                            "Device name header",
+                            Some("Shows the output device's name above its slider."),
+                            header,
+                            window,
+                            cx,
+                        ))
+                        .row(form::setting_row(
+                            "Device at the bottom",
+                            Some("Puts the output slider under the app list."),
+                            device_at_bottom,
+                            window,
+                            cx,
+                        )),
+                ),
+        )
 }
 
 fn click_select(

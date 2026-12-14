@@ -133,23 +133,6 @@ pub(crate) fn render(
             .child(style::divider(cx))
             .child(select)
     };
-    let indicator = controls::select(
-        "tray-indicator-device",
-        app.snapshot.config.advanced.indicator_device.clone(),
-        SelectOptions::new(super::devices::indicator_device_options(
-            &app.snapshot.devices,
-            &app.snapshot.config.hotkeys,
-            &app.snapshot.config.advanced.indicator_device,
-            &app.snapshot.config.advanced.audio_device_name_display,
-        ))
-        .row("Microphone for tray and overlay"),
-        app,
-        window,
-        cx,
-        |app, value, _, cx| {
-            app.update_config(cx, |c| c.advanced.indicator_device = value.to_string())
-        },
-    );
     let double_click = controls::toggle(
         "tray-double-click-settings",
         !app.snapshot.config.advanced.disable_tray_double_click_settings,
@@ -174,7 +157,6 @@ pub(crate) fn render(
                     form::card(cx)
                         .row(form::card_field("Tray icon style", variants))
                         .reveal("tray-status-content", status_open, status_content, window, cx)
-                        .row(indicator)
                         .row(form::setting_row(
                             "Double-click the icon to open settings",
                             Some("Turn off to mute on a single click with no delay."),

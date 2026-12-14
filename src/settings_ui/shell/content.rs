@@ -121,6 +121,9 @@ fn panel(
         .into_iter()
         .enumerate()
         .map(|(index, block)| {
+            if tab.is_subpage_outline() {
+                return block;
+            }
             let Some(section) = tab.outline().get(index) else {
                 return block;
             };
@@ -134,7 +137,7 @@ fn panel(
             );
             let (marker_top, marker_height) = if index == 0 {
                 (10., 20.)
-            } else if tab == SettingsTab::Sounds {
+            } else if matches!(tab, SettingsTab::Sounds | SettingsTab::VolumeWheel) {
                 (29., 18.)
             } else {
                 (38., 20.)
@@ -229,7 +232,10 @@ fn scrollbar_thumb(scroll: &ScrollHandle, _window: &Window) -> Option<(f32, f32)
 }
 
 fn track_active_section(app: &mut SettingsApp) {
-    if app.nav.transition.is_some() || app.nav.selected_section.is_some() {
+    if app.nav.transition.is_some()
+        || app.nav.selected_section.is_some()
+        || app.nav.displayed_tab.is_subpage_outline()
+    {
         return;
     }
     let sections = app.nav.displayed_tab.sections();

@@ -12,9 +12,22 @@ use gpui::{
     Window, div, prelude::*, px, radians, size, svg,
 };
 
-// 58 + 9 * 40 + 21 + 4 * 29 + 12 = 567px at maximum expansion.
-const CHILD_H: f32 = 29.;
+// 54 + 20 + 9 * 38 + 13 + 20 + 4 * 28 + 12 = 573px at maximum expansion.
+const CHILD_H: f32 = 28.;
 const GROUP: Transition = Transition::new(260, Easing::EaseInOut);
+
+fn group_label(text: &'static str, palette: crate::settings_ui::theme::Palette) -> gpui::Div {
+    div()
+        .h(px(20.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .text_size(px(10.5))
+        .font_weight(FontWeight(700.))
+        .text_color(palette.faint.hsla())
+        .child(text)
+}
 
 pub(crate) fn render(
     app: &mut SettingsApp,
@@ -28,20 +41,26 @@ pub(crate) fn render(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .pt(px(58.))
+        .pt(px(54.))
         .px(px(12.))
         .pb(px(12.))
         .overflow_hidden();
     for &tab in SettingsTab::ALL {
-        if tab == SettingsTab::Sounds {
-            sidebar = sidebar.child(
-                div()
-                    .mx(px(13.))
-                    .my(px(10.))
-                    .h(px(1.))
-                    .flex_shrink_0()
-                    .bg(app.palette.border.hsla()),
-            );
+        if tab == SettingsTab::Hotkeys {
+            sidebar = sidebar.child(group_label("CONTROLS", app.palette));
+        }
+        if tab == SettingsTab::Overlay {
+            sidebar = sidebar
+                .child(
+                    div()
+                        .mx(px(13.))
+                        .mt(px(8.))
+                        .mb(px(4.))
+                        .h(px(1.))
+                        .flex_shrink_0()
+                        .bg(app.palette.border.hsla()),
+                )
+                .child(group_label("FEEDBACK", app.palette));
         }
         if tab == SettingsTab::General {
             sidebar = sidebar.child(div().flex_1());
@@ -68,7 +87,11 @@ pub(crate) fn render(
         for (index, section) in tab.outline().iter().enumerate() {
             let key = tab.order() * 16 + index;
             let id = section.id;
-            let active = app.nav.active_section == id;
+            let active = if tab == SettingsTab::Overlay {
+                app.sections.overlay.active_section_id() == id
+            } else {
+                app.nav.active_section == id
+            };
             let p = app.palette;
             let on = anim::tween(window, cx, ("outline-active", key), active as u8 as f32, UI);
             let fg = lerp(p.muted, p.accent_text, on);
@@ -91,7 +114,12 @@ pub(crate) fn render(
                         el.tab_index(0)
                             .focus_visible(move |s| controls::focus_outline(s, p.focus.hsla()))
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.nav.select_section(tab, id);
+                                if tab == SettingsTab::Overlay {
+                                    app.nav.select(tab);
+                                    crate::settings_ui::sections::overlay::select_section(app, id);
+                                } else {
+                                    app.nav.select_section(tab, id);
+                                }
                                 cx.notify();
                             }))
                     })
@@ -150,7 +178,7 @@ fn nav_item(
         .flex_shrink_0()
         .gap(px(10.))
         .w_full()
-        .h(px(40.))
+        .h(px(38.))
         .pl(px(12.))
         .pr(px(12.))
         .rounded(px(8.))

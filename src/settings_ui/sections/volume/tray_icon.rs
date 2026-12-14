@@ -109,7 +109,6 @@ pub(crate) fn render(
         },
     );
     let rings = tray.skin == crate::VolumeTraySkin::Rings;
-    let popup = tray_popup_panel(app, window, cx);
     let dim = form::governed_opacity("volume-tray-governed", tray.enabled, window, cx);
     let master = form::master_switch(
         "volume-tray-master",
@@ -141,18 +140,21 @@ pub(crate) fn render(
                         )
                         .row(color_mode)
                         .row(form::setting_row(
-                            "Tray controls",
-                            Some("Scroll over the icon to change the volume."),
+                            "Tray icon clicks",
+                            Some("Configure left, double, and middle click actions."),
                             controls::button(
                                 "volume-tray-clicks",
                                 controls::ButtonKind::Tonal,
-                                Some("mouse-linear"),
-                                Some("Wheel & clicks".into()),
+                                Some("volume-loud-linear"),
+                                Some("Volume".into()),
                                 false,
                                 window,
                                 cx,
                                 |app, _, _, cx| {
-                                    app.nav.select(crate::settings_ui::shell::nav::SettingsTab::VolumeWheel);
+                                    app.nav.select_section(
+                                        crate::settings_ui::shell::nav::SettingsTab::VolumeWheel,
+                                        "volume-clicks",
+                                    );
                                     cx.notify();
                                 },
                             ),
@@ -161,79 +163,7 @@ pub(crate) fn render(
                         )),
                 ),
         )
-        .child(popup)
         .into_any_element()]
-}
-
-/// The slider popup a click on the icon opens.
-fn tray_popup_panel(
-    app: &mut SettingsApp,
-    window: &mut Window,
-    cx: &mut Context<SettingsApp>,
-) -> Div {
-    let popup = app.snapshot.config.volume.popup.clone();
-    let layout = controls::select(
-        "volume-popup-layout",
-        match popup.layout {
-            crate::VolumePopupLayout::Compact => "Compact",
-            crate::VolumePopupLayout::Labeled => "Labeled",
-        },
-        SelectOptions::new(vec![
-            SelectOption::new("Compact", "Compact: names on hover"),
-            SelectOption::new("Labeled", "App names above sliders"),
-        ])
-        .row("Layout"),
-        app,
-        window,
-        cx,
-        |app, value, _, cx| {
-            let layout = if value.as_ref() == "Labeled" {
-                crate::VolumePopupLayout::Labeled
-            } else {
-                crate::VolumePopupLayout::Compact
-            };
-            app.update_config(cx, |config| config.volume.popup.layout = layout);
-        },
-    );
-    let header = controls::toggle(
-        "volume-popup-header",
-        popup.device_header,
-        window,
-        cx,
-        |app, checked, _, cx| {
-            app.update_config(cx, |config| config.volume.popup.device_header = checked);
-        },
-    );
-    let device_at_bottom = controls::toggle(
-        "volume-popup-device-bottom",
-        popup.device_at_bottom,
-        window,
-        cx,
-        |app, checked, _, cx| {
-            app.update_config(cx, |config| config.volume.popup.device_at_bottom = checked);
-        },
-    );
-    form::block()
-        .mt(px(form::SECTION_GAP))
-        .child(form::section_heading("Slider popup", cx))
-        .child(
-            form::card(cx)
-                .row(layout)
-                .row(form::setting_row(
-                    "Device name header",
-                    Some("Shows the output device's name above its slider."),
-                    header,
-                    window,
-                    cx,
-                ))
-                .row(form::setting_row(
-                    "Device at the bottom",
-                    Some("Puts the output slider under the app list."),
-                    device_at_bottom,
-                    window,
-                    cx,
-                )),
-        )
 }
 
 fn skin_card(
