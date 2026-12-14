@@ -3,13 +3,13 @@
 fn main() {
     #[cfg(target_os = "windows")]
     {
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
+        // Compile HLSL shaders in both debug and release builds to avoid
+        // ~150ms of runtime D3DCompileFromFile latency on first frame.
         compile_shaders();
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(target_os = "windows")]
 mod shader_compilation {
     use std::{
         fs,
@@ -239,5 +239,5 @@ mod shader_compilation {
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(target_os = "windows")]
 use shader_compilation::compile_shaders;

@@ -5,7 +5,7 @@ use gpui_util::ResultExt;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::DwmFlush, Gdi::*},
         System::SystemServices::*,
         UI::{
             Controls::*,
@@ -346,6 +346,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.destroyed.set(true);
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -1381,6 +1382,16 @@ impl WindowsWindowInner {
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        drop(_guard);
+
+        if self.state.first_frame_presented.get()
+            && let Some(placement) = self.state.show_on_first_draw.take()
+        {
+            unsafe {
+                let _ = DwmFlush();
+                SetWindowPlacement(handle, &placement).log_err();
+            }
+        }
 
         Some(0)
     }

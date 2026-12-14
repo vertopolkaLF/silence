@@ -1,6 +1,4 @@
-//! Design tokens ported from `assets/styles/global.css` (`:root` and the
-//! `.mica-enabled` override). Values derive from the Windows accent exactly as
-//! the stylesheet's `color-mix(in oklch, ...)` expressions do.
+//! Settings surfaces share one palette over native Mica or an opaque accent gradient.
 use super::color::{Oklch, TRANSPARENT, gray, mix, mix_pct, oklch};
 use gpui::{Global, Hsla};
 use std::time::Duration;
@@ -18,8 +16,6 @@ pub(crate) struct Palette {
     pub mica: bool,
     pub windows_accent: Oklch,
     pub neutral_bg: Oklch,
-    pub bg: Oklch,
-    pub chrome: Oklch,
     pub surface: Oklch,
     pub window_bg: Oklch,
     pub content_bg: Oklch,
@@ -64,9 +60,6 @@ impl Palette {
     pub fn new(windows_accent: Oklch, mica: bool) -> Self {
         let wa = windows_accent;
         let neutral_bg = oklch(14.08, 0.0044, 285.82);
-        let neutral_surface = oklch(17.31, 0.004, 285.99);
-        let neutral_surface_2 = oklch(21.03, 0.0059, 285.89);
-        let neutral_surface_3 = oklch(27.39, 0.0055, 286.03);
         let text = gray(98.51, 100.);
         let danger = oklch(78., 0.13, 25.33);
         // Pick the higher-contrast foreground for the user's Windows accent.
@@ -79,44 +72,44 @@ impl Palette {
         let luminance = 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b);
         let dark_ink = luminance > 0.17912878;
 
-        let bg = mix_pct(neutral_bg, 97., wa);
-        let surface = mix_pct(neutral_surface, 96., wa);
-        let surface_2 = mix_pct(neutral_surface_2, 95., wa);
-        let surface_3 = mix_pct(neutral_surface_3, 94., wa);
-        let accent_text = mix_pct(text, 65., wa);
-        let mut palette = Self {
+        let tint = |l: f32, c: f32, alpha: f32| mix_pct(wa.relative(l, c), alpha, TRANSPARENT);
+        let surface = mix(gray(0., 20.), Some(98.), wa, Some(5.));
+        let surface_2 = mix_pct(oklch(40., 0.006, 286.), 15., TRANSPARENT);
+        let surface_3 = mix_pct(oklch(48., 0.007, 286.), 20., TRANSPARENT);
+        let accent_text = mix_pct(text, 40., wa);
+        Self {
             mica,
             windows_accent: wa,
             neutral_bg,
-            bg,
-            chrome: mix_pct(neutral_bg, 96., wa),
             surface,
-            window_bg: bg,
+            window_bg: if mica {
+                mix(TRANSPARENT, Some(100.), wa, Some(1.))
+            } else {
+                wa.relative(24.5, 0.10)
+            },
             content_bg: surface,
-            // Floating menus and tooltips: the window's material one step
-            // lifted, with a trace of the accent hue.
-            select_menu_bg: wa.relative(25., 0.1),
-            hotkey_panel_bg: surface,
+            select_menu_bg: wa.relative(26., 0.1),
+            hotkey_panel_bg: mix_pct(oklch(17.5, 0.006, 286.), 99., wa),
             surface_2,
             surface_3,
             surface_hover: mix_pct(surface_2, 82., accent_text),
             surface_color: [
-                wa.relative(18.5, 0.18),
-                wa.relative(21.5, 0.26),
-                wa.relative(24.5, 0.34),
-                wa.relative(28., 0.42),
-                wa.relative(31.5, 0.5),
+                tint(34., 0.18, 10.),
+                tint(39., 0.24, 15.),
+                tint(44., 0.3, 20.),
+                tint(49., 0.36, 25.),
+                tint(54., 0.42, 30.),
             ],
-            border: mix_pct(oklch(20.39, 0.0055, 286.03), 85., wa),
-            border_strong: mix_pct(oklch(37.03, 0.0119, 285.81), 82., wa),
+            border: mix_pct(oklch(58., 0.012, 286.), 20., TRANSPARENT),
+            border_strong: mix_pct(oklch(70., 0.014, 286.), 40., TRANSPARENT),
             text,
-            muted: oklch(71.18, 0.0129, 286.07),
-            faint: oklch(44.19, 0.0146, 285.79),
+            muted: oklch(80.18, 0.0129, 286.07),
+            faint: oklch(70.19, 0.0146, 285.79),
             accent: wa,
             accent_text,
             accent_strong: mix_pct(wa, 90., if dark_ink { gray(100., 100.) } else { neutral_bg }),
-            accent_soft: mix(wa, None, bg, Some(78.)),
-            accent_soft_hover: mix(wa, None, bg, Some(72.)),
+            accent_soft: mix_pct(wa, 18., TRANSPARENT),
+            accent_soft_hover: mix_pct(wa, 24., TRANSPARENT),
             success: oklch(69.59, 0.1491, 162.48),
             danger,
             danger_hover: oklch(85., 0.09, 29.),
@@ -127,45 +120,31 @@ impl Palette {
             shadow_medium: gray(0., 20.),
             shadow_faint: gray(0., 5.),
             scrim: gray(0., 60.),
-            highlight_line: gray(100., 3.),
+            highlight_line: gray(100., 2.),
             on_accent: gray(if dark_ink { 0. } else { 100. }, 100.),
-        };
-        if mica {
-            palette.apply_mica();
         }
-        palette
     }
 
-    fn apply_mica(&mut self) {
-        let wa = self.windows_accent;
-        let tint = |l: f32, c: f32, alpha: f32| mix_pct(wa.relative(l, c), alpha, TRANSPARENT);
-        self.bg = mix(TRANSPARENT, Some(100.), wa, Some(1.));
-        self.chrome = mix_pct(self.neutral_bg, 28., TRANSPARENT);
-        self.surface = mix(gray(0., 20.), Some(98.), wa, Some(5.));
-        self.window_bg = self.bg;
-        self.content_bg = self.surface;
-        self.select_menu_bg = wa.relative(26., 0.1);
-        self.hotkey_panel_bg = mix_pct(oklch(17.5, 0.006, 286.), 99., wa);
-        self.surface_2 = mix_pct(oklch(40., 0.006, 286.), 15., TRANSPARENT);
-        self.surface_3 = mix_pct(oklch(48., 0.007, 286.), 20., TRANSPARENT);
-        self.surface_color = [
-            tint(34., 0.18, 10.),
-            tint(39., 0.24, 15.),
-            tint(44., 0.3, 20.),
-            tint(49., 0.36, 25.),
-            tint(54., 0.42, 30.),
-        ];
-        self.border = mix_pct(oklch(58., 0.012, 286.), 20., TRANSPARENT);
-        self.border_strong = mix_pct(oklch(70., 0.014, 286.), 40., TRANSPARENT);
-        self.muted = oklch(80.18, 0.0129, 286.07);
-        self.faint = oklch(70.19, 0.0146, 285.79);
-        self.accent_text = mix_pct(self.text, 40., wa);
-        self.surface_hover = mix_pct(self.surface_2, 82., self.accent_text);
-        self.accent_soft = mix_pct(wa, 18., TRANSPARENT);
-        self.accent_soft_hover = mix_pct(wa, 24., TRANSPARENT);
-        self.surface_danger = mix_pct(self.danger, 10., self.surface_2);
-        self.surface_danger_hover = mix_pct(self.danger, 18., self.surface_3);
-        self.highlight_line = gray(100., 2.);
+    /// Keep the accent strongest through the middle of the window. Both
+    /// stops are opaque so the fallback never depends on desktop composition.
+    pub fn window_fill(&self) -> gpui::Background {
+        if self.mica {
+            return self.window_bg.hsla().into();
+        }
+        gpui::linear_gradient(
+            168.,
+            gpui::linear_color_stop(self.windows_accent.relative(25., 0.025), 0.),
+            gpui::linear_color_stop(self.window_bg, 0.62),
+        )
+    }
+
+    pub fn bottom_fade(&self) -> gpui::Background {
+        let edge = self.windows_accent.relative(24., 0.018);
+        gpui::linear_gradient(
+            196.,
+            gpui::linear_color_stop(edge.with_alpha(0.), 0.52),
+            gpui::linear_color_stop(edge, 1.),
+        )
     }
 
     /// `color` laid over `base` at one of the shared [`Tint`] strengths. The one

@@ -50,26 +50,50 @@ fn snapshot_mute(config: &crate::Config) -> Option<bool> {
     crate::mic_mute_state(device.as_deref()).ok()
 }
 
+fn active_capture_devices(entries: &[crate::audio_devices::DeviceEntry]) -> Vec<crate::MicDevice> {
+    entries
+        .iter()
+        .filter(|entry| entry.state.is_active())
+        .map(|entry| crate::MicDevice {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            system_name: entry.system_name.clone(),
+            is_default: entry.is_default,
+        })
+        .collect()
+}
+
+fn active_render_devices(entries: &[crate::audio_devices::DeviceEntry]) -> Vec<crate::AudioDevice> {
+    entries
+        .iter()
+        .filter(|entry| entry.state.is_active())
+        .map(|entry| crate::AudioDevice {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            system_name: entry.system_name.clone(),
+            is_default: entry.is_default,
+        })
+        .collect()
+}
+
 impl SettingsSnapshot {
     fn load() -> Self {
         let config = crate::load_config().unwrap_or_default();
         let show_disabled = config.advanced.show_disabled_devices;
         let show_disconnected = config.advanced.show_disconnected_devices;
+        let all_input_devices =
+            crate::audio_devices::list_devices(true, show_disabled, show_disconnected)
+                .unwrap_or_default();
+        let all_output_devices =
+            crate::audio_devices::list_devices(false, show_disabled, show_disconnected)
+                .unwrap_or_default();
+        let devices = active_capture_devices(&all_input_devices);
+        let output_devices = active_render_devices(&all_output_devices);
         Self {
-            devices: crate::capture_devices().unwrap_or_default(),
-            output_devices: crate::render_devices().unwrap_or_default(),
-            all_input_devices: crate::audio_devices::list_devices(
-                true,
-                show_disabled,
-                show_disconnected,
-            )
-            .unwrap_or_default(),
-            all_output_devices: crate::audio_devices::list_devices(
-                false,
-                show_disabled,
-                show_disconnected,
-            )
-            .unwrap_or_default(),
+            devices,
+            output_devices,
+            all_input_devices,
+            all_output_devices,
             mic_using_apps: crate::current_mic_using_apps(),
             overlay_displays: crate::overlay_displays(),
             muted: snapshot_mute(&config),
@@ -101,8 +125,8 @@ pub(crate) struct SettingsApp {
     pub available_update: Option<crate::updater::UpdateInfo>,
     pub hotkey_modal_request: Option<HotkeyModalRequest>,
     pub pending_hotkey_modal_after_nav: Option<HotkeyModalRequest>,
-    /// Set when the close button starts the window's fade-out.
-    pub closing: Option<std::time::Instant>,
+    /// Set once a close has been initiated so repeated clicks are ignored.
+    pub closing: bool,
     /// Set when the welcome sequence hands over to the main screen.
     pub main_intro: Option<std::time::Instant>,
     config_error: Option<String>,
@@ -136,7 +160,7 @@ impl SettingsApp {
             available_update: None,
             hotkey_modal_request: None,
             pending_hotkey_modal_after_nav: None,
-            closing: None,
+            closing: false,
             main_intro: None,
             config_error: None,
             pending_config_save: None,
@@ -156,6 +180,20 @@ impl SettingsApp {
         }
         if crate::updater::is_prerelease_build() {
             app._tasks.push(check_for_stable_rollback(cx));
+        }
+        if startup_tab == SettingsTab::Overlay {
+            assets::register_overlay_fonts(cx.text_system());
+        } else {
+            let text_system = cx.text_system().clone();
+            let timer = cx.background_executor().timer(Duration::from_millis(50));
+            cx.background_executor()
+                .spawn(async move {
+                    // Wait past the first frame so `add_fonts`'s write lock never
+                    // contends with initial text shaping.
+                    timer.await;
+                    assets::register_overlay_fonts(&text_system);
+                })
+                .detach();
         }
         app.focus_handle.focus(window, cx);
         app
@@ -279,14 +317,14 @@ impl SettingsApp {
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         let show_disabled = self.snapshot.config.advanced.show_disabled_devices;
         let show_disconnected = self.snapshot.config.advanced.show_disconnected_devices;
-        let devices = crate::capture_devices().unwrap_or_default();
-        let output_devices = crate::render_devices().unwrap_or_default();
         let all_input_devices =
             crate::audio_devices::list_devices(true, show_disabled, show_disconnected)
                 .unwrap_or_default();
         let all_output_devices =
             crate::audio_devices::list_devices(false, show_disabled, show_disconnected)
                 .unwrap_or_default();
+        let devices = active_capture_devices(&all_input_devices);
+        let output_devices = active_render_devices(&all_output_devices);
         let changed = devices != self.snapshot.devices
             || output_devices != self.snapshot.output_devices
             || all_input_devices != self.snapshot.all_input_devices
@@ -308,22 +346,28 @@ impl SettingsApp {
         cx.notify();
     }
 
-    /// Starts the close fade (`.window.closing`, 120ms) and then quits.
-    pub fn close(&mut self, cx: &mut Context<Self>) {
-        if self.closing.is_some() {
+    /// Hides the window cleanly, flushes any pending config save, and quits.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
             return;
         }
-        self.closing = Some(std::time::Instant::now());
-        if self.snapshot.config.welcome_completed {
+        self.closing = true;
+        if self.snapshot.config.welcome_completed && self.snapshot.config.hotkeys_paused {
             self.update_config(cx, |config| config.hotkeys_paused = false);
-        } else if self.snapshot.config.welcome_hotkey_trial {
+        } else if !self.snapshot.config.welcome_completed
+            && self.snapshot.config.welcome_hotkey_trial
+        {
             // Closed on the last welcome screen: hotkeys go back off until it is finished.
             self.update_config(cx, |config| config.welcome_hotkey_trial = false);
         }
+        let hwnd = HasWindowHandle::window_handle(window)
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(raw) => Some(raw.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
             let pending = this
                 .update(cx, |app, _| app.config_save_task.take())
                 .ok()
@@ -331,10 +375,10 @@ impl SettingsApp {
             if let Some(task) = pending {
                 task.await;
             }
+            crate::close_settings_window(hwnd);
             let _ = cx.update(|cx| cx.quit());
         })
         .detach();
-        cx.notify();
     }
 }
 
@@ -350,14 +394,6 @@ impl Render for SettingsApp {
             self.palette = *cx.global::<Palette>();
         }
         let palette = self.palette;
-        let closing = self
-            .closing
-            .map(|started| (started.elapsed().as_secs_f32() / 0.12).min(1.))
-            .unwrap_or(0.);
-        if self.closing.is_some() && closing < 1. {
-            window.request_animation_frame();
-        }
-        let ease = anim::Easing::Ease.apply(closing);
 
         let body = if self.snapshot.config.welcome_completed {
             shell::render_main(self, window, cx).into_any_element()
@@ -388,15 +424,21 @@ impl Render for SettingsApp {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(palette.window_bg.hsla())
+            .bg(palette.window_fill())
             .text_color(palette.text.hsla())
             .font_family(theme::FONT_TEXT)
             .text_size(px(16.))
             // CSS `line-height: normal` for Plus Jakarta Sans (hhea metrics);
             // GPUI's default is the golden ratio, which inflates every row.
             .line_height(gpui::relative(1.26))
-            // `.window.closing { opacity: 0; transform: scale(.985) }`
-            .opacity(1. - ease)
+            .children((!palette.mica).then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(palette.bottom_fade())
+            }))
             .child(body)
             .child(shell::titlebar::render(self, window, cx))
             .children(self.config_error.as_ref().map(|error| {
@@ -426,9 +468,13 @@ fn spawn_background_check<T: Send + 'static>(
     apply: impl FnOnce(&mut SettingsApp, T) + 'static,
 ) -> gpui::Task<()> {
     let (sender, receiver) = flume::bounded(1);
-    live::runtime().spawn(async move {
-        let _ = sender.send(task.await);
-    });
+    cx.background_executor()
+        .spawn(async move {
+            live::runtime().spawn(async move {
+                let _ = sender.send(task.await);
+            });
+        })
+        .detach();
     cx.spawn(async move |this, cx| {
         let Ok(result) = receiver.recv_async().await else {
             return;
@@ -495,19 +541,34 @@ pub(crate) fn settings_should_start_update() -> bool {
 
 /// Runs the settings window until it closes. Blocks the calling thread.
 pub(crate) fn run() -> Result<()> {
+    // Load config + COM audio/display state in parallel with DirectWrite/DirectX init.
+    let snapshot_loader = std::thread::spawn(|| {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        // No hotkey editor is open yet, so a set pause flag is left over
+        // from a settings process that died mid-edit.
+        crate::ensure_v2_config_backup();
+        if let Err(err) = crate::clear_stale_hotkey_pause(true) {
+            eprintln!("failed to clear stale hotkey pause: {err:?}");
+        }
+        let snapshot = SettingsSnapshot::load();
+        if com_ok {
+            unsafe { CoUninitialize() };
+        }
+        snapshot
+    });
+
     let platform = Rc::new(gpui_windows::WindowsPlatform::new(false)?);
+    let mut snapshot_loader = Some(snapshot_loader);
     gpui::Application::with_platform(platform)
         .with_assets(assets::SettingsAssets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
-            assets::register_fonts(cx);
-            // No hotkey editor is open yet, so a set pause flag is left over
-            // from a settings process that died mid-edit.
-            crate::ensure_v2_config_backup();
-            if let Err(err) = crate::clear_stale_hotkey_pause(true) {
-                eprintln!("failed to clear stale hotkey pause: {err:?}");
-            }
-            let snapshot = SettingsSnapshot::load();
+            assets::register_ui_fonts(cx);
+            let snapshot = snapshot_loader
+                .take()
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_else(SettingsSnapshot::load);
             let mica = crate::effective_settings_mica_enabled(&snapshot.config);
             cx.set_global(Palette::load(mica));
             let window_size = size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT));
@@ -546,7 +607,7 @@ pub(crate) fn run() -> Result<()> {
                     let _ = handle.update(cx, |_, window, _| {
                         if let Ok(handle) = HasWindowHandle::window_handle(window) {
                             if let RawWindowHandle::Win32(raw) = handle.as_raw() {
-                                crate::install_settings_window_guard(raw.hwnd.get());
+                                crate::install_settings_window_guard(raw.hwnd.get(), mica);
                                 if let Some((x, y)) = preview_at {
                                     // A hidden window keeps the system default size.
                                     let scale = window.scale_factor();

@@ -67,13 +67,21 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task<()>; 3] {
-    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) {
-        if let raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw() {
-            crate::register_settings_audio_notifications(raw.hwnd.get());
-        }
-    }
+    let hwnd = raw_window_handle::HasWindowHandle::window_handle(window)
+        .ok()
+        .and_then(|handle| match handle.as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(raw) => Some(raw.hwnd.get()),
+            _ => None,
+        });
     let receiver = EVENTS.1.clone();
     let events = cx.spawn(async move |this, cx| {
+        if let Some(hwnd) = hwnd {
+            // Defer COM audio callback registration until after the first frame is presented.
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            crate::register_settings_audio_notifications(hwnd);
+        }
         while let Ok(first) = receiver.recv_async().await {
             // Coalesce a burst (e.g. several endpoint callbacks) into one refresh.
             let mut events = vec![first];

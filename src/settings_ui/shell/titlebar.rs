@@ -92,7 +92,7 @@ pub(crate) fn render(
                     .text_color(close_fg.hsla()),
                 close_pointer,
             )
-            .on_click(cx.listener(|app, _, _, cx| app.close(cx)))
+            .on_click(cx.listener(|app, _, window, cx| app.close(window, cx)))
             .child(
                 svg()
                     .path(icon("codicon_close"))

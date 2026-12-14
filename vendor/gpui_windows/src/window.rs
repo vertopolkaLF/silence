@@ -90,6 +90,9 @@ pub struct WindowsWindowState {
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
+    pub(crate) show_on_first_draw: Cell<Option<WINDOWPLACEMENT>>,
+    pub(crate) first_frame_presented: Cell<bool>,
+    pub(crate) destroyed: Cell<bool>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
 }
@@ -189,6 +192,9 @@ impl WindowsWindowState {
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
+            show_on_first_draw: Cell::new(None),
+            first_frame_presented: Cell::new(false),
+            destroyed: Cell::new(false),
             hwnd,
             invalidate_devices,
             frame_demand,
@@ -587,7 +593,32 @@ impl WindowsWindow {
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
-            unsafe { SetWindowPlacement(hwnd, &placement)? };
+            // Size and position the window while still hidden so DirectX allocates
+            // the swapchain at the final size and GPUI renders the first frame
+            // off-screen. Showing it only after the first Present() lets DWM play
+            // the native Windows open animation with all content already painted.
+            let rect = placement.rcNormalPosition;
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
+            this.state.show_on_first_draw.set(Some(placement));
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_GPUI_FORCE_UPDATE_WINDOW,
+                    WPARAM(validation_number),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
@@ -618,23 +649,20 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
         self.0.dialog_owner.close();
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
         // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
         // resulting visibility report has nothing to notify.
         self.0.state.callbacks.visibility_change.take();
-        // clone this `Rc` to prevent early release of the pointer
-        let this = self.0.clone();
-        self.0
-            .executor
-            .spawn(async move {
-                this.dialog_owner.when_idle().await;
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
-                }
-            })
-            .detach();
+        let handle = self.0.hwnd;
+        if self.0.state.destroyed.get() || !unsafe { IsWindow(Some(handle)).as_bool() } {
+            return;
+        }
+        // Destroy synchronously while the window is still visible and its
+        // DirectComposition surface is intact so DWM plays the native close
+        // animation instead of snapping/flashing.
+        unsafe {
+            RevokeDragDrop(handle).log_err();
+            DestroyWindow(handle).log_err();
+        }
     }
 }
 
@@ -1042,11 +1070,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
+        if self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .is_some()
+        {
+            self.state.first_frame_presented.set(true);
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]

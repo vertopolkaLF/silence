@@ -71,14 +71,26 @@ pub(crate) fn show_settings_preview_window(hwnd: isize, x: i32, y: i32, width: i
     });
 }
 
-pub(crate) fn install_settings_window_guard(hwnd: isize) {
+/// Destroys the settings window while its DirectComposition visual is still
+/// alive so Windows DWM plays the native close animation without flashing.
+pub(crate) fn close_settings_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+    let hwnd = HWND(hwnd as *mut c_void);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+pub(crate) fn install_settings_window_guard(hwnd: isize, mica_enabled: bool) {
     if hwnd == 0 || SETTINGS_ORIGINAL_WNDPROC.load(Ordering::Relaxed) != 0 {
         return;
     }
 
-    let mica_enabled = load_config()
-        .map(|config| effective_settings_mica_enabled(&config))
-        .unwrap_or_default();
     SETTINGS_MICA_ENABLED.store(mica_enabled, Ordering::Relaxed);
     apply_settings_backdrop(HWND(hwnd as *mut c_void), mica_enabled);
 
