@@ -137,8 +137,12 @@ fn panel(
             );
             let (marker_top, marker_height) = if index == 0 {
                 (10., 20.)
-            } else if matches!(tab, SettingsTab::Sounds | SettingsTab::VolumeWheel) {
+            } else if matches!(tab, SettingsTab::Sounds | SettingsTab::VolumeWheel)
+                || (tab == SettingsTab::MicMuting && index != 1)
+            {
                 (29., 18.)
+            } else if tab == SettingsTab::MicMuting {
+                (37., 18.)
             } else {
                 (38., 20.)
             };

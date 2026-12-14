@@ -7,6 +7,7 @@ use crate::settings_ui::{
     HotkeyModalRequest, SettingsApp,
     controls::{self, ButtonKind, SelectOptions},
     shell::nav::SettingsTab,
+    style,
 };
 use gpui::{prelude::*, *};
 
@@ -68,10 +69,14 @@ pub(crate) fn muting(
         },
     );
     form::block()
-        .child(form::page_title(
-            "Microphone",
-            Some(sound_link("mic-sounds", "sounds-overview", window, cx).into_any_element()),
-        ))
+        .child(
+            form::page_title(
+                "Microphone",
+                Some(sound_link("mic-sounds", "sounds-overview", window, cx).into_any_element()),
+            )
+            .mb(px(style::TITLE_GAP - form::TILE_GAP)),
+        )
+        .child(form::section_heading("Muting", cx))
         .child(
             form::card(cx)
                 .row(indicator)
@@ -128,10 +133,16 @@ pub(crate) fn render(
     vec![
         form::block()
             .pt(px(form::SECTION_GAP))
-            .child(form::page_title(
-                "Hold to mute",
-                Some(configure.into_any_element()),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .px(px(form::ROW_PAD))
+                    .child(style::group("Hold to mute", cx))
+                    .child(configure),
+            )
             .child(options.row(form::setting_row(
                 "Mute and unmute sounds",
                 None,

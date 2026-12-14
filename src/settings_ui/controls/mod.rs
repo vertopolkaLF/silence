@@ -37,8 +37,16 @@ pub(crate) fn row_highlight(p: Palette, hover: f32, press: f32) -> impl IntoElem
         |_, _, _| (),
         move |bounds, _, window, _| {
             let card = window.content_mask().bounds;
-            let top = if bounds.top() == card.top() { px(14.) } else { px(0.) };
-            let bottom = if bounds.bottom() == card.bottom() { px(14.) } else { px(0.) };
+            let top = if (bounds.top().as_f32() - card.top().as_f32()).abs() <= 1. {
+                px(14.)
+            } else {
+                px(0.)
+            };
+            let bottom = if (bounds.bottom().as_f32() - card.bottom().as_f32()).abs() <= 1. {
+                px(14.)
+            } else {
+                px(0.)
+            };
             window.paint_quad(gpui::fill(bounds, color).corner_radii(gpui::Corners {
                 top_left: top,
                 top_right: top,

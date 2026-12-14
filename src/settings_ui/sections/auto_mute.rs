@@ -390,12 +390,9 @@ pub(crate) fn render(
         cx,
     );
     vec![
-        div()
-            .flex()
-            .flex_col()
-            .max_w(px(720.))
+        form::block()
             .pt(px(form::SECTION_GAP))
-            .child(form::page_title("Auto mute", None))
+            .child(form::section_heading("Auto mute", cx))
             .child(
                 form::card(cx)
                     .row(form::setting_row(
