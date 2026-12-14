@@ -31,7 +31,7 @@ pub(crate) const WINDOW_WIDTH: f32 = 880.;
 pub(crate) const WINDOW_HEIGHT: f32 = 720.;
 /// Smallest logical size the settings window can be resized to.
 pub(crate) const WINDOW_MIN_WIDTH: f32 = 760.;
-pub(crate) const WINDOW_MIN_HEIGHT: f32 = 590.;
+pub(crate) const WINDOW_MIN_HEIGHT: f32 = 656.;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SettingsSnapshot {

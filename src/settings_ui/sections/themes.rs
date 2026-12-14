@@ -351,6 +351,17 @@ pub(crate) fn display_preview(
                 ),
         );
     let open = app.sections.themes.gallery == Some(target);
+    // Keep both reveals at the same level so the row never animates the
+    // editor's already animated height a second time.
+    let (colors_row, editor) = color_controls(
+        app,
+        target,
+        theme,
+        seeds.unwrap_or_default(),
+        editing,
+        window,
+        cx,
+    );
     form::block().child(stage).child(
         form::card(cx)
             .row(
@@ -367,18 +378,11 @@ pub(crate) fn display_preview(
                     "mic-colors"
                 },
                 seeds.is_some(),
-                color_controls(
-                    app,
-                    target,
-                    theme,
-                    seeds.unwrap_or_default(),
-                    editing,
-                    window,
-                    cx,
-                ),
+                colors_row,
                 window,
                 cx,
-            ),
+            )
+            .details(editor),
     )
 }
 
@@ -416,7 +420,7 @@ fn color_controls(
     editing: Option<bool>,
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
-) -> Div {
+) -> (Div, Div) {
     use controls::ButtonKind;
     let config = &app.snapshot.config;
     let saved = match target {
@@ -481,7 +485,7 @@ fn color_controls(
         cx,
         move |app, _, _, cx| set_color(app, target, muted, None, cx),
     );
-    let mut palette = div().flex().items_center().gap(px(2.)).pt(px(12.));
+    let mut palette = div().flex().items_center().gap(px(2.));
     let samples = [
         0xff5268, 0xff934d, 0xffd45c, 0xb0ed60, 0x49d69e, 0x19def5, 0x598aff, 0xa87aff, 0xff61c1,
         0xffffff,
@@ -571,17 +575,19 @@ fn color_controls(
         };
         editor = editor.child(picker::render(target, muted, hsv, window, cx));
     }
-    form::row_box().child(row).child(form::collapse(
+    let details = form::collapse_with_transition(
         if target == Target::Volume {
             "osd-color-editor"
         } else {
             "mic-color-editor"
         },
         editing.is_some(),
-        editor,
+        editor.px(px(form::ROW_PAD)).pb(px(14.)),
+        anim::Transition::new(120, anim::Easing::EaseOut),
         window,
         cx,
-    ))
+    );
+    (form::row_box().child(row), details)
 }
 
 /// Still frame of `theme`, shrunk further when it would not fit the stage.

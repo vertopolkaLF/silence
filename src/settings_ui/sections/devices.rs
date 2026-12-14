@@ -1787,7 +1787,7 @@ fn ctx_item(
         window,
         cx,
         (el_id.clone(), "hover"),
-        state.hovered as u8 as f32,
+        state.highlighted() as u8 as f32,
         Transition::new(80, Easing::Ease),
     );
     let press = anim::tween(

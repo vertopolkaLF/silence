@@ -429,7 +429,8 @@ pub(crate) fn select(
             _ => {}
         },
     );
-    let (pointer, hover, _) = hover_tween(id.clone(), window, cx);
+    let (pointer, hover, press) = hover_tween(id.clone(), window, cx);
+    let press = if options.disabled { 0. } else { press };
     let row = options.row_label.is_some();
     let mut trigger = div()
         .id((ElementId::from(id.clone()), "trigger"))
@@ -447,18 +448,19 @@ pub(crate) fn select(
                     .pl(px(18.))
                     .pr(px(16.))
                     .rounded(px(14.))
-                    .when(!options.disabled && hover > 0., |el| {
-                        el.child(super::row_hover(p, hover))
+                    .when(!options.disabled && (hover > 0. || press > 0.), |el| {
+                        el.child(super::row_highlight(p, hover, press))
                     })
             } else {
                 let lit = if options.disabled { 0. } else { hover.max(visibility) };
-                this.py(px(10.))
+                this.top(px(1. * press))
+                    .py(px(10.))
                     .border_1()
                     .border_color(TRANSPARENT.hsla())
                     .pl(px(14.))
                     .pr(px(12.))
                     .rounded(px(12.))
-                    .bg(lerp(p.surface_2, p.surface_3, lit).hsla())
+                    .bg(lerp(lerp(p.surface_2, p.surface_3, lit), p.surface_2, press * 0.5).hsla())
             }
         })
         .text_color(p.text.hsla())
@@ -963,7 +965,7 @@ fn menu(
             };
         let selected = option.value == *value;
         let key = ElementId::from((ElementId::from(id.clone()), option.value.clone()));
-        let (pointer, hover, _) = hover_tween(key.clone(), window, cx);
+        let (pointer, hover, press) = hover_tween(key.clone(), window, cx);
         let highlight = anim::tween(
             window,
             cx,
@@ -971,11 +973,16 @@ fn menu(
             (index == highlighted) as u8 as f32,
             anim::UI,
         )
-        .max(hover);
+        .max(hover)
+        .max(press);
         // The chosen option is marked by accent ink (icon, label, check), never
         // a filled row; pointing at any option gives it a neutral wash. Row
         // popovers keep icons quiet until their option is chosen.
-        let bg = lerp(TRANSPARENT, highlight_bg, highlight);
+        let bg = lerp(
+            lerp(TRANSPARENT, highlight_bg, highlight),
+            p.surface_color[3],
+            press * 0.45,
+        );
         let lit = highlight.max(selected as u8 as f32);
         let icon_color = if selected || !row {
             p.accent_text
@@ -994,6 +1001,8 @@ fn menu(
         let mut row = track_pointer(
             div()
                 .id(key.clone())
+                .relative()
+                .top(px(1. * press))
                 .flex_shrink_0()
                 .mx(px(inset))
                 .min_h(px(row_height))
@@ -1002,7 +1011,7 @@ fn menu(
                 .gap(px(8.))
                 .rounded(px(if row { 9. } else { 10. }))
                 .bg(bg.hsla())
-                .text_color(lerp(p.muted, p.text, lit).hsla())
+                .text_color(lerp(p.muted, p.text, lit).opacity(1. - 0.1 * press).hsla())
                 .child(
                     div()
                         .id((key.clone(), "choose"))
@@ -1083,18 +1092,25 @@ fn menu(
         if let Some(name) = option.end_icon {
             if let Some(action) = options.on_option_action.clone() {
                 let action_value = option.value.clone();
-                let (pointer, hover, _) = hover_tween((key.clone(), "action"), window, cx);
+                let (pointer, hover, action_press) = hover_tween((key.clone(), "action"), window, cx);
                 row = row.child(
                     track_pointer(
                         div()
                             .id((key, "action"))
+                            .relative()
+                            .top(px(1. * action_press))
                             .size(px(28.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(8.))
-                            .bg(lerp(TRANSPARENT, p.surface_color[1], hover).hsla())
+                            .bg(lerp(
+                                lerp(TRANSPARENT, p.surface_color[1], hover),
+                                p.surface_color[2],
+                                action_press * 0.7,
+                            )
+                            .hsla())
                             .child(
                                 svg()
                                     .path(icon(&name))

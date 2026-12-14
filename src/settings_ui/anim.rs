@@ -188,6 +188,13 @@ pub(crate) struct Pointer {
     pub pressed: bool,
 }
 
+impl Pointer {
+    pub fn highlighted(self) -> bool {
+        // GPUI reports hover loss on mouse movement during a pending click.
+        self.hovered || self.pressed
+    }
+}
+
 pub(crate) fn pointer(
     window: &mut Window,
     cx: &mut App,
@@ -200,9 +207,6 @@ pub(crate) fn set_hovered(state: &Entity<Pointer>, hovered: bool, cx: &mut App) 
     state.update(cx, |pointer, cx| {
         if pointer.hovered != hovered {
             pointer.hovered = hovered;
-            if !hovered {
-                pointer.pressed = false;
-            }
             cx.notify();
         }
     });

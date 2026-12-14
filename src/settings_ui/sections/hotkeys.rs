@@ -1878,7 +1878,7 @@ fn action_picker(
         .gap(px(18.))
         .pt(px(32.))
         .rounded(px(16.))
-        .bg(p.hotkey_panel_bg.hsla())
+        .bg(p.neutral_bg.relative(20., 1.).hsla())
         .shadow(vec![BoxShadow {
             color: p.shadow_medium.hsla(),
             offset: point(px(0.), px(12.)),
@@ -1959,8 +1959,12 @@ pub(crate) fn modal_host(
         "hotkey-source",
         if gamepad { "Gamepad" } else { "Keyboard" },
         vec![
-            SegmentedToggleOption::new("Keyboard", "Keyboard").icon("keyboard-bold"),
-            SegmentedToggleOption::new("Gamepad", "Gamepad").icon("gamepad-bold"),
+            SegmentedToggleOption::new("Keyboard", "Keyboard")
+                .icon("keyboard-bold")
+                .accent_selected(),
+            SegmentedToggleOption::new("Gamepad", "Gamepad")
+                .icon("gamepad-bold")
+                .accent_selected(),
         ],
         window,
         cx,
@@ -2004,7 +2008,7 @@ pub(crate) fn modal_host(
                             svg()
                                 .path(icon(&name))
                                 .size(px(18.))
-                                .text_color(p.muted.hsla()),
+                                .text_color(p.accent_text.hsla()),
                         )
                     })
                     .child(
@@ -2033,7 +2037,7 @@ pub(crate) fn modal_host(
         .flex_col()
         .gap(px(14.))
         .px(px(PANEL_PADDING_X))
-        .pb(px(32.));
+        .pb(px(4.));
     let mut fields = super::form::group().child(
         div()
             .flex()
@@ -2165,10 +2169,11 @@ pub(crate) fn modal_host(
     body = body.child(source).child(shortcut);
     let mut actions = div()
         .flex()
+        .flex_shrink_0()
         .justify_end()
         .gap(px(14.))
-        .pt(px(10.))
-        .pb(px(2.));
+        .px(px(PANEL_PADDING_X))
+        .pb(px(32.));
     if editing {
         actions = actions
             .child(controls::button(
@@ -2206,7 +2211,6 @@ pub(crate) fn modal_host(
             },
         ));
     }
-    body = body.child(actions);
     let close_button = controls::button(
         "hotkey-close",
         ButtonKind::Icon,
@@ -2233,7 +2237,7 @@ pub(crate) fn modal_host(
         .gap(px(24.))
         .pt(px(32.))
         .rounded(px(16.))
-        .bg(p.hotkey_panel_bg.hsla())
+        .bg(p.neutral_bg.relative(20., 1.).hsla())
         .opacity(panel_t)
         .shadow(vec![BoxShadow {
             color: p.shadow_medium.hsla(),
@@ -2277,7 +2281,8 @@ pub(crate) fn modal_host(
                 .w_full()
                 .overflow_y_scroll()
                 .child(body),
-        );
+        )
+        .child(actions);
     let viewport = window.viewport_size();
     let mut overlay = div()
         .id("hotkey-panel-backdrop")
@@ -2415,7 +2420,7 @@ fn record_panes(
         };
         track = track.child(div().relative().left(px(offset)).w(px(pane_width)).flex_shrink_0().opacity(opacity).flex().flex_col().gap(px(6.))
             .child(div().flex().gap(px(10.)).items_center().child(div().flex_1().min_w_0().child(display)).child(record))
-            .child(div().text_size(px(12.)).line_height(relative(1.3)).text_color(app.palette.faint.hsla())
+            .child(div().text_size(px(12.)).line_height(relative(1.3)).text_color(app.palette.muted.hsla())
                 .child(if gamepad { "Hold one control to bind it, or press a second while the first is still held" } else { "Hold to bind only modifier keys" })));
     }
     div().h(px(height)).w_full().overflow_hidden().child(track)

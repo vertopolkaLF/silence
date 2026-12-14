@@ -29,10 +29,10 @@ use gpui::{
     SharedString, Stateful, Styled, Transformation, Window, div, point, prelude::*, px, size, svg,
 };
 
-/// Match device rows. The card's clip gives us the outer edges even when
-/// rows are nested inside animated, collapsible sections.
-pub(crate) fn row_hover(p: Palette, hover: f32) -> impl IntoElement {
-    let color = lerp(TRANSPARENT, p.tint(p.text, Tint::Faint, TRANSPARENT), hover).hsla();
+/// Card-row hover + press surface wash, clipped cleanly to rounded card corners.
+pub(crate) fn row_highlight(p: Palette, hover: f32, press: f32) -> impl IntoElement {
+    let hover_color = lerp(TRANSPARENT, p.tint(p.text, Tint::Faint, TRANSPARENT), hover);
+    let color = lerp(hover_color, p.tint(p.text, Tint::Hint, TRANSPARENT), press).hsla();
     gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -155,10 +155,16 @@ pub(crate) fn hover_tween(
         window,
         cx,
         (id.clone(), "hover"),
-        state.hovered as u8 as f32,
+        state.highlighted() as u8 as f32,
         UI,
     );
-    let press = anim::tween(window, cx, (id, "press"), state.pressed as u8 as f32, UI);
+    let press = anim::tween(
+        window,
+        cx,
+        (id, "press"),
+        state.pressed as u8 as f32,
+        anim::Transition::new(90, anim::Easing::EaseOut),
+    );
     (pointer, hover, press)
 }
 
@@ -169,6 +175,7 @@ pub(crate) fn track_pointer(
 ) -> Stateful<Div> {
     let down = pointer.clone();
     let up = pointer.clone();
+    let outside = pointer.clone();
     element
         .on_hover(move |hovered, _, cx| anim::set_hovered(&pointer, *hovered, cx))
         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
@@ -176,6 +183,11 @@ pub(crate) fn track_pointer(
         })
         .on_mouse_up(gpui::MouseButton::Left, move |_, _, cx| {
             anim::set_pressed(&up, false, cx)
+        })
+        .on_mouse_up_out(gpui::MouseButton::Left, move |_, _, cx| {
+            if outside.read(cx).pressed {
+                anim::set_pressed(&outside, false, cx);
+            }
         })
 }
 
@@ -410,38 +422,58 @@ pub(crate) fn button(
 ) -> Stateful<Div> {
     let id: ElementId = id.into();
     let palette = palette(cx);
-    let (pointer, hover, _) = hover_tween(id.clone(), window, cx);
+    let (pointer, hover, press) = hover_tween(id.clone(), window, cx);
     let hover = if disabled { 0. } else { hover };
+    let press = if disabled { 0. } else { press };
     let (bg, fg, weight, shadow) = match kind {
         ButtonKind::Primary if disabled => (palette.surface_3, palette.faint, 600., None),
         ButtonKind::Primary => (
-            lerp(palette.accent, palette.accent_strong, hover),
+            lerp(
+                lerp(palette.accent, palette.accent_strong, hover),
+                palette.accent,
+                press * 0.75,
+            ),
             palette.on_accent,
             600.,
-            Some(2.),
+            Some(2. * (1. - 0.5 * press)),
         ),
         ButtonKind::Secondary => (
-            lerp(palette.surface_2, palette.surface_hover, hover),
+            lerp(
+                lerp(palette.surface_2, palette.surface_hover, hover),
+                palette.surface_2,
+                press * 0.65,
+            ),
             palette.text,
             500.,
-            Some(1.),
+            Some(1. * (1. - 0.5 * press)),
         ),
         ButtonKind::Tonal => (
-            lerp(palette.surface_3, palette.surface_hover, hover),
+            lerp(
+                lerp(palette.surface_3, palette.surface_hover, hover),
+                palette.surface_2,
+                press * 0.65,
+            ),
             palette.text,
             500.,
-            Some(1.),
+            Some(1. * (1. - 0.5 * press)),
         ),
         ButtonKind::Icon => (
-            lerp(palette.surface_2, palette.surface_hover, hover),
+            lerp(
+                lerp(palette.surface_2, palette.surface_hover, hover),
+                palette.surface_2,
+                press * 0.65,
+            ),
             palette.muted,
             500.,
-            Some(1.),
+            Some(1. * (1. - 0.5 * press)),
         ),
     };
     let icon_size = if kind == ButtonKind::Icon { 18. } else { 17. };
+    let squish = 1. - 0.08 * press;
     let element = div()
         .id(id)
+        .relative()
+        .top(px(1. * press))
         .h(px(38.))
         .flex()
         .items_center()
@@ -450,7 +482,7 @@ pub(crate) fn button(
         .flex_shrink_0()
         .rounded(px(8.))
         .bg(bg.hsla())
-        .text_color(fg.hsla())
+        .text_color(fg.opacity(1. - 0.1 * press).hsla())
         .text_size(px(14.))
         .font_weight(FontWeight(weight))
         .when(kind == ButtonKind::Icon, |this| this.w(px(38.)))
@@ -470,7 +502,8 @@ pub(crate) fn button(
                 svg()
                     .path(icon(name))
                     .size(px(icon_size))
-                    .text_color(fg.hsla()),
+                    .with_transformation(Transformation::scale(size(squish, squish)))
+                    .text_color(fg.opacity(1. - 0.1 * press).hsla()),
             )
         })
         .when_some(label, |this, label| this.child(label));

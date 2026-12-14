@@ -82,6 +82,12 @@ impl Card {
         self
     }
 
+    /// Attach independently animated details without another row separator.
+    pub(crate) fn details(mut self, child: Div) -> Self {
+        self.body = self.body.child(child);
+        self
+    }
+
     /// A row that slides open under the rows above it. Its rule is part of
     /// the animated height, so a closed row leaves nothing behind. It cannot
     /// be the first row of a card.
@@ -198,15 +204,17 @@ pub(crate) fn setting_row_with(
         None => row.child(text).child(control),
         Some((id, flip)) => {
             let row_id = ElementId::from((id, SharedString::from("row")));
-            let (pointer, hover, _) = controls::hover_tween(row_id.clone(), window, cx);
+            let (pointer, hover, press) = controls::hover_tween(row_id.clone(), window, cx);
             let p = style::palette(cx);
             div().flex_shrink_0().child(controls::track_pointer(
                 row.id(row_id)
                     .tab_index(0)
                     .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
                     .relative()
-                    .when(hover > 0., |el| el.child(controls::row_hover(p, hover)))
-                    .child(text)
+                    .when(hover > 0. || press > 0., |el| {
+                        el.child(controls::row_highlight(p, hover, press))
+                    })
+                    .child(text.opacity(1. - 0.08 * press))
                     .child(control)
                     .on_click(move |_, window, cx| flip(window, cx)),
                 pointer,
@@ -242,12 +250,14 @@ pub(crate) fn master_switch(
 ) -> Stateful<Div> {
     let p = style::palette(cx);
     let strip_id = ElementId::from((ElementId::from(id), SharedString::from("strip")));
-    let (pointer, hover, _) = controls::hover_tween(strip_id.clone(), window, cx);
+    let (pointer, hover, press) = controls::hover_tween(strip_id.clone(), window, cx);
     let t = anim::tween(window, cx, (ElementId::from(id), "master"), on as u8 as f32, anim::UI);
     let (_, pill, flip) = toggle.into_parts();
     controls::track_pointer(
         div()
             .id(strip_id)
+            .relative()
+            .top(px(1. * press))
             .tab_index(0)
             .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
             .on_click(move |_, window, cx| flip(window, cx))
@@ -260,7 +270,8 @@ pub(crate) fn master_switch(
             .rounded(px(14.))
             // The strip stays card-colored: the accent disc and "On" carry the
             // state, so an enabled page is not one big orange block.
-            .bg(lerp(p.surface_2, p.surface_hover, hover).hsla())
+            .bg(lerp(lerp(p.surface_2, p.surface_hover, hover), p.surface_2, press * 0.7).hsla())
+            .opacity(1. - 0.06 * press)
             .child(
                 div()
                     .size(px(34.))
@@ -409,6 +420,17 @@ pub(crate) fn collapse(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Div {
+    collapse_with_transition(id, open, content, anim::UI, window, cx)
+}
+
+pub(crate) fn collapse_with_transition(
+    id: &'static str,
+    open: bool,
+    content: Div,
+    transition: anim::Transition,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
     let measured = window.use_keyed_state((ElementId::from(id), "measure"), cx, |_, _| 0f32);
     let height = *measured.read(cx);
     let inner = div()
@@ -436,14 +458,14 @@ pub(crate) fn collapse(
         cx,
         (ElementId::from(id), "reveal"),
         open as u8 as f32,
-        anim::UI,
+        transition,
     );
     let animated_height = anim::tween(
         window,
         cx,
         (ElementId::from(id), "height"),
         if open { height } else { 0. },
-        anim::UI,
+        transition,
     );
     if !open && animated_height <= 0.01 {
         // Do not leave invisible descendants in the tab order.
@@ -471,7 +493,7 @@ pub(crate) fn choice_card(
     on_select: impl Fn(&mut SettingsApp, &mut Context<SettingsApp>) + 'static,
 ) -> Stateful<Div> {
     let p = style::palette(cx);
-    let (pointer, hover, _) = controls::hover_tween(id.clone(), window, cx);
+    let (pointer, hover, press) = controls::hover_tween(id.clone(), window, cx);
     let active = anim::tween(
         window,
         cx,
@@ -494,6 +516,7 @@ pub(crate) fn choice_card(
             .tab_index(0)
             .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
             .relative()
+            .top(px(1. * press))
             .flex_1()
             .min_w_0()
             .h(px(78.))
@@ -507,16 +530,21 @@ pub(crate) fn choice_card(
             // One step above the card these sit on. No outline: the chosen
             // tile takes a warm tint and lifts off the card.
             .bg(lerp(
-                lerp(p.surface_3, p.surface_hover, hover),
                 lerp(
-                    p.tint(p.accent, Tint::Selected, p.surface_3),
-                    p.tint(p.accent, Tint::SelectedHover, p.surface_3),
-                    hover,
+                    lerp(p.surface_3, p.surface_hover, hover),
+                    lerp(
+                        p.tint(p.accent, Tint::Selected, p.surface_3),
+                        p.tint(p.accent, Tint::SelectedHover, p.surface_3),
+                        hover,
+                    ),
+                    active,
                 ),
-                active,
+                p.surface_2,
+                press * 0.45,
             )
             .hsla())
-            .shadow(selected_lift(active, p))
+            .opacity(1. - 0.08 * press)
+            .shadow(selected_lift(active * (1. - 0.5 * press), p))
             .child(
                 div()
                     .max_w_full()
@@ -583,7 +611,7 @@ fn icon_tile(
     on_click: impl Fn(&mut SettingsApp, &mut Context<SettingsApp>) + 'static,
 ) -> Stateful<Div> {
     let p = style::palette(cx);
-    let (pointer, hover, _) = controls::hover_tween(id.clone(), window, cx);
+    let (pointer, hover, press) = controls::hover_tween(id.clone(), window, cx);
     let active = anim::tween(
         window,
         cx,
@@ -602,6 +630,8 @@ fn icon_tile(
     controls::track_pointer(
         div()
             .id(id)
+            .relative()
+            .top(px(1. * press))
             .track_focus(&focus)
             .tab_index(0)
             .focus_visible(move |style| controls::focus_outline(style, p.focus.hsla()))
@@ -614,16 +644,21 @@ fn icon_tile(
             // One step above the card these sit on. No outline: the chosen
             // tile takes a warm tint and lifts off the card.
             .bg(lerp(
-                lerp(p.surface_3, p.surface_hover, hover),
                 lerp(
-                    p.tint(p.accent, Tint::Selected, p.surface_3),
-                    p.tint(p.accent, Tint::SelectedHover, p.surface_3),
-                    hover,
+                    lerp(p.surface_3, p.surface_hover, hover),
+                    lerp(
+                        p.tint(p.accent, Tint::Selected, p.surface_3),
+                        p.tint(p.accent, Tint::SelectedHover, p.surface_3),
+                        hover,
+                    ),
+                    active,
                 ),
-                active,
+                p.surface_2,
+                press * 0.45,
             )
             .hsla())
-            .shadow(selected_lift(active, p))
+            .opacity(1. - 0.08 * press)
+            .shadow(selected_lift(active * (1. - 0.5 * press), p))
             .child(preview),
         pointer,
     )

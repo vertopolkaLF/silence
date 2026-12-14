@@ -14,6 +14,7 @@ pub(crate) struct SegmentedToggleOption {
     pub label: SharedString,
     /// Asset name without `icons/` or `.svg`, e.g. `keyboard-linear`.
     pub icon: Option<SharedString>,
+    accent_selected: bool,
 }
 
 impl SegmentedToggleOption {
@@ -22,10 +23,15 @@ impl SegmentedToggleOption {
             value: value.into(),
             label: label.into(),
             icon: None,
+            accent_selected: false,
         }
     }
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+    pub fn accent_selected(mut self) -> Self {
+        self.accent_selected = true;
         self
     }
 }
@@ -60,7 +66,7 @@ pub(crate) fn segmented_toggle(
                 (value == option.value) as u8 as f32,
                 anim::UI,
             );
-            let (pointer, hover, _) = hover_tween(key.clone(), window, cx);
+            let (pointer, hover, press) = hover_tween(key.clone(), window, cx);
             let callback = callback.clone();
             let focus = window
                 .use_keyed_state((key.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true))
@@ -68,9 +74,19 @@ pub(crate) fn segmented_toggle(
                 .clone();
             let key_callback = callback.clone();
             let key_value = option.value.clone();
+            let (selected_bg, selected_fg) = if option.accent_selected {
+                (p.accent, p.on_accent)
+            } else {
+                (p.surface_color[3], p.text)
+            };
+            let fg = lerp(lerp(p.muted, p.text, hover), selected_fg, active)
+                .opacity(1. - 0.12 * press);
+            let squish = 1. - 0.08 * press;
             track_pointer(
                 div()
                     .id(key)
+                    .relative()
+                    .top(px(1. * press))
                     .track_focus(&focus)
                     .focus_visible(move |style| super::focus_outline(style, p.focus.hsla()))
                     .flex_1()
@@ -84,14 +100,22 @@ pub(crate) fn segmented_toggle(
                     .text_size(px(13.))
                     .font_weight(FontWeight(650.))
                     .bg(lerp(
-                        lerp(TRANSPARENT, p.surface_hover, hover),
-                        p.surface_color[3],
-                        active,
+                        lerp(
+                            lerp(TRANSPARENT, p.surface_hover, hover),
+                            selected_bg,
+                            active,
+                        ),
+                        if option.accent_selected {
+                            lerp(p.surface_2, p.accent_strong, active)
+                        } else {
+                            p.surface_2
+                        },
+                        press * 0.5,
                     )
                     .hsla())
-                    .text_color(lerp(lerp(p.muted, p.text, hover), p.text, active).hsla())
+                    .text_color(fg.hsla())
                     .shadow(vec![BoxShadow {
-                        color: p.shadow_soft.opacity(active).hsla(),
+                        color: p.shadow_soft.opacity(active * (1. - 0.5 * press)).hsla(),
                         offset: point(px(0.), px(1.)),
                         blur_radius: px(2.),
                         spread_radius: px(0.),
@@ -103,9 +127,8 @@ pub(crate) fn segmented_toggle(
                                 .path(icon(&name))
                                 .size(px(16.))
                                 .flex_shrink_0()
-                                .text_color(
-                                    lerp(lerp(p.muted, p.text, hover), p.text, active).hsla(),
-                                ),
+                                .with_transformation(Transformation::scale(size(squish, squish)))
+                                .text_color(fg.hsla()),
                         )
                     })
                     .child(option.label),
