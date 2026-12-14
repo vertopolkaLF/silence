@@ -205,7 +205,6 @@ fn run_surface(
                             view.detail_epoch = resumed.detail_epoch;
                         }
                         view.accept(initial.clone());
-                        view.loaded_fonts.clear();
                         view.recycle_requested = false;
                         view.needs_measure = true;
                         view
@@ -349,7 +348,7 @@ struct ResumeState {
 
 struct OverlayView {
     checkpoint: Arc<Mutex<Option<ResumeState>>>,
-    loaded_fonts: Vec<SharedString>,
+    loaded_fonts: fonts::Loaded,
     recycle_requested: bool,
     surface_ready: bool,
     state: Snapshot,
@@ -380,7 +379,7 @@ impl OverlayView {
     fn new(state: Snapshot, window: &Window, checkpoint: Arc<Mutex<Option<ResumeState>>>) -> Self {
         Self {
             checkpoint,
-            loaded_fonts: Vec::new(),
+            loaded_fonts: Default::default(),
             recycle_requested: false,
             surface_ready: false,
             layers: vec![ContentLayer {
@@ -493,8 +492,8 @@ fn content_row(
     }
     let icon_only = look.has_icon && !look.has_text;
     let terminal = matches!(look.detail, theme::Detail::Terminal);
-    let waveform = icon_only && matches!(look.detail, theme::Detail::Silk(_));
-    let padding = if waveform {
+    let trailing_detail = icon_only && matches!(look.detail, theme::Detail::Silk(_) | theme::Detail::Sprint);
+    let padding = if trailing_detail {
         look.pad_icon * scale
     } else if terminal {
         0.
@@ -510,7 +509,7 @@ fn content_row(
     div()
         .absolute()
         .left(px(padding))
-        .when((icon_only && !waveform) || terminal, |row| {
+        .when((icon_only && !trailing_detail) || terminal, |row| {
             row.w(px(width)).justify_center()
         })
         .top_0()
@@ -617,14 +616,7 @@ impl Render for OverlayView {
         for layer in &self.layers {
             let look = Look::resolve(&layer.state, self.system);
             if let Some(family) = required_font(&look) {
-                if !self.loaded_fonts.contains(&family) {
-                    if let Some(data) = fonts::embedded(&family) {
-                        if let Err(error) = cx.text_system().add_fonts(vec![data]) {
-                            eprintln!("load overlay font {family}: {error:#}");
-                        }
-                    }
-                    self.loaded_fonts.push(family);
-                }
+                self.loaded_fonts.ensure(&family, cx.text_system());
             }
         }
         let look = Look::resolve(&self.state, self.system);
@@ -1047,6 +1039,9 @@ fn measure_width(look: &Look, scale: f32, window: &mut Window) -> f32 {
     if look.has_icon && !look.has_text && matches!(look.detail, theme::Detail::Silk(_)) {
         return 142. * scale;
     }
+    if !look.has_text && matches!(look.detail, theme::Detail::Sprint) {
+        return (look.pad_icon + look.icon_size + look.pad) * scale;
+    }
     if !look.has_text {
         return height;
     }
@@ -1130,6 +1125,7 @@ fn content_changed(old: &Snapshot, new: &Snapshot) -> bool {
     let b = &new.settings;
     old.muted != new.muted
         || a.theme != b.theme
+        || a.theme_fonts.get(&a.theme) != b.theme_fonts.get(&b.theme)
         || a.variant != b.variant
         || a.show_text != b.show_text
         || a.icon_pair != b.icon_pair

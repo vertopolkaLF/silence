@@ -23,6 +23,7 @@ pub(crate) struct SelectOption {
     pub value: SharedString,
     pub label: SharedString,
     pub group_label: Option<SharedString>,
+    pub value_font: Option<SharedString>,
     pub detail: Option<SharedString>,
     /// Embedded asset names without `icons/` and `.svg`.
     pub icon: Option<SharedString>,
@@ -35,6 +36,7 @@ impl SelectOption {
             value: value.into(),
             label: label.into(),
             group_label: None,
+            value_font: None,
             detail: None,
             icon: None,
             end_icon: None,
@@ -310,6 +312,7 @@ pub(crate) fn select(
         if s.open != open {
             s.open = open;
             if open {
+                s.highlighted = options.options.iter().position(|o| o.value == value).unwrap_or(0);
                 s.closing = None;
                 s.menu_height = None;
                 s.center_pending = true;
@@ -334,17 +337,17 @@ pub(crate) fn select(
     let callback: Callback = Rc::new(on_change);
     let preview_callback = options.on_preview.clone();
     let query = state.read(cx).query.clone();
+    let needle = query.trim().to_lowercase();
     let filtered = options
         .options
         .iter()
         .filter(|o| {
-            let query = query.trim().to_ascii_lowercase();
-            query.is_empty()
-                || o.label.to_ascii_lowercase().contains(&query)
-                || o.value.to_ascii_lowercase().contains(&query)
+            needle.is_empty()
+                || o.label.to_lowercase().contains(&needle)
+                || o.value.to_lowercase().contains(&needle)
                 || o.detail
                     .as_ref()
-                    .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                    .is_some_and(|d| d.to_lowercase().contains(&needle))
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -568,6 +571,7 @@ pub(crate) fn select(
                     div()
                         .min_w_0()
                         .text_size(px(14.))
+                        .when_some(option.value_font.clone(), |this, family| this.font_family(family))
                         .font_weight(FontWeight(520.))
                         .line_height(relative(1.3))
                         .whitespace_nowrap()

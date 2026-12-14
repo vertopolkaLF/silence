@@ -25,6 +25,8 @@ pub(crate) const THEMES: &[(&str, &str)] = &[
     ("Orbit", "Orbit"),
     ("EPaper", "E-Paper"),
     ("Airline", "Airline"),
+    ("Sprint", "Sprint"),
+    ("Mixtape", "Mixtape"),
 ];
 
 /// Seeds for the editor. Missing overrides keep the native theme, including
@@ -59,6 +61,8 @@ pub(super) fn color_seeds(theme: &str, volume: bool, system: System) -> Option<[
             if volume { 0xa1daff } else { 0x9fffd6 },
             if volume { 0xff8078 } else { 0xff756f },
         ],
+        "Sprint" => [0xc4ff49, 0xff837d],
+        "Mixtape" => [0x9bf3c9, 0xff837d],
         "Airline" => [
             if volume { 0xffffff } else { 0x9fffd6 },
             if volume { 0xff8078 } else { 0xff756f },
@@ -99,7 +103,7 @@ pub(crate) fn default_icon_pair(theme: &str) -> &'static str {
 }
 
 pub(crate) fn supports_corner_radius(theme: &str) -> bool {
-    !matches!(theme, "Windows" | "CuteSticker" | "Orbit" | "Airline")
+    !matches!(theme, "Windows" | "CuteSticker" | "Orbit" | "Airline" | "Sprint" | "Mixtape")
 }
 
 /// UI fallback matches the preset geometry; it does not alter untouched themes.
@@ -167,6 +171,8 @@ pub(super) enum Detail {
     Radar,
     Silk(bool),
     Signal,
+    Sprint,
+    Mixtape,
 }
 
 #[derive(Clone, Copy)]
@@ -232,9 +238,13 @@ impl Look {
             "Cassette" => cassette(state),
             "Paper" => paper(state),
             "Radar" => radar(state),
-            "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline" => collection(state),
+            "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline"
+            | "Sprint" | "Mixtape" => collection(state),
             _ => signature(state),
         };
+        if let Some(family) = settings.theme_fonts.get(&settings.theme) {
+            look.font = family.clone().into();
+        }
         if let Some(ink) = custom {
             match settings.theme.as_str() {
                 "MaterialYou" if settings.variant == "Text" => look.foreground = ink,
@@ -770,6 +780,27 @@ fn collection(state: &Snapshot) -> Look {
             look.border = Some((color_alpha(0xf2f2da, 1.), 3.));
             look.shadow = Shadow::Hard(color_alpha(0x969e8c, 1.), 0., 3.);
         }
+        "Sprint" | "Mixtape" => {
+            let sprint = state.settings.theme == "Sprint";
+            look.surface.a = 0.;
+            look.shadow = Shadow::Soft;
+            look.radius = 0.;
+            look.height = 54.;
+            look.icon_size = 25.;
+            look.gap = 10.;
+            look.pad = if sprint { 38. } else { 12. };
+            look.icon = if state.muted { 0xff837d } else if sprint { 0xc4ff49 } else { 0x9bf3c9 };
+            look.detail = if sprint { Detail::Sprint } else { Detail::Mixtape };
+            look.font = if sprint { "Anton" } else { "Caveat" }.into();
+            look.text_size = if sprint { 30. } else { 34. };
+            look.weight = if sprint { 400 } else { 700 };
+            // Shorten only the stock captions. The user's wording stays intact.
+            if state.muted && look.label.as_ref() == crate::default_overlay_muted_label() {
+                look.label = if sprint { "MUTED" } else { "Muted" }.into();
+            } else if !state.muted && look.label.as_ref() == crate::default_overlay_unmuted_label() {
+                look.label = if sprint { "LIVE" } else { "On air" }.into();
+            }
+        }
         "Airline" => {
             look.surface = color_alpha(0x090c19, 0.);
             look.icon_size = 28.;
@@ -845,6 +876,55 @@ pub(super) fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{System, THEMES, color_seeds, custom_ink, material_palette};
+
+    #[test]
+    fn overlay_font_applies_to_every_text_theme() {
+        let system = System { accent: (1, 2, 3), light: false };
+        for &(id, _) in THEMES {
+            let mut state = super::Snapshot {
+                settings: crate::OverlayConfig {
+                    theme: id.into(),
+                    variant: "IconText".into(),
+                    ..Default::default()
+                },
+                muted: true,
+                visible: true,
+                positioning: false,
+            };
+            state.settings.theme_fonts.insert(id.into(), "Georgia".into());
+            assert_eq!(super::Look::resolve(&state, system).font.as_ref(), "Georgia", "{id}");
+        }
+    }
+
+    #[test]
+    fn floating_themes_keep_custom_captions_and_have_no_card() {
+        let system = System { accent: (1, 2, 3), light: false };
+        for (id, font, live, muted) in [
+            ("Sprint", "Anton", "LIVE", "MUTED"),
+            ("Mixtape", "Caveat", "On air", "Muted"),
+        ] {
+            let mut state = super::Snapshot {
+                settings: crate::OverlayConfig {
+                    theme: id.to_string(),
+                    variant: "IconText".to_string(),
+                    ..Default::default()
+                },
+                muted: false,
+                visible: true,
+                positioning: false,
+            };
+            for (off, label) in [(false, live), (true, muted)] {
+                state.muted = off;
+                let look = super::Look::resolve(&state, system);
+                assert_eq!(look.surface.a, 0.);
+                assert!(look.border.is_none() && look.has_icon && look.has_text);
+                assert_eq!(look.font.as_ref(), font);
+                assert_eq!(look.label.as_ref(), label);
+            }
+            state.settings.muted_label = "Custom".into();
+            assert_eq!(super::Look::resolve(&state, system).label.as_ref(), "Custom");
+        }
+    }
 
     #[test]
     fn picker_rgb_is_preserved_in_both_states() {

@@ -1185,6 +1185,8 @@ struct ModifierState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct OverlayConfig {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_fonts: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_overlay_enabled")]
     pub enabled: bool,
     #[serde(default = "default_overlay_visibility")]
@@ -1283,6 +1285,7 @@ impl Default for OverlayConfig {
             variant: default_overlay_variant(),
             icon_pair: crate::overlay_icons::default_overlay_icon_pair(),
             corner_radii: std::collections::BTreeMap::new(),
+            theme_fonts: Default::default(),
             theme_colors: Default::default(),
             fade_on_hover: true,
             behaviour: default_overlay_behaviour(),
@@ -1822,10 +1825,20 @@ pub enum VolumeOsdVisibility {
     OnChangeAndWhileMuted,
 }
 
+/// Only overrides are persisted. Each role otherwise keeps the theme's typography.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OverlayFonts {
+    pub main: Option<String>,
+    pub secondary: Option<String>,
+}
+
 /// Popup shown when the output volume changes. `display` uses the same ids as
 /// [`OverlayConfig::display`], plus [`VOLUME_OSD_DISPLAY_CURSOR`].
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VolumeOsdConfig {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_fonts: std::collections::BTreeMap<String, OverlayFonts>,
     /// Also takes the keyboard volume keys, so the Windows flyout never shows
     /// next to this OSD.
     #[serde(default = "default_volume_osd_enabled")]
@@ -1879,6 +1892,7 @@ impl Default for VolumeOsdConfig {
             show_on_lock_keys: true,
             scale: default_volume_osd_scale(),
             corner_radii: Default::default(),
+            theme_fonts: Default::default(),
             theme_colors: Default::default(),
             fade_on_hover: true,
         }

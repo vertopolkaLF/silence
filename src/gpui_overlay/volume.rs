@@ -13,7 +13,7 @@
 //! title and artist, with the action as a small badge on the cover's corner
 //! in the theme's icon colors. Both
 //! take every color, font and corner from the theme's chrome, so no theme
-//! needs its own media layout.
+//! needs a separate media renderer. Sprint and Mixtape use the widget row for levels too.
 
 use super::{
     backdrop::{glass_luminosity, glass_tint},
@@ -262,6 +262,7 @@ struct VolumeChrome {
     shadow: Shadow,
     gutter: f32,
     font: SharedString,
+    artist_font: SharedString,
     weight: u16,
     text_size: f32,
     sheen: f32,
@@ -290,6 +291,14 @@ struct VolumeChrome {
 }
 
 impl VolumeChrome {
+    fn inline_media(&self) -> bool {
+        matches!(self.meter, Meter::Sprint | Meter::Mixtape)
+    }
+
+    fn level_label(&self, percent: u8) -> String {
+        if self.inline_media() { format!("{percent}%") } else { percent.to_string() }
+    }
+
     /// Left inset of the icon. A boxed icon sits as far from the left edge
     /// as from the top and bottom ones.
     fn lead(&self) -> f32 {
@@ -401,6 +410,7 @@ struct VolumeView {
     /// Decoded app icons by session key, for `app:` glyphs.
     app_icons: std::collections::HashMap<String, Arc<Image>>,
     media: Vec<MediaLayer>,
+    tilted_cover: Option<(u64, Arc<Image>)>,
     /// Re-read the playing track and re-fit its text on the next frame.
     media_dirty: bool,
     /// Height of the now-playing strip above the meter row.
@@ -410,7 +420,7 @@ struct VolumeView {
     badge: Motion,
     /// The card is appearing from nothing: take the new size without growing.
     snap_layout: bool,
-    loaded_fonts: Vec<SharedString>,
+    loaded_fonts: fonts::Loaded,
     needs_measure: bool,
     measured: bool,
     level_ready: bool,
@@ -468,11 +478,12 @@ impl VolumeView {
             captions: Vec::new(),
             app_icons: std::collections::HashMap::new(),
             media: Vec::new(),
+            tilted_cover: None,
             media_dirty: true,
             media_height: Motion::new(0.0, SIZE_MS),
             badge: Motion::new(1.0, BADGE_MS),
             snap_layout: false,
-            loaded_fonts: Vec::new(),
+            loaded_fonts: Default::default(),
             needs_measure: true,
             measured: false,
             level_ready: false,
@@ -526,7 +537,10 @@ impl VolumeView {
         }
         self.media_dirty = true;
         let next_name = device_caption(&content);
-        if self.device_name != next_name || self.style.theme != style.theme {
+        if self.device_name != next_name
+            || self.style.theme != style.theme
+            || self.style.fonts.main != style.fonts.main
+        {
             self.caption_dirty = true;
         }
         self.device_name = next_name;
@@ -729,6 +743,11 @@ impl VolumeView {
             (VolumeOsdContent::LockKey { on, .. }, super::theme::DEFAULT_THEME | "Opal") => Some(*on),
             _ => None,
         };
+        // A hidden/prewarmed window has no previous card to crossfade from.
+        // Its placeholder must not register a font on the first real show.
+        if !self.measured || self.snap_layout {
+            self.layers.clear();
+        }
         let key = (theme, muted_bit, lock);
         let system = self.system;
         let mut matched = false;
@@ -916,25 +935,6 @@ impl VolumeView {
         self.media
             .retain(|layer| layer.opacity.to > 0.0 || layer.opacity.active(now));
     }
-
-    fn ensure_fonts(&mut self, cx: &mut Context<Self>) {
-        let families: Vec<SharedString> = self
-            .layers
-            .iter()
-            .map(|layer| layer.chrome.font.clone())
-            .collect();
-        for family in families {
-            if self.loaded_fonts.iter().any(|loaded| loaded == &family) {
-                continue;
-            }
-            if let Some(data) = fonts::embedded(&family) {
-                if let Err(error) = cx.text_system().add_fonts(vec![data]) {
-                    eprintln!("volume OSD font {family}: {error:#}");
-                }
-            }
-            self.loaded_fonts.push(family);
-        }
-    }
 }
 
 impl Render for VolumeView {
@@ -943,6 +943,10 @@ impl Render for VolumeView {
         if !self.background_set {
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             self.background_set = true;
+        }
+        // Leave DirectWrite untouched until the first actual content arrives.
+        if !self.measured && !self.want_visible {
+            return div().size_full();
         }
         let window_scale = window.scale_factor().max(0.01);
         let monitor_scale = crate::volume_osd::monitor_scale().max(0.01);
@@ -959,7 +963,9 @@ impl Render for VolumeView {
             .retain(|glyph| glyph.opacity.to > 0.0 || glyph.opacity.active(now));
         self.captions
             .retain(|caption| caption.opacity.to > 0.0 || caption.opacity.active(now));
-        self.ensure_fonts(cx);
+        for layer in &self.layers {
+            self.loaded_fonts.ensure(&layer.chrome.font, cx.text_system());
+        }
 
         self.media
             .retain(|layer| layer.opacity.to > 0.0 || layer.opacity.active(now));
@@ -978,6 +984,14 @@ impl Render for VolumeView {
                 }
                 _ => None,
             };
+            // Register before shaping, including outgoing layers during a theme change.
+            if source.as_ref().is_some_and(|(track, _)| !track.artist.is_empty())
+                || self.media.iter().any(|layer| !layer.artist.is_empty())
+            {
+                for layer in &self.layers {
+                    self.loaded_fonts.ensure(&layer.chrome.artist_font, cx.text_system());
+                }
+            }
             let measure_window = &*window;
             let next = source.map(|(playing, eyebrow)| {
                 let max = MEDIA_TEXT_MAX * scale;
@@ -987,9 +1001,13 @@ impl Render for VolumeView {
                     measure_styled(text, &chrome.font, title_weight, title_size, measure_window)
                 };
                 let measure_artist = |text: &str| {
-                    measure_styled(text, &chrome.font, artist_weight, artist_size, measure_window)
+                    measure_styled(text, &chrome.artist_font, artist_weight, artist_size, measure_window)
                 };
-                let title = fit_text(&playing.title, max, measure_title);
+                let title = if chrome.meter == Meter::Sprint {
+                    fit_text(&playing.title.to_uppercase(), max, measure_title)
+                } else {
+                    fit_text(&playing.title, max, measure_title)
+                };
                 let artist = fit_text(&playing.artist, max, measure_artist);
                 let (intro_weight, intro_size) = intro_type(&chrome, scale);
                 let eyebrow_width = if eyebrow {
@@ -1004,7 +1022,19 @@ impl Render for VolumeView {
                     key: format!("{}\u{1}{}\u{1}{eyebrow}", playing.title, playing.artist),
                     title: title.into(),
                     artist: artist.into(),
-                    cover: playing.cover.clone(),
+                    cover: playing.cover.as_ref().map(|image| {
+                        if chrome.meter != Meter::Mixtape {
+                            return image.clone();
+                        }
+                        if let Some((id, cached)) = &self.tilted_cover
+                            && *id == image.id
+                        {
+                            return cached.clone();
+                        }
+                        let cover = tilted_art(image).unwrap_or_else(|| image.clone());
+                        self.tilted_cover = Some((image.id, cover.clone()));
+                        cover
+                    }),
                     eyebrow,
                     swipe: false,
                     intro: None,
@@ -1030,7 +1060,7 @@ impl Render for VolumeView {
         }
 
         let chrome = self.incoming().chrome.clone();
-        let percent_slot = measure_text("100", &chrome, scale, window).max(20.0 * scale);
+        let percent_slot = measure_text(&chrome.level_label(100), &chrome, scale, window).max(20.0 * scale);
         let name_width = self
             .captions
             .iter()
@@ -1069,7 +1099,7 @@ impl Render for VolumeView {
         };
         let number_w = chrome
             .number_slot
-            .map(|slot| slot * scale)
+            .map(|slot| (slot * scale).max(percent_slot))
             .unwrap_or(number_lead + percent_slot + number_trail);
         let base = if device_mode {
             lead + icon_slot + text_pad
@@ -1091,15 +1121,24 @@ impl Render for VolumeView {
         let widget_inset = media_inset.min(10.0 * scale);
         let widget_base = widget_inset + widget_cover + gap + text_pad;
         let incoming_media = self.media.iter().find(|layer| layer.opacity.to > 0.5);
+        // Use one line for the two transparent type treatments. Reserve the
+        // widest level so the cover stays put when the number changes.
+        let inline_level = chrome.inline_media() && incoming_media.is_some()
+            && !media_mode && !device_mode;
+        let widget_tail = if inline_level {
+            gap * 1.6 + icon_slot + percent_slot
+        } else {
+            0.
+        } + if chrome.meter == Meter::Sprint { 24. * scale } else { 0. };
         // Keep the circular gauge for level-only notifications. With a track,
         // expand to the normal two-row layout so the cover and text have room.
         let dial = chrome.meter == Meter::Dial && incoming_media.is_none()
             && !device_mode && !media_mode;
         let (target_w, target_h, media_h) = if dial {
             (meters::DIAMETER * scale, meters::DIAMETER * scale, 0.0)
-        } else if media_mode {
+        } else if media_mode || inline_level {
             (
-                widget_base + incoming_media.map_or(0.0, |layer| layer.text_width),
+                widget_base + widget_tail + incoming_media.map_or(0.0, |layer| layer.text_width),
                 (chrome.height * scale).max(widget_cover + widget_inset * 2.0),
                 0.0,
             )
@@ -1320,7 +1359,7 @@ impl Render for VolumeView {
             .collect();
         let level = self.level.value(now).clamp(0.0, 1.0);
         let percent = self.content.percent();
-        let label = percent.to_string();
+        let label = chrome.level_label(percent);
 
         // Real acrylic: the glass follows the card's bounds, fade and theme
         // crossfade; GPUI only lays a thin tint over it.
@@ -1669,7 +1708,7 @@ impl Render for VolumeView {
                 strip_h,
             ));
         }
-        if media_mode {
+        if media_mode || inline_level {
             let frame = MediaFrame {
                 foreground,
                 track,
@@ -1677,7 +1716,7 @@ impl Render for VolumeView {
                 card_radius: radius,
                 inset: widget_inset.min((height - widget_cover) / 2.0).max(0.0),
                 cover: widget_cover,
-                text_w: (width - widget_base).max(0.0),
+                text_w: (width - widget_base - widget_tail).max(0.0),
                 gap,
             };
             let mut ring = surface;
@@ -1698,7 +1737,7 @@ impl Render for VolumeView {
                             .flex_shrink_0()
                             .size(px(widget_cover))
                             .child(media_art(&media, &chrome, &frame, height, now))
-                            .when(self.badge.value(now) > 0.01, |cover| {
+                            .when(!inline_level && self.badge.value(now) > 0.01, |cover| {
                                 cover.child(media_badge(
                                     &glyphs,
                                     &chrome,
@@ -1711,8 +1750,26 @@ impl Render for VolumeView {
                             }),
                     )
                     .child(div().flex_shrink_0().w(px(gap)))
-                    .child(media_lines(&media, &chrome, &frame, height, now).h(px(height))),
+                    .child(media_lines(&media, &chrome, &frame, height, now).h(px(height)))
+                    .when(inline_level, |row| {
+                        row.child(div().w(px(gap)).flex_shrink_0())
+                            .child(icon)
+                            .child(
+                                div()
+                                    .pl(px(gap * 0.6))
+                                    .whitespace_nowrap()
+                                    .text_color(fill)
+                                    .font_family(chrome.font.clone())
+                                    .font_weight(FontWeight(chrome.weight as f32))
+                                    .text_size(px(chrome.text_size * scale * 0.84))
+                                    .child(label),
+                            )
+                    }),
             );
+            if chrome.meter == Meter::Sprint {
+                contents = contents.child(details::sprint_marks(width, height, scale, chrome.ink));
+            }
+
             // "Up next" plays over the empty pill before the track rises in.
             if let Some(intro) = media
                 .iter()
@@ -1942,6 +1999,11 @@ fn fit_text(text: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String
 /// Track title: the theme's face, a step bolder than its numbers so it leads.
 /// Archivo Black ships a single weight and would only be smeared.
 fn title_type(chrome: &VolumeChrome, scale: f32) -> (u16, f32) {
+    match chrome.meter {
+        Meter::Sprint => return (400, 23. * scale),
+        Meter::Mixtape => return (700, 27. * scale),
+        _ => {}
+    }
     let weight = if chrome.font.as_ref() == "Archivo Black" {
         chrome.weight
     } else {
@@ -1950,9 +2012,14 @@ fn title_type(chrome: &VolumeChrome, scale: f32) -> (u16, f32) {
     (weight, chrome.text_size * scale)
 }
 
-/// Artist line: same face, lighter and a little smaller than the title.
+/// Artist line below the title.
 fn artist_type(chrome: &VolumeChrome, scale: f32) -> (u16, f32) {
-    let weight = if chrome.font.as_ref() == "Archivo Black" {
+    match chrome.meter {
+        Meter::Sprint => return (400, 13. * scale),
+        Meter::Mixtape => return (700, 18. * scale),
+        _ => {}
+    }
+    let weight = if chrome.artist_font.as_ref() == "Archivo Black" {
         chrome.weight
     } else {
         chrome.weight.min(500)
@@ -2044,6 +2111,9 @@ const UP_NEXT: &str = "Up next";
 
 /// The "Up next" intro label: same face, bold, a step over the title.
 fn intro_type(chrome: &VolumeChrome, scale: f32) -> (u16, f32) {
+    if chrome.inline_media() {
+        return title_type(chrome, scale);
+    }
     let weight = if chrome.font.as_ref() == "Archivo Black" {
         chrome.weight
     } else {
@@ -2081,6 +2151,33 @@ fn media_strip(
                 .top(px(frame.inset))
                 .h(px(frame.cover)),
         )
+}
+
+/// GPUI applies rotations to SVGs only. Sample the cached square thumbnail
+/// once per cover, leaving transparent corners around the tilted white rim.
+fn tilted_art(image: &Image) -> Option<Arc<Image>> {
+    let src = image::load_from_memory(&image.bytes).ok()?.into_rgba8();
+    let side = src.width().min(src.height());
+    if side < 2 {
+        return None;
+    }
+    let center = (side - 1) as f32 * 0.5;
+    let (sin, cos) = 7_f32.to_radians().sin_cos();
+    let output = image::RgbaImage::from_fn(side, side, |x, y| {
+        let x = (x as f32 - center) * 1.20;
+        let y = (y as f32 - center) * 1.20;
+        let u = x * cos + y * sin;
+        let v = y * cos - x * sin;
+        if u.abs().max(v.abs()) > center * 1.075 {
+            image::Rgba([0; 4])
+        } else {
+            image::imageops::interpolate_bilinear(&src, u + center, v + center)
+                .unwrap_or(image::Rgba([255; 4]))
+        }
+    });
+    let mut png = Vec::new();
+    output.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(Arc::new(Image::from_bytes(gpui::ImageFormat::Png, png)))
 }
 
 /// The covers of every visible track, stacked for the crossfade.
@@ -2179,8 +2276,12 @@ fn media_art(
                 .top(px((cover - edge_len) / 2.0 + (1.0 - rise) * height * UP_NEXT_RISE))
                 .size(px(edge_len))
                 .opacity(*opacity * rise)
+                .when(chrome.meter == Meter::Sprint, |el| {
+                    el.child(div().absolute().left(px(-4. * scale * zoom)).top_0()
+                        .w(px(4. * scale * zoom)).h_full().bg(chrome.fill))
+                })
                 .child(art)
-                .child(outline),
+                .when(chrome.meter != Meter::Mixtape || layer.cover.is_none(), |el| el.child(outline)),
         );
     }
     stack
@@ -2231,17 +2332,26 @@ fn media_lines(
             div()
                 .font_weight(FontWeight(title_weight as f32))
                 .text_size(px(title_size))
-                .line_height(px(title_size * 1.25))
+                .relative()
+                .line_height(px(title_size * if chrome.inline_media() { 1.08 } else { 1.25 }))
+                .when(chrome.meter == Meter::Mixtape, |line| {
+                    line.child(details::underline(layer.text_width, title_size * 1.4, scale, chrome.ink))
+                })
                 .text_color(rgb(foreground))
                 .child(layer.title.clone()),
         );
         if !layer.artist.is_empty() {
             lines = lines.child(
                 div()
+                    .font_family(chrome.artist_font.clone())
                     .font_weight(FontWeight(artist_weight as f32))
                     .text_size(px(artist_size))
-                    .line_height(px(artist_size * 1.25))
-                    .text_color(color_alpha(foreground, 0.68))
+                    .line_height(px(artist_size * if chrome.inline_media() { 1.05 } else { 1.25 }))
+                    .text_color(if chrome.meter == Meter::Mixtape {
+                        chrome.fill
+                    } else {
+                        color_alpha(foreground, if chrome.inline_media() { 0.82 } else { 0.68 })
+                    })
                     .child(layer.artist.clone()),
             );
         }
@@ -2576,6 +2686,8 @@ pub(crate) fn normalize_theme(theme: &str) -> &'static str {
         "orbit" => "Orbit",
         "epaper" | "e-paper" => "EPaper",
         "airline" => "Airline",
+        "sprint" => "Sprint",
+        "mixtape" => "Mixtape",
         "silence!" => super::theme::DEFAULT_THEME,
         "opal" => "Opal",
         _ => super::theme::DEFAULT_THEME,
@@ -2661,7 +2773,7 @@ fn chrome_for_event(
         "Cassette" => cassette(&mut chrome, muted),
         "Paper" => paper(&mut chrome, muted),
         "Radar" => radar(&mut chrome, muted),
-        "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline" => {
+        "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline" | "Sprint" | "Mixtape" => {
             collection(&mut chrome, theme, muted)
         }
         super::theme::DEFAULT_THEME | "Opal" => signature(&mut chrome, theme, muted, lock),
@@ -2674,7 +2786,9 @@ fn chrome_for_event(
         chrome.ink = ink;
         chrome.icon_color = ink;
         chrome.fill = color_alpha(ink, 1.);
-        if theme == "Airline" {
+        if chrome.inline_media() {
+            chrome.track = color_alpha(ink, 0.24);
+        } else if theme == "Airline" {
             chrome.track = color_alpha(ink, 0.4);
         }
     }
@@ -2682,6 +2796,16 @@ fn chrome_for_event(
         && super::theme::supports_corner_radius(theme)
     {
         chrome.radius = radius.min(32.0).min(chrome.height / 2.0);
+    }
+    // Resolve each default before applying overrides so changing the main
+    // family never silently changes the artist line.
+    chrome.artist_font = match &style.fonts.secondary {
+        Some(family) => family.clone().into(),
+        None if chrome.meter == Meter::Sprint => "Segoe UI".into(),
+        None => chrome.font.clone(),
+    };
+    if let Some(family) = &style.fonts.main {
+        chrome.font = family.clone().into();
     }
     chrome
 }
@@ -2718,6 +2842,7 @@ fn windows_chrome(system: System) -> VolumeChrome {
         shadow: Shadow::Drop(color_alpha(0x000000, if system.light { 0.12 } else { 0.21 }), 10.0, 8.0),
         gutter: 22.0,
         font: "Segoe UI Variable Text".into(),
+        artist_font: "Segoe UI Variable Text".into(),
         weight: 400,
         text_size: 14.0,
         sheen: 0.0,
@@ -2962,10 +3087,14 @@ fn collection(c: &mut VolumeChrome, theme: &str, muted: bool) {
         "Punch" => (0xfff5de, 0x201823, 0xff763e, Meter::Stripes, 15., 126., 20.),
         "Orbit" => (0x1c1d23, 0xffffff, 0xa1daff, Meter::Dial, 20., 120., 6.),
         "EPaper" => (0xdce3c8, 0x1e2d2a, 0x1e2d2a, Meter::Lcd, 6., 128., 21.),
+        "Sprint" => (0, 0xffffff, 0xc4ff49, Meter::Sprint, 0., 96., 21.),
+        "Mixtape" => (0, 0xffffff, 0x9bf3c9, Meter::Mixtape, 2., 104., 16.),
         "Airline" => (0x090c19, 0xffffff, 0xffffff, Meter::Ruler, 12., 168., 32.),
         _ => unreachable!(),
     };
-    let signal = if muted && !matches!(meter, Meter::Lcd | Meter::Stripes) {
+    let signal = if muted && matches!(meter, Meter::Sprint | Meter::Mixtape) {
+        0xff837d
+    } else if muted && !matches!(meter, Meter::Lcd | Meter::Stripes) {
         0xff8078
     } else {
         ink
@@ -3018,6 +3147,19 @@ fn collection(c: &mut VolumeChrome, theme: &str, muted: bool) {
             c.font = "Consolas".into();
             c.border = Some((color_alpha(0xf2f2da, 1.), 3.));
             c.shadow = Shadow::Hard(color_alpha(0x969e8c, 1.), 0., 3.);
+        }
+        Meter::Sprint | Meter::Mixtape => {
+            let sprint = meter == Meter::Sprint;
+            c.surface.a = 0.;
+            c.shadow = Shadow::Soft;
+            c.fluent = false;
+            c.track = color_alpha(signal, 0.24);
+            c.font = if sprint { "Anton" } else { "Caveat" }.into();
+            c.weight = if sprint { 400 } else { 700 };
+            c.text_size = if sprint { 26. } else { 31. };
+            c.icon_size = 23.;
+            c.gap = 10.;
+            c.pad_x = 10.;
         }
         Meter::Ruler => {
             c.surface.a = 0.;
@@ -3100,6 +3242,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlay_font_first_show_discards_placeholder_chrome() {
+        let mut view = VolumeView::new();
+        view.style.theme = "Opal".into();
+        view.style.fonts.main = Some("Georgia".into());
+        view.sync_chrome(Instant::now());
+        assert_eq!(view.layers.len(), 1);
+        assert_eq!(view.incoming().chrome.font.as_ref(), "Georgia");
+    }
+
+    #[test]
+    fn overlay_font_roles_are_independent_for_every_theme() {
+        let system = System { accent: (1, 2, 3), light: false };
+        for &(id, _) in super::super::theme::THEMES {
+            for muted in [false, true] {
+                let mut style = VolumeOsdStyle::default();
+                let base = chrome_for(id, system, muted, &style);
+                style.fonts.main = Some("Georgia".into());
+                let main = chrome_for(id, system, muted, &style);
+                assert_eq!(main.font.as_ref(), "Georgia", "{id}");
+                assert_eq!(main.artist_font, base.artist_font, "{id}");
+                style.fonts.secondary = Some("Nunito".into());
+                let pair = chrome_for(id, system, muted, &style);
+                assert_eq!(pair.artist_font.as_ref(), "Nunito", "{id}");
+                assert_eq!(pair.font, main.font, "{id}");
+                style.fonts.main = None;
+                assert_eq!(chrome_for(id, system, muted, &style).font, base.font, "{id}");
+            }
+        }
+    }
+
+    #[test]
     fn speaker_glyphs_follow_level_and_mute() {
         assert_eq!(speaker_icon(0, false), "speaker-none");
         assert_eq!(speaker_icon(1, false), "speaker-low");
@@ -3120,6 +3293,34 @@ mod tests {
     }
 
     #[test]
+    fn floating_levels_match_the_mic_palette_and_include_percent() {
+        let system = System { accent: (1, 2, 3), light: false };
+        for id in ["Sprint", "Mixtape"] {
+            for muted in [false, true] {
+                let c = chrome_for(id, system, muted, &VolumeOsdStyle::default());
+                let palette = super::super::theme::color_seeds(id, true, system).unwrap();
+                assert_eq!(c.fill, rgb(palette[muted as usize]));
+                assert!(c.inline_media() && c.surface.a == 0. && c.border.is_none());
+                assert_eq!(c.level_label(100), "100%");
+                assert!(fonts::embedded(&c.font).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn mixtape_art_keeps_the_center_and_clears_the_corners() {
+        let color = image::Rgba([42u8, 88, 120, 255]);
+        let src = image::RgbaImage::from_pixel(64, 64, color);
+        let mut png = Vec::new();
+        src.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let tilted = tilted_art(&Image::from_bytes(gpui::ImageFormat::Png, png)).unwrap();
+        let pixels = image::load_from_memory(&tilted.bytes).unwrap().into_rgba8();
+        assert_eq!(*pixels.get_pixel(32, 32), color);
+        assert_eq!(pixels.get_pixel(0, 0)[3], 0);
+        assert!(pixels.pixels().any(|p| p.0 == [255; 4]));
+    }
+
+    #[test]
     fn new_meters_use_the_same_layout_when_muted() {
         let system = System {
             accent: (247, 99, 12),
@@ -3135,6 +3336,8 @@ mod tests {
             ("Orbit", Meter::Dial),
             ("EPaper", Meter::Lcd),
             ("Airline", Meter::Ruler),
+            ("Sprint", Meter::Sprint),
+            ("Mixtape", Meter::Mixtape),
         ] {
             let on = chrome_for(theme, system, false, &style);
             let off = chrome_for(theme, system, true, &style);

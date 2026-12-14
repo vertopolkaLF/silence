@@ -3,6 +3,7 @@
 use super::form;
 use crate::settings_ui::{SettingsApp, anim, assets::icon, color::lerp, controls, style};
 
+mod fonts;
 mod picker;
 use gpui::{prelude::*, *};
 
@@ -17,6 +18,7 @@ pub(crate) enum Target {
 #[derive(Default)]
 pub(crate) struct State {
     gallery: Option<Target>,
+    font_options: Option<Vec<controls::SelectOption>>,
     editing_color: Option<(Target, bool)>,
     picker: Option<picker::Hsv>,
 }
@@ -65,6 +67,8 @@ pub(crate) fn theme_meta(id: &str) -> (&'static str, &'static str) {
         "Punch" => ("bolt-linear", "Bold ink and a striped level bar"),
         "Orbit" => ("vinyl-linear", "Circular gauge and a luminous rim"),
         "EPaper" => ("monitor-linear", "LCD segments on pale green"),
+        "Sprint" => ("bolt-linear", "Condensed lettering and diagonal lime bars"),
+        "Mixtape" => ("vinyl-linear", "Handwritten labels and a mint underline"),
         "Airline" => ("volume-loud-linear", "Floating text and a fine scale"),
         _ => (
             "moon-linear",
@@ -268,11 +272,12 @@ fn gallery(
 /// Place a still frame of the selected overlay inside the display bounds.
 /// Use the same percentages as desktop placement, including at both edges.
 pub(crate) fn display_preview(
-    app: &SettingsApp,
+    app: &mut SettingsApp,
     target: Target,
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Div {
+    let font_rows = fonts::rows(app, target, window, cx);
     let config = &app.snapshot.config;
     let (theme, x, y, scale, id) = match target {
         Target::Microphone => {
@@ -382,7 +387,8 @@ pub(crate) fn display_preview(
                 window,
                 cx,
             )
-            .details(editor),
+            .details(editor)
+            .row(font_rows),
     )
 }
 

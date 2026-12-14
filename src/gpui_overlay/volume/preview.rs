@@ -26,6 +26,7 @@ pub(crate) fn level(
 ) -> Preview {
     let mut style = crate::volume_osd_style(config);
     style.theme = theme.to_string();
+    style.fonts = config.osd.theme_fonts.get(theme).cloned().unwrap_or_default();
     style.colors = config.osd.theme_colors.get(theme).copied().unwrap_or_default();
     style.corner_radius = config
         .osd
@@ -43,8 +44,8 @@ pub(crate) fn level(
 }
 
 fn meter(chrome: &VolumeChrome, glyph: &str, percent: u8, scale: f32, window: &Window) -> Preview {
-    let label = percent.to_string();
-    let percent_slot = measure_text("100", chrome, scale, window).max(20.0 * scale);
+    let label = chrome.level_label(percent);
+    let percent_slot = measure_text(&chrome.level_label(100), chrome, scale, window).max(20.0 * scale);
     let pad = chrome.pad_x * scale;
     let lead = chrome.lead() * scale;
     let text_pad = chrome.text_pad() * scale;
@@ -68,7 +69,7 @@ fn meter(chrome: &VolumeChrome, glyph: &str, percent: u8, scale: f32, window: &W
     };
     let number_w = chrome
         .number_slot
-        .map(|slot| slot * scale)
+        .map(|slot| (slot * scale).max(percent_slot))
         .unwrap_or(number_lead + percent_slot + number_trail);
     let width = (lead + icon_slot + gap + bar_w + number_w).max(icon_slot + lead * 2.0);
     let height = (chrome.height * scale).max(1.0);

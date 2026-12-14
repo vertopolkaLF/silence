@@ -110,6 +110,7 @@ fn mute_failure_overlay(settings: &OverlayConfig, label: &str) -> OverlayConfig 
     OverlayConfig {
         theme: settings.theme.clone(),
         corner_radii: settings.corner_radii.clone(),
+        theme_fonts: settings.theme_fonts.clone(),
         enabled: true,
         visibility: "Always".to_string(),
         display: settings.display.clone(),

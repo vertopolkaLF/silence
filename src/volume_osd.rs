@@ -91,9 +91,10 @@ pub(crate) enum Command {
 /// Where the flyout sits, and how long it stays after the latest change.
 #[derive(Clone, Debug)]
 pub struct VolumeOsdStyle {
+    pub fonts: crate::OverlayFonts,
     /// Catalogue id: `Windows`, `MaterialYou`, `Cute`, `CuteSticker`, `Neon`,
     /// `Brutalism`, `Terminal`, `Blueprint`, `Cassette`, `Paper`,
-    /// `Radar`, `Silk`, `Studio76`, `Punch`, `Orbit`, `EPaper`, `Airline`, `silence!`, `Opal`.
+    /// `Radar`, `Silk`, `Studio76`, `Punch`, `Orbit`, `EPaper`, `Airline`, `Sprint`, `Mixtape`, `silence!`, `Opal`.
     pub theme: String,
     /// `Primary`, `MonitorN`, or `cursor`.
     pub display: String,
@@ -120,6 +121,7 @@ pub struct VolumeOsdStyle {
 impl Default for VolumeOsdStyle {
     fn default() -> Self {
         Self {
+            fonts: Default::default(),
             theme: crate::gpui_overlay::theme::DEFAULT_THEME.to_string(),
             display: crate::OVERLAY_DISPLAY_PRIMARY.to_string(),
             position_x: 50.0,

@@ -10,6 +10,8 @@ pub(super) enum Meter {
     Dial,
     Lcd,
     Ruler,
+    Sprint,
+    Mixtape,
 }
 
 pub(super) struct Rail {
@@ -32,6 +34,48 @@ impl Rail {
         let h = height.max(1.);
         let rail = div().relative().w(px(width)).h(px(h)).rounded(px(radius));
         let count = match kind {
+            Meter::Sprint | Meter::Mixtape => {
+                return rail.child(canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+                        let mut polygon = |vertices: &[(f32, f32)], color: Rgba| {
+                            let mut path = PathBuilder::fill();
+                            path.move_to(at(vertices[0].0, vertices[0].1));
+                            for &(x, y) in &vertices[1..] {
+                                path.line_to(at(x, y));
+                            }
+                            path.close();
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        };
+                        if kind == Meter::Sprint {
+                            let step = (width - h * 0.28) / 13.;
+                            let lit = (level * 13.).round() as usize;
+                            for i in 0..13 {
+                                let x = step * i as f32;
+                                let end = x + step * 0.65;
+                                polygon(&[(x, h), (x + h * 0.28, 0.), (end + h * 0.28, 0.), (end, h)],
+                                    if i < lit { fill } else { track });
+                            }
+                        } else {
+                            let y = |t: f32| h * (0.7 - 0.4 * t);
+                            for (a, b, color) in [(0., level, fill), (level, 1., track)] {
+                                if b > a {
+                                    let edge = |t: f32, sign: f32| (width * t, y(t) + sign * h * 0.09);
+                                    polygon(&[edge(a, -1.), edge(b, -1.), edge(b, 1.), edge(a, 1.)], color);
+                                }
+                            }
+                            let dot: Vec<_> = (0..24).map(|i| {
+                                let angle = i as f32 * std::f32::consts::TAU / 24.;
+                                (width * level + h * 0.32 * angle.cos(), y(level) + h * 0.34 * angle.sin())
+                            }).collect();
+                            polygon(&dot, fill);
+                        }
+                    },
+                ).size_full());
+            }
             Meter::Leds => 22,
             Meter::Lcd => 16,
             Meter::Ruler => 36,

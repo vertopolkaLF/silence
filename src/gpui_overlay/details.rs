@@ -52,6 +52,12 @@ pub(super) fn render(
     };
     match look.detail {
         Detail::None => {}
+        Detail::Sprint => {
+            layer = layer.child(sprint_marks(width, height, scale, ink));
+        }
+        Detail::Mixtape => {
+            layer = layer.child(underline(width, height, scale, ink));
+        }
         Detail::Signal => {
             let y = (h - 20.) / 2.;
             layer = layer
@@ -142,6 +148,23 @@ pub(super) fn render(
         }
     }
     layer
+}
+
+pub(super) fn sprint_marks(width: f32, height: f32, scale: f32, ink: u32) -> Div {
+    let x = width / scale - 30.;
+    let y = (height / scale - 26.) / 2.;
+    let strokes = [x, x + 10.].map(|x| {
+        vec![(x, y + 26.), (x + 7., y), (x + 13., y), (x + 6., y + 26.)]
+    });
+    div().absolute().inset_0().child(painted(strokes.into(), width, height, scale, ink, 1.))
+}
+
+pub(super) fn underline(width: f32, height: f32, scale: f32, ink: u32) -> Div {
+    let w = width / scale;
+    let y = height / scale - 6.;
+    let stroke = vec![(w * 0.06, y), (w * 0.32, y - 3.), (w * 0.8, y - 5.),
+        (w * 0.95, y - 4.), (w * 0.64, y - 2.), (w * 0.27, y)];
+    div().absolute().inset_0().child(painted(vec![stroke], width, height, scale, ink, 1.))
 }
 
 fn painted(
