@@ -1,12 +1,14 @@
-//! Per-app volume on the default output device, for the volume popup.
+//! Per-app audio sessions on output devices.
 //!
-//! Sessions are grouped by app (exe path; System Sounds on its own), the way
-//! the Windows mixer and EarTrumpet show them. Calls are cheap enough for the
-//! popup to poll while it is open, and safe from any thread: each call joins
+//! `app_volumes` scopes sessions to one output endpoint (for the volume popup),
+//! while taskbar per-app volume queries and steps sessions across all active
+//! output endpoints. Sessions are grouped by app (exe path; System Sounds on
+//! its own), the way the Windows mixer and EarTrumpet show them. Calls are
+//! cheap enough to poll while open, and safe from any thread: each call joins
 //! the COM apartment the thread already has, or the MTA.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -20,8 +22,9 @@ use windows::{
             CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, SelectObject,
         },
         Media::Audio::{
-            AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-            ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eRender,
+            AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, ERole,
+            IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+            ISimpleAudioVolume, MMDeviceEnumerator, eCommunications, eConsole, eRender,
         },
         Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
         System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
@@ -51,32 +54,28 @@ pub struct AppVolume {
 
 struct Session {
     key: String,
+    endpoint_id: String,
     pid: u32,
     path: Option<PathBuf>,
     display_name: String,
     system: bool,
+    active: bool,
     volume: ISimpleAudioVolume,
 }
 
-fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
-    let Ok(enumerator) = (unsafe {
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-    }) else {
-        return (String::new(), Vec::new());
-    };
-    let device = unsafe {
-        match endpoint_id {
-            Some(id) => {
-                let id = HSTRING::from(id);
-                enumerator.GetDevice(&id)
-            }
-            None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole),
-        }
-    };
-    let Ok(device) = device else {
-        return (String::new(), Vec::new());
-    };
-    let Ok(endpoint_id) = (unsafe { crate::endpoint_device_id(&device) }) else {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RenderDefaults {
+    console: Option<String>,
+    communications: Option<String>,
+}
+
+fn default_render_endpoint_id(enumerator: &IMMDeviceEnumerator, role: ERole) -> Option<String> {
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }.ok()?;
+    unsafe { crate::endpoint_device_id(&device) }.ok()
+}
+
+fn sessions_on_device(device: &IMMDevice, include_system: bool) -> (String, Vec<Session>) {
+    let Ok(endpoint_id) = (unsafe { crate::endpoint_device_id(device) }) else {
         return (String::new(), Vec::new());
     };
     let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
@@ -92,16 +91,21 @@ fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
         let Ok(control) = (unsafe { list.GetSession(index) }) else {
             continue;
         };
-        if unsafe { control.GetState() }.is_ok_and(|state| state == AudioSessionStateExpired) {
+        let state = unsafe { control.GetState() }.ok();
+        if state == Some(AudioSessionStateExpired) {
             continue;
         }
+        let active = state == Some(AudioSessionStateActive);
         let Ok(control) = control.cast::<IAudioSessionControl2>() else {
             continue;
         };
+        let system = unsafe { control.IsSystemSoundsSession() } == S_OK;
+        if system && !include_system {
+            continue;
+        }
         let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
             continue;
         };
-        let system = unsafe { control.IsSystemSoundsSession() } == S_OK;
         let pid = unsafe { control.GetProcessId() }.unwrap_or(0);
         let display_name = unsafe { control.GetDisplayName() }
             .ok()
@@ -135,22 +139,81 @@ fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
         };
         out.push(Session {
             key,
+            endpoint_id: endpoint_id.clone(),
             pid,
             path,
             display_name,
             system,
+            active,
             volume,
         });
     }
     (endpoint_id, out)
 }
 
-/// Apps with a live audio session on the default output, System Sounds first.
+fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return (String::new(), Vec::new());
+    };
+    let device = unsafe {
+        match endpoint_id {
+            Some(id) => {
+                let id = HSTRING::from(id);
+                enumerator.GetDevice(&id)
+            }
+            None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole),
+        }
+    };
+    let Ok(device) = device else {
+        return (String::new(), Vec::new());
+    };
+    sessions_on_device(&device, true)
+}
+
+fn all_render_sessions(include_system: bool) -> (RenderDefaults, Vec<Session>) {
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return (RenderDefaults::default(), Vec::new());
+    };
+    let defaults = RenderDefaults {
+        console: default_render_endpoint_id(&enumerator, eConsole),
+        communications: default_render_endpoint_id(&enumerator, eCommunications),
+    };
+    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
+    else {
+        return (defaults, Vec::new());
+    };
+    let count = unsafe { collection.GetCount() }.unwrap_or(0);
+    let mut out = Vec::new();
+    for index in 0..count {
+        let Ok(device) = (unsafe { collection.Item(index) }) else {
+            continue;
+        };
+        out.extend(sessions_on_device(&device, include_system).1);
+    }
+    (defaults, out)
+}
+
+fn session_app_name(session: &Session) -> String {
+    if session.system {
+        "System sounds".to_string()
+    } else if !session.display_name.is_empty() {
+        session.display_name.clone()
+    } else {
+        app_name(session.pid, session.path.as_deref())
+    }
+}
+
+/// Apps with a live audio session on one output endpoint, System Sounds first.
 pub fn app_volumes(endpoint_id: Option<&str>) -> Vec<AppVolume> {
     let Ok(_com) = crate::ComApartment::join_mta() else {
         return Vec::new();
     };
-    let (endpoint_id, sessions) = sessions(endpoint_id);
+    let (endpoint_id, mut sessions) = sessions(endpoint_id);
+    sessions.sort_by_key(|session| !session.active);
     let mut apps: Vec<AppVolume> = Vec::new();
     for session in sessions {
         if apps.iter().any(|app| app.key == session.key) {
@@ -158,13 +221,7 @@ pub fn app_volumes(endpoint_id: Option<&str>) -> Vec<AppVolume> {
         }
         let level = unsafe { session.volume.GetMasterVolume() }.unwrap_or(1.0);
         let muted = unsafe { session.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
-        let name = if session.system {
-            "System sounds".to_string()
-        } else if !session.display_name.is_empty() {
-            session.display_name.clone()
-        } else {
-            app_name(session.pid, session.path.as_deref())
-        };
+        let name = session_app_name(&session);
         apps.push(AppVolume {
             key: session.key,
             endpoint_id: endpoint_id.clone(),
@@ -180,6 +237,24 @@ pub fn app_volumes(endpoint_id: Option<&str>) -> Vec<AppVolume> {
             .cmp(&a.system)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+    apps
+}
+
+/// Keys and display names of non-system apps with a live session on any active output device.
+pub fn all_render_app_names() -> Vec<(String, String)> {
+    let Ok(_com) = crate::ComApartment::join_mta() else {
+        return Vec::new();
+    };
+    let (_, mut sessions) = all_render_sessions(false);
+    sessions.sort_by_key(|session| !session.active);
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for session in sessions {
+        let name = session_app_name(&session);
+        if seen.insert((session.key.clone(), name.clone())) {
+            apps.push((session.key, name));
+        }
+    }
     apps
 }
 
@@ -256,47 +331,106 @@ pub fn set_app_mute(endpoint: &str, key: &str, muted: bool) {
     queue_write(endpoint, key, None, Some(muted));
 }
 
+fn endpoint_priority(endpoint_id: &str, defaults: &RenderDefaults) -> u8 {
+    if defaults.console.as_deref() == Some(endpoint_id) {
+        0
+    } else if defaults.communications.as_deref() == Some(endpoint_id) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Group matching sessions by endpoint, preferring endpoints with active
+/// streams so stale inactive sessions on another device are left alone.
+fn target_endpoint_groups<T>(
+    items: Vec<T>,
+    defaults: &RenderDefaults,
+    endpoint_of: impl Fn(&T) -> &str,
+    is_active: impl Fn(&T) -> bool,
+) -> Vec<Vec<T>> {
+    let any_active = items.iter().any(&is_active);
+    let mut by_endpoint: HashMap<String, Vec<T>> = HashMap::new();
+    for item in items {
+        by_endpoint
+            .entry(endpoint_of(&item).to_string())
+            .or_default()
+            .push(item);
+    }
+    let mut groups: Vec<(String, Vec<T>)> = by_endpoint
+        .into_iter()
+        .filter(|(_, group)| !any_active || group.iter().any(&is_active))
+        .collect();
+    groups.sort_by(|(a_id, _), (b_id, _)| {
+        endpoint_priority(a_id, defaults)
+            .cmp(&endpoint_priority(b_id, defaults))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    groups
+        .into_iter()
+        .map(|(_, mut group)| {
+            group.sort_by_key(|item| !is_active(item));
+            group
+        })
+        .collect()
+}
+
+fn step_level_and_mute(level: f32, muted: bool, steps: i32, step: u8) -> (u8, bool) {
+    let current = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let target = snap_step(current, steps, i32::from(step.clamp(1, 100)));
+    let unmute = muted && steps > 0;
+    (target as u8, unmute)
+}
+
 /// Moves the apps behind `keys` by `steps` notches of `step` percent, onto
-/// that grid, and returns the first of them as it is now. A step up unmutes.
-/// Writes directly, so the next notch reads the new level: call it off the
-/// UI thread. `None` when none of them has a session any more.
+/// that grid, across active output endpoints (or all matching endpoints when
+/// paused), and returns the highest-priority one as it is now. A step up
+/// unmutes. Writes directly, so the next notch reads the new level: call it
+/// off the UI thread. `None` when none of them has a session any more.
 pub fn step_app_volume(keys: &[String], steps: i32, step: u8) -> Option<AppVolume> {
     let _com = crate::ComApartment::join_mta().ok()?;
-    let (endpoint_id, sessions) = sessions(None);
+    let (defaults, sessions) = all_render_sessions(false);
     let matching: Vec<Session> = sessions
         .into_iter()
         .filter(|session| !session.system && keys.contains(&session.key))
         .collect();
-    let first = matching.first()?;
-    let level = unsafe { first.volume.GetMasterVolume() }.unwrap_or(1.0);
-    let muted = unsafe { first.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
-    let current = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
-    let target = snap_step(current, steps, i32::from(step.clamp(1, 100)));
-    let unmute = muted && steps > 0;
-    for session in &matching {
-        let _ = unsafe {
-            session
-                .volume
-                .SetMasterVolume(target as f32 / 100.0, std::ptr::null())
+    let groups = target_endpoint_groups(
+        matching,
+        &defaults,
+        |session| &session.endpoint_id,
+        |session| session.active,
+    );
+    let mut primary: Option<AppVolume> = None;
+    for group in &groups {
+        let Some(first) = group.first() else {
+            continue;
         };
-        if unmute {
-            let _ = unsafe { session.volume.SetMute(false, std::ptr::null()) };
+        let level = unsafe { first.volume.GetMasterVolume() }.unwrap_or(1.0);
+        let muted = unsafe { first.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+        let (target, unmute) = step_level_and_mute(level, muted, steps, step);
+        for session in group {
+            let _ = unsafe {
+                session
+                    .volume
+                    .SetMasterVolume(f32::from(target) / 100.0, std::ptr::null())
+            };
+            if unmute {
+                let _ = unsafe { session.volume.SetMute(false, std::ptr::null()) };
+            }
+        }
+        if primary.is_none() {
+            primary = Some(AppVolume {
+                key: first.key.clone(),
+                endpoint_id: first.endpoint_id.clone(),
+                name: session_app_name(first),
+                icon_path: first.path.clone(),
+                percent: target,
+                muted: muted && !unmute,
+                system: false,
+            });
         }
     }
-    let name = if first.display_name.is_empty() {
-        app_name(first.pid, first.path.as_deref())
-    } else {
-        first.display_name.clone()
-    };
-    Some(AppVolume {
-        key: first.key.clone(),
-        endpoint_id,
-        name,
-        icon_path: first.path.clone(),
-        percent: target as u8,
-        muted: muted && !unmute,
-        system: false,
-    })
+    primary
 }
 
 /// `current` moved by `steps` grid lines of `step`, within 0..=100. Off-grid
@@ -312,7 +446,14 @@ fn snap_step(current: i32, steps: i32, step: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::snap_step;
+    use super::{RenderDefaults, snap_step, step_level_and_mute, target_endpoint_groups};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct StubSession {
+        id: &'static str,
+        endpoint: &'static str,
+        active: bool,
+    }
 
     #[test]
     fn steps_snap_onto_the_grid() {
@@ -322,6 +463,144 @@ mod tests {
         assert_eq!(snap_step(40, -2, 5), 30);
         assert_eq!(snap_step(99, 3, 2), 100);
         assert_eq!(snap_step(1, -1, 2), 0);
+    }
+
+    #[test]
+    fn active_session_on_virtual_cable_skips_inactive_default_session() {
+        let defaults = RenderDefaults {
+            console: Some("speakers".into()),
+            communications: Some("headset".into()),
+        };
+        let groups = target_endpoint_groups(
+            vec![
+                StubSession {
+                    id: "stale",
+                    endpoint: "speakers",
+                    active: false,
+                },
+                StubSession {
+                    id: "cable",
+                    endpoint: "vb-cable",
+                    active: true,
+                },
+            ],
+            &defaults,
+            |item| item.endpoint,
+            |item| item.active,
+        );
+        assert_eq!(
+            groups,
+            vec![vec![StubSession {
+                id: "cable",
+                endpoint: "vb-cable",
+                active: true,
+            }]]
+        );
+    }
+
+    #[test]
+    fn paused_session_on_virtual_cable_is_still_targeted() {
+        let defaults = RenderDefaults {
+            console: Some("speakers".into()),
+            communications: None,
+        };
+        let groups = target_endpoint_groups(
+            vec![StubSession {
+                id: "paused-cable",
+                endpoint: "vb-cable",
+                active: false,
+            }],
+            &defaults,
+            |item| item.endpoint,
+            |item| item.active,
+        );
+        assert_eq!(
+            groups,
+            vec![vec![StubSession {
+                id: "paused-cable",
+                endpoint: "vb-cable",
+                active: false,
+            }]]
+        );
+    }
+
+    #[test]
+    fn active_session_sorts_first_within_endpoint_and_groups_follow_default_priority() {
+        let defaults = RenderDefaults {
+            console: Some("speakers".into()),
+            communications: Some("headset".into()),
+        };
+        let groups = target_endpoint_groups(
+            vec![
+                StubSession {
+                    id: "cable-b",
+                    endpoint: "cable-b",
+                    active: true,
+                },
+                StubSession {
+                    id: "headset",
+                    endpoint: "headset",
+                    active: true,
+                },
+                StubSession {
+                    id: "speakers-idle",
+                    endpoint: "speakers",
+                    active: false,
+                },
+                StubSession {
+                    id: "speakers-live",
+                    endpoint: "speakers",
+                    active: true,
+                },
+                StubSession {
+                    id: "cable-a",
+                    endpoint: "cable-a",
+                    active: true,
+                },
+            ],
+            &defaults,
+            |item| item.endpoint,
+            |item| item.active,
+        );
+        assert_eq!(
+            groups,
+            vec![
+                vec![
+                    StubSession {
+                        id: "speakers-live",
+                        endpoint: "speakers",
+                        active: true,
+                    },
+                    StubSession {
+                        id: "speakers-idle",
+                        endpoint: "speakers",
+                        active: false,
+                    },
+                ],
+                vec![StubSession {
+                    id: "headset",
+                    endpoint: "headset",
+                    active: true,
+                }],
+                vec![StubSession {
+                    id: "cable-a",
+                    endpoint: "cable-a",
+                    active: true,
+                }],
+                vec![StubSession {
+                    id: "cable-b",
+                    endpoint: "cable-b",
+                    active: true,
+                }],
+            ]
+        );
+    }
+
+    #[test]
+    fn step_level_and_mute_unmutes_only_on_positive_steps() {
+        assert_eq!(step_level_and_mute(0.40, true, 1, 5), (45, true));
+        assert_eq!(step_level_and_mute(0.40, true, -1, 5), (35, false));
+        assert_eq!(step_level_and_mute(0.37, false, 1, 2), (38, false));
     }
 }
 

@@ -302,11 +302,7 @@ impl Windows {
 }
 
 fn scan(automation: &IUIAutomation, condition: &IUIAutomationCondition) {
-    let live: Vec<(String, String)> = volume_sessions::app_volumes(None)
-        .into_iter()
-        .filter(|app| !app.system)
-        .map(|app| (app.key, app.name))
-        .collect();
+    let live = volume_sessions::all_render_app_names();
     let mut windows = Windows(None);
     let mut buttons = Vec::new();
     for taskbar in taskbar_windows() {
@@ -383,6 +379,15 @@ fn button_keys(
     } else {
         return Vec::new();
     };
+    match_live_keys(&paths, name, by_id, live)
+}
+
+fn match_live_keys(
+    paths: &[String],
+    name: &str,
+    by_id: bool,
+    live: &[(String, String)],
+) -> Vec<String> {
     let mut keys: Vec<String> = live
         .iter()
         .filter(|(key, _)| paths.iter().any(|path| path == key))
@@ -399,6 +404,7 @@ fn button_keys(
                 .map(|(key, _)| key.clone()),
         );
     }
+    keys.sort();
     keys.dedup();
     keys
 }
@@ -567,7 +573,7 @@ fn package_app_id(pid: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{button_app_name, running_windows};
+    use super::{button_app_name, match_live_keys, running_windows};
 
     #[test]
     fn window_count_from_button_label() {
@@ -582,5 +588,51 @@ mod tests {
         assert_eq!(button_app_name("Discord - 1 running window"), "Discord");
         assert_eq!(button_app_name("Telegram - 3 running windows"), "Telegram");
         assert_eq!(button_app_name("Spotify"), "Spotify");
+    }
+
+    #[test]
+    fn match_live_keys_deduplicates_and_sorts_across_endpoints() {
+        let live = vec![
+            (
+                "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
+                "Discord".to_string(),
+            ),
+            (
+                "c:\\apps\\obs\\obs64.exe".to_string(),
+                "OBS Studio".to_string(),
+            ),
+            (
+                "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
+                "Discord Voice".to_string(),
+            ),
+            (
+                "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
+                "Discord".to_string(),
+            ),
+        ];
+
+        assert_eq!(
+            match_live_keys(
+                &[
+                    "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
+                    "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
+                ],
+                "Discord",
+                true,
+                &live,
+            ),
+            vec![
+                "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
+                "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            match_live_keys(&[], "Discord - 1 running window", false, &live),
+            vec![
+                "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
+                "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
+            ]
+        );
     }
 }
