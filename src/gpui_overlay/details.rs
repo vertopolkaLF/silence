@@ -52,6 +52,38 @@ pub(super) fn render(
     };
     match look.detail {
         Detail::None => {}
+        Detail::Sprint => {
+            layer = layer.child(sprint_marks(width, height, scale, ink));
+        }
+        Detail::Mixtape => {
+            layer = layer.child(underline(width, height, scale, ink));
+        }
+        Detail::Signal => {
+            let y = (h - 20.) / 2.;
+            layer = layer
+                .child(line(0., y - 3., 7., 26., ink, 0.04))
+                .child(line(0., y - 1., 5., 22., ink, 0.09))
+                .child(line(0., y, 3., 20., ink, 1.));
+        }
+        Detail::Silk(muted) => {
+            if look.has_icon && !look.has_text {
+                for (i, peak) in [8., 15., 24., 12., 20., 28., 18., 10., 19., 11., 6.]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let beat = (phase * std::f32::consts::TAU * 2. + i as f32 * 1.3).sin();
+                    let bar = if muted { 3. } else { peak * (0.7 + 0.3 * beat) };
+                    layer = layer.child(line(
+                        60. + i as f32 * 6.,
+                        (h - bar) / 2.,
+                        3.,
+                        bar,
+                        if muted { 0xff9189 } else { 0x9fffd6 },
+                        1.,
+                    ));
+                }
+            }
+        }
         Detail::Terminal => {
             // Move one scan-line spacing every 800 ms. Extra rows beyond both
             // edges keep the clipped pattern identical when the offset wraps.
@@ -81,45 +113,16 @@ pub(super) fn render(
             }
         }
         Detail::Cassette => {
-            for x in [5., w - 9.] {
-                for y in [5., h - 9.] {
-                    layer = layer.child(ring(x, y, 4., 0x75664e, 0.65));
-                }
+            // A single three-colour tape label follows the lower corners.
+            for (index, color) in [0xbd5745, 0xdf993c, 0x38817c].into_iter().enumerate() {
+                layer = layer.child(line(index as f32 * w / 3., h - 5., w / 3., 5., color, 1.));
             }
-            layer = layer
-                .child(line(14., 8., w - 28., 3., ink, 0.7))
-                .child(line(14., h - 10., w - 28., 1., 0x75664e, 0.4));
-        }
-        Detail::Arcade => {
-            // Alternating square pixels form the cabinet's lower trim.
-            for x in (6..w.max(6.) as usize - 4).step_by(8) {
-                layer = layer.child(line(x as f32, h - 5., 4., 3., ink, 0.65));
-            }
-            layer = layer.child(line(5., 4., w - 10., 2., 0xffefab, 0.45));
         }
         Detail::Paper => {
             for y in [h / 2. - 12., h / 2. + 12.] {
                 layer = layer.child(line(0., y, w, 1., 0x6c91bc, 0.17));
             }
             layer = layer.child(line(10., 0., 1., h, 0xc75b68, 0.45));
-        }
-        Detail::Frosted => {
-            layer = layer
-                .child(line(18., 3., w - 36., 1., 0xffffff, 0.9))
-                .child(line(22., h - 4., w - 44., 1., 0x7299b8, 0.22));
-        }
-        Detail::Porcelain => {
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(px(4. * scale))
-                    .top(px(4. * scale))
-                    .w(px((width - 8. * scale).max(0.)))
-                    .h(px((height - 8. * scale).max(0.)))
-                    .rounded(px((look.radius - 4.).max(0.) * scale))
-                    .border_1()
-                    .border_color(color_alpha(0x8ca1c9, 0.3)),
-            );
         }
         Detail::Radar => {
             let center_x = if look.has_icon && look.has_text {
@@ -145,6 +148,23 @@ pub(super) fn render(
         }
     }
     layer
+}
+
+pub(super) fn sprint_marks(width: f32, height: f32, scale: f32, ink: u32) -> Div {
+    let x = width / scale - 30.;
+    let y = (height / scale - 26.) / 2.;
+    let strokes = [x, x + 10.].map(|x| {
+        vec![(x, y + 26.), (x + 7., y), (x + 13., y), (x + 6., y + 26.)]
+    });
+    div().absolute().inset_0().child(painted(strokes.into(), width, height, scale, ink, 1.))
+}
+
+pub(super) fn underline(width: f32, height: f32, scale: f32, ink: u32) -> Div {
+    let w = width / scale;
+    let y = height / scale - 6.;
+    let stroke = vec![(w * 0.06, y), (w * 0.32, y - 3.), (w * 0.8, y - 5.),
+        (w * 0.95, y - 4.), (w * 0.64, y - 2.), (w * 0.27, y)];
+    div().absolute().inset_0().child(painted(vec![stroke], width, height, scale, ink, 1.))
 }
 
 fn painted(

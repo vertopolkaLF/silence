@@ -5,7 +5,7 @@ use gpui_util::ResultExt;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::DwmFlush, Gdi::*},
         System::SystemServices::*,
         UI::{
             Controls::*,
@@ -135,10 +135,19 @@ impl WindowsWindowInner {
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
             }
-            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
-            WM_XBUTTONDOWN => {
+            // Treat client double clicks as mouse-down events too: `native_overlay`
+            // adds `CS_DBLCLKS` to the shared window class, so rapid clicks on any
+            // GPUI window arrive as `WM_*BUTTONDBLCLK` instead of `WM_*BUTTONDOWN`.
+            WM_LBUTTONDBLCLK | WM_LBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Left, lparam)
+            }
+            WM_RBUTTONDBLCLK | WM_RBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Right, lparam)
+            }
+            WM_MBUTTONDBLCLK | WM_MBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam)
+            }
+            WM_XBUTTONDBLCLK | WM_XBUTTONDOWN => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
             }
             WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
@@ -337,6 +346,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.destroyed.set(true);
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -1372,6 +1382,16 @@ impl WindowsWindowInner {
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        drop(_guard);
+
+        if self.state.first_frame_presented.get()
+            && let Some(placement) = self.state.show_on_first_draw.take()
+        {
+            unsafe {
+                let _ = DwmFlush();
+                SetWindowPlacement(handle, &placement).log_err();
+            }
+        }
 
         Some(0)
     }

@@ -1,7 +1,14 @@
 //! Embedded images and fonts for the settings window.
 use anyhow::Result;
-use gpui::{App, AssetSource, SharedString};
-use std::borrow::Cow;
+use gpui::{App, AssetSource, ImageSource, RenderImage, Resource, SharedString};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
@@ -25,14 +32,34 @@ const LOGO_SIZES: &[u32] = &[24, 32, 40, 48, 64, 96, 128, 192, 256];
 /// The app logo for a `logical_px` square at the window's scale factor.
 /// GPUI samples images without mipmaps, so downscaling the 1080px original
 /// to ~30 device pixels aliases badly; pick the smallest copy that covers it.
-pub(crate) fn logo(logical_px: f32, window: &gpui::Window) -> SharedString {
+///
+/// Decoded synchronously into a cached `RenderImage` so the first painted
+/// frame already includes the logo without async pop-in.
+pub(crate) fn logo(logical_px: f32, window: &gpui::Window) -> ImageSource {
     let needed = (logical_px * window.scale_factor()).ceil() as u32;
     let size = LOGO_SIZES
         .iter()
         .copied()
         .find(|size| *size >= needed)
         .unwrap_or(256);
-    SharedString::from(format!("logo/app-{size}.png"))
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<RenderImage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(image) = cache.lock().unwrap().get(&size).cloned() {
+        return ImageSource::Render(image);
+    }
+    let path = format!("logo/app-{size}.png");
+    if let Some(bytes) = embedded_asset(&path)
+        && let Ok(decoded) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+    {
+        let mut bgra = decoded.into_rgba8();
+        for pixel in bgra.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+        cache.lock().unwrap().insert(size, image.clone());
+        return ImageSource::Render(image);
+    }
+    ImageSource::Resource(Resource::Embedded(SharedString::from(path)))
 }
 
 /// Path of a Solar/Iconify icon in `assets/icons`.
@@ -69,19 +96,30 @@ const SETTINGS_FONTS: &[&[u8]] = settings_fonts![
     "BricolageGrotesqueWelcomeCard-600.ttf",
 ];
 
-/// Registers the UI fonts plus the bundled overlay families, which the
-/// overlay font picker previews.
-pub(crate) fn register_fonts(cx: &mut App) {
-    let mut fonts: Vec<Cow<'static, [u8]>> = SETTINGS_FONTS
+static OVERLAY_FONTS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Registers the lightweight UI font subsets needed for the first frame.
+pub(crate) fn register_ui_fonts(cx: &mut App) {
+    let fonts: Vec<Cow<'static, [u8]>> = SETTINGS_FONTS
         .iter()
         .map(|data| Cow::Borrowed(*data))
         .collect();
-    for family in crate::gpui_overlay::fonts::FAMILIES {
-        if let Some(data) = crate::gpui_overlay::fonts::embedded(family) {
-            fonts.push(data);
-        }
-    }
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         eprintln!("settings fonts: {error:#}");
+    }
+}
+
+/// Registers the bundled overlay font families (~6 MB, including Google Sans)
+/// used by the Overlay tab's font picker. Safe to run on a background thread.
+pub(crate) fn register_overlay_fonts(text_system: &gpui::TextSystem) {
+    if OVERLAY_FONTS_REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let fonts: Vec<Cow<'static, [u8]>> = crate::gpui_overlay::fonts::FAMILIES
+        .iter()
+        .filter_map(|family| crate::gpui_overlay::fonts::embedded(family))
+        .collect();
+    if let Err(error) = text_system.add_fonts(fonts) {
+        eprintln!("overlay fonts: {error:#}");
     }
 }

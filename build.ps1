@@ -109,6 +109,11 @@ function Copy-PortableApp {
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cargoTomlPath = Join-Path $repoRoot "Cargo.toml"
 $package = Get-CargoPackageMetadata -CargoTomlPath $cargoTomlPath
+$coreVersionMatch = [regex]::Match($package.Version, '^(?<core>\d+\.\d+\.\d+)')
+if (-not $coreVersionMatch.Success) {
+    throw "Could not extract numeric X.Y.Z version from package version '$($package.Version)'"
+}
+$viVersion = "$($coreVersionMatch.Groups['core'].Value).0"
 $versionRoot = Join-Path $repoRoot ("dist\" + $package.Version)
 $stagingRoot = Join-Path $versionRoot "_staging"
 $safeName = ($package.Name.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
@@ -171,6 +176,7 @@ try {
             Invoke-Checked -FilePath $makensis -Arguments @(
                 "/V2",
                 "/DVERSION=$($package.Version)",
+                "/DVI_VERSION=$viVersion",
                 "/DARCH=$arch",
                 "/DSOURCE_EXE=$builtExe",
                 "/DOUT_FILE=$finalInstallerPath",

@@ -4,7 +4,7 @@
 use std::{env, fmt::Write as _, fs, path::Path};
 
 const EMBEDDED_DIRS: &[&str] = &["icons", "gamepad", "flags", "logo"];
-const EMBEDDED_FILES: &[&str] = &[];
+const EMBEDDED_FILES: &[&str] = &["settings-landscape.svg"];
 
 fn asset_files(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
     for entry in fs::read_dir(directory).unwrap() {
