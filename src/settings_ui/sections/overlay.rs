@@ -938,6 +938,7 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
         crate::HotkeyAction::HoldToUnmute,
         crate::HotkeyAction::HoldToToggle,
         crate::HotkeyAction::HoldToDeafen,
+        crate::HotkeyAction::HoldToMicListen,
         crate::HotkeyAction::HoldToDuckOutput,
         crate::HotkeyAction::IncreaseVolume,
         crate::HotkeyAction::DecreaseVolume,
@@ -991,6 +992,9 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
                 }
                 crate::HotkeyAction::HoldToDeafen => {
                     option.group("Hold to mute").icon("headphones-off-linear")
+                }
+                crate::HotkeyAction::HoldToMicListen => {
+                    option.group("Hold to mute").icon("soundwave-linear")
                 }
                 crate::HotkeyAction::HoldToDuckOutput => {
                     option.group("Hold to mute").icon("volume-small-linear")
@@ -1160,7 +1164,7 @@ pub(crate) fn target_is_valid_for_action(
         | crate::HotkeyAction::ToggleDefaultOutputDevice => {
             output_devices.iter().any(|device| device.id == target)
         }
-        crate::HotkeyAction::ToggleMicListen => {
+        _ if action.uses_mic_only_target() => {
             target != crate::HOTKEY_TARGET_ALL_MICROPHONES
                 && (target.is_empty() || devices.iter().any(|device| device.id == target))
         }

@@ -163,7 +163,7 @@ mod hotkey_action_tests {
                 assert!(action.needs_target());
             }
         }
-        assert_eq!(HotkeyAction::ALL.len(), 35);
+        assert_eq!(HotkeyAction::ALL.len(), 36);
         assert_eq!(
             HotkeyAction::ALL.iter().filter(|a| a.is_mute()).count(),
             6,
@@ -171,7 +171,7 @@ mod hotkey_action_tests {
         );
         assert_eq!(
             HotkeyAction::ALL.iter().filter(|a| a.is_hold()).count(),
-            5
+            6
         );
     }
 }
@@ -498,6 +498,7 @@ pub enum HotkeyAction {
     ToggleDeafen,
     HoldToDeafen,
     ToggleMicListen,
+    HoldToMicListen,
     ToggleOverlayVisibility,
     SetDefaultInputDevice,
     SetDefaultOutputDevice,
@@ -537,6 +538,7 @@ impl HotkeyAction {
         Self::ToggleDeafen,
         Self::HoldToDeafen,
         Self::ToggleMicListen,
+        Self::HoldToMicListen,
         Self::ToggleOverlayVisibility,
         Self::SetDefaultOutputDevice,
         Self::ToggleDefaultOutputDevice,
@@ -576,6 +578,7 @@ impl HotkeyAction {
             Self::ToggleDeafen => "Toggle deafen",
             Self::HoldToDeafen => "Hold to deafen",
             Self::ToggleMicListen => "Toggle listen to mic",
+            Self::HoldToMicListen => "Hold to listen to mic",
             Self::ToggleOverlayVisibility => "Toggle mic overlay",
             Self::SetDefaultInputDevice => "Set input device",
             Self::SetDefaultOutputDevice => "Set output device",
@@ -616,6 +619,7 @@ impl HotkeyAction {
             Self::ToggleDeafen => "ToggleDeafen",
             Self::HoldToDeafen => "HoldToDeafen",
             Self::ToggleMicListen => "ToggleMicListen",
+            Self::HoldToMicListen => "HoldToMicListen",
             Self::ToggleOverlayVisibility => "ToggleOverlayVisibility",
             Self::SetDefaultInputDevice => "SetDefaultInputDevice",
             Self::SetDefaultOutputDevice => "SetDefaultOutputDevice",
@@ -655,6 +659,7 @@ impl HotkeyAction {
             "ToggleDeafen" => Self::ToggleDeafen,
             "HoldToDeafen" => Self::HoldToDeafen,
             "ToggleMicListen" => Self::ToggleMicListen,
+            "HoldToMicListen" => Self::HoldToMicListen,
             "ToggleOverlayVisibility" => Self::ToggleOverlayVisibility,
             "SetDefaultInputDevice" => Self::SetDefaultInputDevice,
             "SetDefaultOutputDevice" => Self::SetDefaultOutputDevice,
@@ -695,6 +700,7 @@ impl HotkeyAction {
                 | Self::HoldToMute
                 | Self::HoldToUnmute
                 | Self::ToggleMicListen
+                | Self::HoldToMicListen
                 | Self::SetDefaultInputDevice
                 | Self::SetDefaultOutputDevice
                 | Self::ToggleDefaultInputDevice
@@ -768,7 +774,7 @@ impl HotkeyAction {
     }
 
     pub fn uses_mic_only_target(self) -> bool {
-        matches!(self, Self::ToggleMicListen)
+        matches!(self, Self::ToggleMicListen | Self::HoldToMicListen)
     }
 
     pub fn is_mute(self) -> bool {
@@ -790,6 +796,7 @@ impl HotkeyAction {
                 | Self::HoldToMute
                 | Self::HoldToUnmute
                 | Self::HoldToDeafen
+                | Self::HoldToMicListen
                 | Self::HoldToDuckOutput
         )
     }
@@ -803,6 +810,7 @@ impl HotkeyAction {
             | Self::HoldToMute
             | Self::HoldToUnmute
             | Self::ToggleMicListen
+            | Self::HoldToMicListen
             | Self::ToggleOverlayVisibility
             | Self::SetDefaultInputDevice
             | Self::ToggleDefaultInputDevice => HotkeyModule::Microphone,
@@ -1122,6 +1130,7 @@ struct AppState {
     active_deafen_holds: Vec<ActiveDeafenHold>,
     ducked_output: Option<DuckedOutput>,
     active_output_duck_holds: Vec<ActiveOutputDuckHold>,
+    active_mic_listen_holds: Vec<ActiveMicListenHold>,
     pending_hold_remutes: HashMap<String, MuteRetry>,
     last_auto_mute_attempt: Option<(String, InputActivity)>,
     auto_muted_endpoint: Option<String>,
@@ -1392,6 +1401,14 @@ struct ActiveOutputDuckHold {
     id: String,
     device_id: String,
     previous_level: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveMicListenHold {
+    id: String,
+    endpoint_id: String,
+    previous_enabled: bool,
+    listen_target: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2532,6 +2549,7 @@ impl Default for AppState {
             active_deafen_holds: Vec::new(),
             ducked_output: None,
             active_output_duck_holds: Vec::new(),
+            active_mic_listen_holds: Vec::new(),
             pending_hold_remutes: HashMap::new(),
             last_auto_mute_attempt: None,
             auto_muted_endpoint: None,

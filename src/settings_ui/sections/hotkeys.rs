@@ -957,6 +957,7 @@ impl ActionCategory {
                 ToggleDeafen,
                 HoldToDeafen,
                 ToggleMicListen,
+                HoldToMicListen,
                 ToggleOverlayVisibility,
             ],
             Self::Volume => &[
@@ -1011,6 +1012,7 @@ fn action_search_keywords(action: crate::HotkeyAction) -> &'static str {
         HoldToToggle | HoldToMute | HoldToUnmute => "ptt push to talk mic microphone hold",
         ToggleDeafen | HoldToDeafen => "deafen silence all mute everything both",
         ToggleMicListen => "listen monitor sidetone playback loopback streamer",
+        HoldToMicListen => "listen monitor sidetone playback loopback streamer hold",
         ToggleOverlayVisibility => "overlay hide show indicator hud screen share",
         IncreaseVolume | DecreaseVolume | SetVolume => "output master speaker level",
         ToggleOutputMute => "speaker sound mute output",
@@ -1044,7 +1046,7 @@ fn action_icon(action: crate::HotkeyAction) -> &'static str {
         HoldToMute => "hand-stars-linear",
         HoldToToggle => "oven-mitts-linear",
         ToggleDeafen | HoldToDeafen => "headphones-off-linear",
-        ToggleMicListen => "soundwave-linear",
+        ToggleMicListen | HoldToMicListen => "soundwave-linear",
         ToggleOverlayVisibility => "eye-closed-linear",
         SetDefaultOutputDevice => "speaker-minimalistic-linear",
         ToggleDefaultOutputDevice | ToggleDefaultInputDevice => "transfer-horizontal-linear",
@@ -1312,7 +1314,7 @@ fn target_is_valid_for_action(
         | crate::HotkeyAction::ToggleDefaultOutputDevice => {
             output_devices.iter().any(|device| device.id == target)
         }
-        crate::HotkeyAction::ToggleMicListen => {
+        _ if action.uses_mic_only_target() => {
             target != crate::HOTKEY_TARGET_ALL_MICROPHONES
                 && (target.is_empty() || devices.iter().any(|device| device.id == target))
         }

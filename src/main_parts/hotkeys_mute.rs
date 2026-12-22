@@ -532,6 +532,10 @@ enum HotkeyRequest {
     ToggleMicListen {
         target: Option<String>,
     },
+    StartHoldMicListen {
+        id: String,
+        target: Option<String>,
+    },
     ToggleOverlayVisibility,
     SetDefaultInput {
         target: Option<String>,
@@ -619,6 +623,10 @@ fn hotkey_action_request(hotkey: &HotkeyBinding) -> HotkeyRequest {
         HotkeyAction::ToggleMicListen => HotkeyRequest::ToggleMicListen {
             target: hotkey.target.clone(),
         },
+        HotkeyAction::HoldToMicListen => HotkeyRequest::StartHoldMicListen {
+            id: hotkey.id.clone(),
+            target: hotkey.target.clone(),
+        },
         HotkeyAction::ToggleOverlayVisibility => HotkeyRequest::ToggleOverlayVisibility,
         HotkeyAction::SetDefaultInputDevice => HotkeyRequest::SetDefaultInput {
             target: hotkey.target.clone(),
@@ -698,7 +706,7 @@ fn hotkey_request_allowed(action: &HotkeyRequest) -> bool {
         HotkeyRequest::ToggleDeafen | HotkeyRequest::StartHoldDeafen { .. } => {
             module_enabled(HotkeyAction::ToggleDeafen.module())
         }
-        HotkeyRequest::ToggleMicListen { .. } => {
+        HotkeyRequest::ToggleMicListen { .. } | HotkeyRequest::StartHoldMicListen { .. } => {
             module_enabled(HotkeyAction::ToggleMicListen.module())
         }
         HotkeyRequest::ToggleOverlayVisibility => {
@@ -760,6 +768,9 @@ pub(crate) fn run_overlay_action(binding: OverlayActionBinding) {
             muted: false,
         },
         HotkeyAction::HoldToDeafen => HotkeyRequest::ToggleDeafen,
+        HotkeyAction::HoldToMicListen => HotkeyRequest::ToggleMicListen {
+            target: binding.target.clone(),
+        },
         HotkeyAction::HoldToDuckOutput => HotkeyRequest::ToggleOutputDuck {
             target: binding.target.clone(),
         },
@@ -795,6 +806,9 @@ fn run_hotkey_action(action: HotkeyRequest) {
         HotkeyRequest::ToggleDeafen => toggle_deafen(),
         HotkeyRequest::StartHoldDeafen { id } => start_hold_deafen(&id),
         HotkeyRequest::ToggleMicListen { target } => toggle_mic_listen(target.as_deref()),
+        HotkeyRequest::StartHoldMicListen { id, target } => {
+            start_hold_mic_listen(&id, target.as_deref());
+        }
         HotkeyRequest::ToggleOverlayVisibility => toggle_overlay_visibility(),
         HotkeyRequest::SetDefaultInput { target } => {
             if let Some(device_id) = target {
@@ -1259,6 +1273,119 @@ fn toggle_mic_listen(target: Option<&str>) {
     }
 }
 
+fn start_hold_mic_listen(id: &str, target: Option<&str>) {
+    if !microphone_module_enabled() {
+        return;
+    }
+    {
+        let state = STATE.lock().unwrap();
+        let down = (state.hotkeys_down.contains(id) && !state.keyboard_holds_released.contains(id))
+            || state.gamepad_hotkeys_down.contains(id);
+        let same_binding = state.hotkeys.iter().any(|binding| {
+            binding.id == id
+                && binding.action == HotkeyAction::HoldToMicListen
+                && binding.target.as_deref() == target
+        });
+        if hotkeys_blocked(&state)
+            || !down
+            || !same_binding
+            || state
+                .active_mic_listen_holds
+                .iter()
+                .any(|hold| hold.id == id)
+        {
+            return;
+        }
+    }
+    let resolved_target = target.filter(|id| !id.is_empty());
+    let Ok((_, endpoint_id)) = capture_volume_with_id(resolved_target) else {
+        eprintln!("failed to resolve capture device for hold listen");
+        return;
+    };
+    let Ok((previous_enabled, listen_target)) = audio_devices::read_device_listen(&endpoint_id)
+    else {
+        eprintln!("failed to read listen state for capture device {endpoint_id}");
+        return;
+    };
+    if !previous_enabled {
+        match audio_devices::set_device_listen(&endpoint_id, true, &listen_target) {
+            Ok(()) => {
+                notify_settings_device_properties_changed();
+                show_status_osd("Mic monitoring on", volume_osd::DeviceKind::Microphone);
+            }
+            Err(audio_devices::ListenError::AccessDenied) => {
+                eprintln!("failed to enable mic listen for hold: access denied");
+                show_status_osd(
+                    "Listen requires administrator",
+                    volume_osd::DeviceKind::Microphone,
+                );
+                return;
+            }
+            Err(audio_devices::ListenError::Other(err)) => {
+                eprintln!("failed to enable mic listen for hold: {err:?}");
+                return;
+            }
+        }
+    }
+    STATE
+        .lock()
+        .unwrap()
+        .active_mic_listen_holds
+        .push(ActiveMicListenHold {
+            id: id.to_string(),
+            endpoint_id,
+            previous_enabled,
+            listen_target,
+        });
+}
+
+fn release_mic_listen_hold(id: &str) {
+    let restore = {
+        let mut state = STATE.lock().unwrap();
+        let Some(index) = state
+            .active_mic_listen_holds
+            .iter()
+            .position(|hold| hold.id == id)
+        else {
+            return;
+        };
+        let hold = state.active_mic_listen_holds.remove(index);
+        let successor = state.active_mic_listen_holds[index..]
+            .iter_mut()
+            .find(|h| h.endpoint_id == hold.endpoint_id);
+        if let Some(next) = successor {
+            next.previous_enabled = hold.previous_enabled;
+            next.listen_target = hold.listen_target;
+            None
+        } else if !hold.previous_enabled {
+            Some((hold.endpoint_id, hold.listen_target))
+        } else {
+            None
+        }
+    };
+    if let Some((endpoint_id, stored_target)) = restore {
+        let target = audio_devices::read_device_listen(&endpoint_id)
+            .map(|(_, current_target)| current_target)
+            .unwrap_or(stored_target);
+        match audio_devices::set_device_listen(&endpoint_id, false, &target) {
+            Ok(()) => {
+                notify_settings_device_properties_changed();
+                show_status_osd("Mic monitoring off", volume_osd::DeviceKind::Microphone);
+            }
+            Err(audio_devices::ListenError::AccessDenied) => {
+                eprintln!("failed to disable mic listen after hold: access denied");
+                show_status_osd(
+                    "Listen requires administrator",
+                    volume_osd::DeviceKind::Microphone,
+                );
+            }
+            Err(audio_devices::ListenError::Other(err)) => {
+                eprintln!("failed to disable mic listen after hold: {err:?}");
+            }
+        }
+    }
+}
+
 fn toggle_overlay_visibility() {
     match config_transaction(|config| {
         config.overlay.enabled = !config.overlay.enabled;
@@ -1288,6 +1415,13 @@ fn release_all_hold_hotkeys() {
             .chain(
                 state
                     .active_output_duck_holds
+                    .iter()
+                    .rev()
+                    .map(|h| h.id.clone()),
+            )
+            .chain(
+                state
+                    .active_mic_listen_holds
                     .iter()
                     .rev()
                     .map(|h| h.id.clone()),
@@ -1581,6 +1715,7 @@ fn release_hold_hotkey(id: &str) {
     release_mic_hold_hotkey(id);
     release_deafen_hold(id);
     release_output_duck_hold(id);
+    release_mic_listen_hold(id);
 }
 
 fn release_mic_hold_hotkey(id: &str) {
