@@ -763,6 +763,22 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
                 .filter(|hold| !unchanged.contains(&hold.id))
                 .map(|hold| hold.id.clone()),
         );
+        holds_to_release.extend(
+            state
+                .active_deafen_holds
+                .iter()
+                .rev()
+                .filter(|hold| !unchanged.contains(&hold.id))
+                .map(|hold| hold.id.clone()),
+        );
+        holds_to_release.extend(
+            state
+                .active_output_duck_holds
+                .iter()
+                .rev()
+                .filter(|hold| !unchanged.contains(&hold.id))
+                .map(|hold| hold.id.clone()),
+        );
     }
     state.shortcut = config.shortcut.clone();
     state.hotkeys = config.hotkeys.clone();

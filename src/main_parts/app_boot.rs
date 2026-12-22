@@ -120,6 +120,18 @@ pub(crate) fn notify_config_changed() {
     }
 }
 
+/// Tells the open settings window that an endpoint's properties changed.
+pub(crate) fn notify_settings_device_properties_changed() {
+    let title = wide(SETTINGS_WINDOW_TITLE);
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) }
+        && !hwnd.0.is_null()
+    {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_DEVICE_PROPERTIES_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Settings "Move OSD" toggle.
 pub(crate) fn request_volume_osd_positioning(active: bool) {
     if let Some(hwnd) = hidden_window() {

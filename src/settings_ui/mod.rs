@@ -41,6 +41,7 @@ pub(crate) struct SettingsSnapshot {
     pub all_input_devices: Vec<crate::audio_devices::DeviceEntry>,
     pub all_output_devices: Vec<crate::audio_devices::DeviceEntry>,
     pub mic_using_apps: Vec<crate::MicUsingApp>,
+    pub audio_apps: Vec<crate::volume_sessions::SelectableApp>,
     pub overlay_displays: Vec<crate::OverlayDisplay>,
     pub muted: Option<bool>,
 }
@@ -96,6 +97,7 @@ impl SettingsSnapshot {
             all_input_devices,
             all_output_devices,
             mic_using_apps: crate::current_mic_using_apps(),
+            audio_apps: crate::volume_sessions::list_selectable_apps(),
             overlay_displays: crate::overlay_displays(),
             muted: snapshot_mute(&config),
             config,
@@ -313,6 +315,22 @@ impl SettingsApp {
                 self.set_mica(mica, cx);
             }
         }
+    }
+
+    pub fn refresh_audio_apps(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async move { crate::volume_sessions::list_selectable_apps() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if apps != app.snapshot.audio_apps {
+                    app.snapshot.audio_apps = apps;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {

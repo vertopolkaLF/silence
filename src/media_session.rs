@@ -48,6 +48,9 @@ use windows::{
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         },
         UI::{
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+            },
             Shell::{
                 FOLDERID_AppsFolder, IShellItem2, KF_FLAG_DEFAULT,
                 PropertiesSystem::{IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow},
@@ -147,6 +150,8 @@ pub struct NowPlaying {
 
 enum Wake {
     Key(MediaKey, Instant),
+    Command(MediaKey, Instant),
+    ShowNowPlaying,
     Sessions,
     Changed,
 }
@@ -207,6 +212,70 @@ pub fn media_key(key: MediaKey) {
         && let Some(wake) = wake.as_ref()
     {
         let _ = wake.send(Wake::Key(key, now));
+    }
+}
+
+/// Send a media transport command via GSMTC, falling back to a synthetic media key.
+pub fn send_command(key: MediaKey) {
+    start();
+    if let Ok(wake) = WAKE.lock()
+        && let Some(wake) = wake.as_ref()
+    {
+        let _ = wake.send(Wake::Command(key, Instant::now()));
+    }
+}
+
+/// Explicitly show the current track on the music OSD regardless of event toggles.
+pub fn show_now_playing() {
+    start();
+    if let Ok(wake) = WAKE.lock()
+        && let Some(wake) = wake.as_ref()
+    {
+        let _ = wake.send(Wake::ShowNowPlaying);
+    }
+}
+
+fn send_synthetic_media_key(key: MediaKey) {
+    let vk = match key {
+        MediaKey::PlayPause | MediaKey::Play | MediaKey::Pause => 0xB3u16,
+        MediaKey::Next => 0xB0u16,
+        MediaKey::Previous => 0xB1u16,
+        MediaKey::Stop => 0xB2u16,
+    };
+    let make_input = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: crate::SILENCE_SYNTHETIC_KEY_EXTRA_INFO,
+            },
+        },
+    };
+    let inputs = [make_input(Default::default()), make_input(KEYEVENTF_KEYUP)];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+fn dispatch_media_command(manager: &Manager, key: MediaKey) {
+    let sent = current_session(manager)
+        .and_then(|session| {
+            let op = match key {
+                MediaKey::PlayPause => session.TryTogglePlayPauseAsync(),
+                MediaKey::Play => session.TryPlayAsync(),
+                MediaKey::Pause => session.TryPauseAsync(),
+                MediaKey::Next => session.TrySkipNextAsync(),
+                MediaKey::Previous => session.TrySkipPreviousAsync(),
+                MediaKey::Stop => session.TryStopAsync(),
+            };
+            op.and_then(|op| op.get()).ok()
+        })
+        .unwrap_or(false);
+    if !sent {
+        send_synthetic_media_key(key);
     }
 }
 
@@ -431,6 +500,7 @@ fn watch(wake: &flume::Sender<Wake>, woken: &flume::Receiver<Wake>) -> windows::
             thread::sleep(SETTLE);
         }
         let mut resubscribe = false;
+        let mut force_show = false;
         for wake in first.into_iter().chain(woken.try_iter()) {
             match wake {
                 Wake::Key(key, at) => {
@@ -443,6 +513,18 @@ fn watch(wake: &flume::Sender<Wake>, woken: &flume::Receiver<Wake>) -> windows::
                         shown: false,
                     });
                 }
+                Wake::Command(key, at) => {
+                    pending = Some(PendingKey {
+                        key,
+                        at,
+                        before: current
+                            .as_ref()
+                            .map(|snapshot| (snapshot.key.clone(), snapshot.playing())),
+                        shown: false,
+                    });
+                    dispatch_media_command(&manager, key);
+                }
+                Wake::ShowNowPlaying => force_show = true,
                 Wake::Sessions => resubscribe = true,
                 Wake::Changed => {}
             }
@@ -455,6 +537,22 @@ fn watch(wake: &flume::Sender<Wake>, woken: &flume::Receiver<Wake>) -> windows::
         let next = read_current(&manager, &mut cache);
         publish(next.as_ref());
         let now = Instant::now();
+        if force_show
+            && let Some(snapshot) = next.as_ref()
+        {
+            crate::show_now_playing_osd(snapshot.track.clone(), snapshot.playing());
+            shown = Some(Shown {
+                at: now,
+                action: if snapshot.playing() {
+                    MediaAction::Play
+                } else {
+                    MediaAction::Pause
+                },
+                key: snapshot.key.clone(),
+                playing: snapshot.playing(),
+                has_cover: snapshot.track.cover.is_some(),
+            });
+        }
         if pending
             .as_ref()
             .is_some_and(|pending| now.duration_since(pending.at) >= KEY_WINDOW)

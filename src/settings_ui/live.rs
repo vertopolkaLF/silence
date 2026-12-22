@@ -154,6 +154,11 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                     app.snapshot.mic_using_apps = apps;
                     cx.notify();
                 }
+                if app.sections.hotkeys.is_modal_open()
+                    || app.sections.overlay.is_editor_open()
+                {
+                    app.refresh_audio_apps(cx);
+                }
             });
             if alive.is_err() {
                 break;

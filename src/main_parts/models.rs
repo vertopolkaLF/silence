@@ -134,6 +134,49 @@ impl Shortcut {
 }
 
 #[cfg(test)]
+mod hotkey_action_tests {
+    use super::*;
+
+    #[test]
+    fn all_actions_round_trip_ids_and_keep_invariants() {
+        let mut ids = HashSet::new();
+        for &action in HotkeyAction::ALL {
+            let id = action.id();
+            assert!(ids.insert(id), "duplicate action id {id}");
+            assert_eq!(HotkeyAction::from_id(id), action);
+            if action.needs_second_target() {
+                assert!(action.needs_target());
+            }
+            if action.uses_app_target() {
+                assert!(action.needs_target());
+                assert!(!action.uses_volume_target());
+            }
+            if action.uses_volume_second_target() {
+                assert!(action.uses_app_target());
+                assert!(action.needs_second_target());
+                assert!(!action.needs_second_device_target());
+            }
+            if action.needs_second_device_target() {
+                assert!(action.needs_second_target());
+            }
+            if action.uses_mic_only_target() {
+                assert!(action.needs_target());
+            }
+        }
+        assert_eq!(HotkeyAction::ALL.len(), 35);
+        assert_eq!(
+            HotkeyAction::ALL.iter().filter(|a| a.is_mute()).count(),
+            6,
+            "is_mute must only match the 6 mic mute actions for indicator auto-selection"
+        );
+        assert_eq!(
+            HotkeyAction::ALL.iter().filter(|a| a.is_hold()).count(),
+            5
+        );
+    }
+}
+
+#[cfg(test)]
 mod shortcut_matching_tests {
     use super::*;
 
@@ -452,6 +495,10 @@ pub enum HotkeyAction {
     HoldToToggle,
     HoldToMute,
     HoldToUnmute,
+    ToggleDeafen,
+    HoldToDeafen,
+    ToggleMicListen,
+    ToggleOverlayVisibility,
     SetDefaultInputDevice,
     SetDefaultOutputDevice,
     ToggleDefaultInputDevice,
@@ -460,6 +507,19 @@ pub enum HotkeyAction {
     IncreaseVolume,
     DecreaseVolume,
     ToggleOutputMute,
+    ToggleOutputDuck,
+    HoldToDuckOutput,
+    OpenVolumePopup,
+    ToggleAppMute,
+    IncreaseAppVolume,
+    DecreaseAppVolume,
+    SetAppVolume,
+    MuteAllExceptActiveApp,
+    UnmuteAllApps,
+    MediaPlayPause,
+    MediaNextTrack,
+    MediaPreviousTrack,
+    ShowNowPlaying,
     NextOutputDevice,
     PreviousOutputDevice,
     OpenSettings,
@@ -474,6 +534,10 @@ impl HotkeyAction {
         Self::HoldToToggle,
         Self::HoldToMute,
         Self::HoldToUnmute,
+        Self::ToggleDeafen,
+        Self::HoldToDeafen,
+        Self::ToggleMicListen,
+        Self::ToggleOverlayVisibility,
         Self::SetDefaultOutputDevice,
         Self::ToggleDefaultOutputDevice,
         Self::SetDefaultInputDevice,
@@ -482,6 +546,19 @@ impl HotkeyAction {
         Self::IncreaseVolume,
         Self::DecreaseVolume,
         Self::ToggleOutputMute,
+        Self::ToggleOutputDuck,
+        Self::HoldToDuckOutput,
+        Self::OpenVolumePopup,
+        Self::ToggleAppMute,
+        Self::IncreaseAppVolume,
+        Self::DecreaseAppVolume,
+        Self::SetAppVolume,
+        Self::MuteAllExceptActiveApp,
+        Self::UnmuteAllApps,
+        Self::MediaPlayPause,
+        Self::MediaNextTrack,
+        Self::MediaPreviousTrack,
+        Self::ShowNowPlaying,
         Self::NextOutputDevice,
         Self::PreviousOutputDevice,
         Self::OpenSettings,
@@ -496,6 +573,10 @@ impl HotkeyAction {
             Self::HoldToToggle => "Hold to toggle state",
             Self::HoldToMute => "Hold to mute",
             Self::HoldToUnmute => "Hold to unmute",
+            Self::ToggleDeafen => "Toggle deafen",
+            Self::HoldToDeafen => "Hold to deafen",
+            Self::ToggleMicListen => "Toggle listen to mic",
+            Self::ToggleOverlayVisibility => "Toggle mic overlay",
             Self::SetDefaultInputDevice => "Set input device",
             Self::SetDefaultOutputDevice => "Set output device",
             Self::ToggleDefaultInputDevice => "Toggle input device",
@@ -504,6 +585,19 @@ impl HotkeyAction {
             Self::IncreaseVolume => "Increase volume",
             Self::DecreaseVolume => "Decrease volume",
             Self::ToggleOutputMute => "Toggle output mute",
+            Self::ToggleOutputDuck => "Toggle dim output",
+            Self::HoldToDuckOutput => "Hold to dim output",
+            Self::OpenVolumePopup => "Open volume popup",
+            Self::ToggleAppMute => "Toggle app mute",
+            Self::IncreaseAppVolume => "Increase app volume",
+            Self::DecreaseAppVolume => "Decrease app volume",
+            Self::SetAppVolume => "Set app volume",
+            Self::MuteAllExceptActiveApp => "Mute all except active app",
+            Self::UnmuteAllApps => "Unmute all apps",
+            Self::MediaPlayPause => "Play / Pause",
+            Self::MediaNextTrack => "Next track",
+            Self::MediaPreviousTrack => "Previous track",
+            Self::ShowNowPlaying => "Show now playing",
             Self::NextOutputDevice => "Next output device",
             Self::PreviousOutputDevice => "Previous output device",
             Self::OpenSettings => "Open settings",
@@ -519,6 +613,10 @@ impl HotkeyAction {
             Self::HoldToToggle => "HoldToToggle",
             Self::HoldToMute => "HoldToMute",
             Self::HoldToUnmute => "HoldToUnmute",
+            Self::ToggleDeafen => "ToggleDeafen",
+            Self::HoldToDeafen => "HoldToDeafen",
+            Self::ToggleMicListen => "ToggleMicListen",
+            Self::ToggleOverlayVisibility => "ToggleOverlayVisibility",
             Self::SetDefaultInputDevice => "SetDefaultInputDevice",
             Self::SetDefaultOutputDevice => "SetDefaultOutputDevice",
             Self::ToggleDefaultInputDevice => "ToggleDefaultInputDevice",
@@ -527,6 +625,19 @@ impl HotkeyAction {
             Self::IncreaseVolume => "IncreaseVolume",
             Self::DecreaseVolume => "DecreaseVolume",
             Self::ToggleOutputMute => "ToggleOutputMute",
+            Self::ToggleOutputDuck => "ToggleOutputDuck",
+            Self::HoldToDuckOutput => "HoldToDuckOutput",
+            Self::OpenVolumePopup => "OpenVolumePopup",
+            Self::ToggleAppMute => "ToggleAppMute",
+            Self::IncreaseAppVolume => "IncreaseAppVolume",
+            Self::DecreaseAppVolume => "DecreaseAppVolume",
+            Self::SetAppVolume => "SetAppVolume",
+            Self::MuteAllExceptActiveApp => "MuteAllExceptActiveApp",
+            Self::UnmuteAllApps => "UnmuteAllApps",
+            Self::MediaPlayPause => "MediaPlayPause",
+            Self::MediaNextTrack => "MediaNextTrack",
+            Self::MediaPreviousTrack => "MediaPreviousTrack",
+            Self::ShowNowPlaying => "ShowNowPlaying",
             Self::NextOutputDevice => "NextOutputDevice",
             Self::PreviousOutputDevice => "PreviousOutputDevice",
             Self::OpenSettings => "OpenSettings",
@@ -541,6 +652,10 @@ impl HotkeyAction {
             "HoldToToggle" => Self::HoldToToggle,
             "HoldToMute" => Self::HoldToMute,
             "HoldToUnmute" => Self::HoldToUnmute,
+            "ToggleDeafen" => Self::ToggleDeafen,
+            "HoldToDeafen" => Self::HoldToDeafen,
+            "ToggleMicListen" => Self::ToggleMicListen,
+            "ToggleOverlayVisibility" => Self::ToggleOverlayVisibility,
             "SetDefaultInputDevice" => Self::SetDefaultInputDevice,
             "SetDefaultOutputDevice" => Self::SetDefaultOutputDevice,
             "ToggleDefaultInputDevice" => Self::ToggleDefaultInputDevice,
@@ -549,6 +664,19 @@ impl HotkeyAction {
             "IncreaseVolume" => Self::IncreaseVolume,
             "DecreaseVolume" => Self::DecreaseVolume,
             "ToggleOutputMute" => Self::ToggleOutputMute,
+            "ToggleOutputDuck" => Self::ToggleOutputDuck,
+            "HoldToDuckOutput" => Self::HoldToDuckOutput,
+            "OpenVolumePopup" => Self::OpenVolumePopup,
+            "ToggleAppMute" => Self::ToggleAppMute,
+            "IncreaseAppVolume" => Self::IncreaseAppVolume,
+            "DecreaseAppVolume" => Self::DecreaseAppVolume,
+            "SetAppVolume" => Self::SetAppVolume,
+            "MuteAllExceptActiveApp" => Self::MuteAllExceptActiveApp,
+            "UnmuteAllApps" => Self::UnmuteAllApps,
+            "MediaPlayPause" => Self::MediaPlayPause,
+            "MediaNextTrack" => Self::MediaNextTrack,
+            "MediaPreviousTrack" => Self::MediaPreviousTrack,
+            "ShowNowPlaying" => Self::ShowNowPlaying,
             "NextOutputDevice" => Self::NextOutputDevice,
             "PreviousOutputDevice" => Self::PreviousOutputDevice,
             "OpenSettings" => Self::OpenSettings,
@@ -566,6 +694,7 @@ impl HotkeyAction {
                 | Self::HoldToToggle
                 | Self::HoldToMute
                 | Self::HoldToUnmute
+                | Self::ToggleMicListen
                 | Self::SetDefaultInputDevice
                 | Self::SetDefaultOutputDevice
                 | Self::ToggleDefaultInputDevice
@@ -573,6 +702,12 @@ impl HotkeyAction {
                 | Self::SetVolume
                 | Self::IncreaseVolume
                 | Self::DecreaseVolume
+                | Self::ToggleOutputDuck
+                | Self::HoldToDuckOutput
+                | Self::ToggleAppMute
+                | Self::IncreaseAppVolume
+                | Self::DecreaseAppVolume
+                | Self::SetAppVolume
         )
     }
 
@@ -589,8 +724,51 @@ impl HotkeyAction {
     pub fn needs_second_target(self) -> bool {
         matches!(
             self,
+            Self::ToggleDefaultInputDevice
+                | Self::ToggleDefaultOutputDevice
+                | Self::IncreaseAppVolume
+                | Self::DecreaseAppVolume
+                | Self::SetAppVolume
+        )
+    }
+
+    pub fn needs_second_device_target(self) -> bool {
+        matches!(
+            self,
             Self::ToggleDefaultInputDevice | Self::ToggleDefaultOutputDevice
         )
+    }
+
+    pub fn uses_app_target(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleAppMute
+                | Self::IncreaseAppVolume
+                | Self::DecreaseAppVolume
+                | Self::SetAppVolume
+        )
+    }
+
+    pub fn uses_volume_target(self) -> bool {
+        matches!(
+            self,
+            Self::SetVolume
+                | Self::IncreaseVolume
+                | Self::DecreaseVolume
+                | Self::ToggleOutputDuck
+                | Self::HoldToDuckOutput
+        )
+    }
+
+    pub fn uses_volume_second_target(self) -> bool {
+        matches!(
+            self,
+            Self::IncreaseAppVolume | Self::DecreaseAppVolume | Self::SetAppVolume
+        )
+    }
+
+    pub fn uses_mic_only_target(self) -> bool {
+        matches!(self, Self::ToggleMicListen)
     }
 
     pub fn is_mute(self) -> bool {
@@ -608,7 +786,11 @@ impl HotkeyAction {
     pub fn is_hold(self) -> bool {
         matches!(
             self,
-            Self::HoldToToggle | Self::HoldToMute | Self::HoldToUnmute
+            Self::HoldToToggle
+                | Self::HoldToMute
+                | Self::HoldToUnmute
+                | Self::HoldToDeafen
+                | Self::HoldToDuckOutput
         )
     }
 
@@ -620,6 +802,8 @@ impl HotkeyAction {
             | Self::HoldToToggle
             | Self::HoldToMute
             | Self::HoldToUnmute
+            | Self::ToggleMicListen
+            | Self::ToggleOverlayVisibility
             | Self::SetDefaultInputDevice
             | Self::ToggleDefaultInputDevice => HotkeyModule::Microphone,
             Self::SetDefaultOutputDevice
@@ -628,9 +812,25 @@ impl HotkeyAction {
             | Self::IncreaseVolume
             | Self::DecreaseVolume
             | Self::ToggleOutputMute
+            | Self::ToggleOutputDuck
+            | Self::HoldToDuckOutput
+            | Self::OpenVolumePopup
+            | Self::ToggleAppMute
+            | Self::IncreaseAppVolume
+            | Self::DecreaseAppVolume
+            | Self::SetAppVolume
+            | Self::MuteAllExceptActiveApp
+            | Self::UnmuteAllApps
             | Self::NextOutputDevice
             | Self::PreviousOutputDevice => HotkeyModule::Volume,
-            Self::OpenSettings | Self::OpenDevices => HotkeyModule::System,
+            Self::OpenSettings
+            | Self::OpenDevices
+            | Self::ToggleDeafen
+            | Self::HoldToDeafen
+            | Self::MediaPlayPause
+            | Self::MediaNextTrack
+            | Self::MediaPreviousTrack
+            | Self::ShowNowPlaying => HotkeyModule::System,
         }
     }
 }
@@ -918,6 +1118,10 @@ struct AppState {
     gamepad_inputs_down: HashSet<GamepadInput>,
     gamepad_hotkeys_down: HashSet<String>,
     active_hold_hotkeys: Vec<ActiveHoldHotkey>,
+    deafen_restore: Option<DeafenRestore>,
+    active_deafen_holds: Vec<ActiveDeafenHold>,
+    ducked_output: Option<DuckedOutput>,
+    active_output_duck_holds: Vec<ActiveOutputDuckHold>,
     pending_hold_remutes: HashMap<String, MuteRetry>,
     last_auto_mute_attempt: Option<(String, InputActivity)>,
     auto_muted_endpoint: Option<String>,
@@ -1160,6 +1364,34 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for AudioDeviceNot
 struct ActiveHoldHotkey {
     id: String,
     endpoints: Vec<(String, bool)>,
+}
+
+#[derive(Clone, Debug)]
+struct DeafenRestore {
+    mic_endpoint: Option<String>,
+    mic_was_muted: bool,
+    output_was_muted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveDeafenHold {
+    id: String,
+    mic_endpoint: Option<(String, bool)>,
+    output_was_muted: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+struct DuckedOutput {
+    device_id: String,
+    previous_level: f32,
+    target_level: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveOutputDuckHold {
+    id: String,
+    device_id: String,
+    previous_level: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2296,6 +2528,10 @@ impl Default for AppState {
             gamepad_inputs_down: HashSet::new(),
             gamepad_hotkeys_down: HashSet::new(),
             active_hold_hotkeys: Vec::new(),
+            deafen_restore: None,
+            active_deafen_holds: Vec::new(),
+            ducked_output: None,
+            active_output_duck_holds: Vec::new(),
             pending_hold_remutes: HashMap::new(),
             last_auto_mute_attempt: None,
             auto_muted_endpoint: None,

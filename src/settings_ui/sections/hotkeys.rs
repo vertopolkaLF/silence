@@ -55,6 +55,12 @@ pub(crate) struct State {
     focus: Option<FocusHandle>,
 }
 
+impl State {
+    pub(crate) fn is_modal_open(&self) -> bool {
+        self.draft.is_some()
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         if self.draft.is_some() {
@@ -124,6 +130,7 @@ fn open(
         .unwrap()
         .focus(window, cx);
     app.update_config(cx, |c| c.hotkeys_paused = true);
+    app.refresh_audio_apps(cx);
     app.sections.hotkeys.poll = Some(cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor()
@@ -185,17 +192,23 @@ fn persist(app: &mut SettingsApp, create: bool, cx: &mut Context<SettingsApp>) {
         old.and_then(|b| b.target_name.clone()),
         &app.snapshot.devices,
         &app.snapshot.output_devices,
+        &app.snapshot.audio_apps,
         names,
     );
-    draft.target_2_name = draft_target_name_for(
-        draft.action,
-        draft.target_2.as_deref().unwrap_or_default(),
-        old.and_then(|b| b.target_2.as_deref()),
-        old.and_then(|b| b.target_2_name.clone()),
-        &app.snapshot.devices,
-        &app.snapshot.output_devices,
-        names,
-    );
+    draft.target_2_name = if draft.action.needs_second_device_target() {
+        draft_target_name_for(
+            draft.action,
+            draft.target_2.as_deref().unwrap_or_default(),
+            old.and_then(|b| b.target_2.as_deref()),
+            old.and_then(|b| b.target_2_name.clone()),
+            &app.snapshot.devices,
+            &app.snapshot.output_devices,
+            &app.snapshot.audio_apps,
+            names,
+        )
+    } else {
+        None
+    };
     app.sections.hotkeys.draft = Some(draft.clone());
     app.update_config(cx, move |c| {
         if create {
@@ -417,7 +430,11 @@ fn change_action(
     let old = d.action;
     d.action = action;
     let target = d.target.clone().unwrap_or_default();
+    let target_kind_changed = old.uses_app_target() != action.uses_app_target()
+        || old.uses_volume_target() != action.uses_volume_target()
+        || old.uses_mic_only_target() != action.uses_mic_only_target();
     if (action_uses_volume_target(action) && old != action)
+        || target_kind_changed
         || !action.needs_target()
         || !target_is_valid_for_action(
             action,
@@ -435,9 +452,14 @@ fn change_action(
                 &app.snapshot.config.hotkeys,
             ),
         );
+        d.target_name = None;
     }
-    if !action.needs_second_target()
-        || !target_is_valid_for_action(
+    let second_kind_changed = old.uses_volume_second_target() != action.uses_volume_second_target()
+        || old.needs_second_device_target() != action.needs_second_device_target();
+    if (action.uses_volume_second_target() && old != action)
+        || second_kind_changed
+        || !action.needs_second_target()
+        || !second_target_is_valid_for_action(
             action,
             d.target_2.as_deref().unwrap_or_default(),
             &app.snapshot.devices,
@@ -453,6 +475,7 @@ fn change_action(
                 &app.snapshot.output_devices,
             ),
         );
+        d.target_2_name = None;
     }
     app.sections.hotkeys.picker_closing = Some(Instant::now());
     persist(app, false, cx);
@@ -470,12 +493,16 @@ pub(crate) fn render(
             (false, &b.target, &b.target_name),
             (true, &b.target_2, &b.target_2_name),
         ] {
+            if second && !b.action.needs_second_device_target() {
+                continue;
+            }
             if let Some(name) = target.as_deref().and_then(|t| {
                 device_name_for_action(
                     b.action,
                     t,
                     &app.snapshot.devices,
                     &app.snapshot.output_devices,
+                    &app.snapshot.audio_apps,
                     &app.snapshot.config.advanced.audio_device_name_display,
                 )
             }) {
@@ -579,6 +606,7 @@ pub(crate) fn render(
                             b.target_2_name.as_deref(),
                             &app.snapshot.devices,
                             &app.snapshot.output_devices,
+                            &app.snapshot.audio_apps,
                             &app.snapshot.config.advanced.audio_device_name_display,
                         )),
                 )
@@ -758,8 +786,49 @@ fn target_options(
     action: crate::HotkeyAction,
     devices: Vec<crate::MicDevice>,
     output_devices: Vec<crate::AudioDevice>,
+    audio_apps: &[crate::volume_sessions::SelectableApp],
+    current_target: Option<&str>,
+    current_target_name: Option<&str>,
     name_display: &str,
 ) -> Vec<SelectOption> {
+    if action.uses_app_target() {
+        let mut options = vec![
+            SelectOption::new("", "Active app")
+                .detail("Currently focused window")
+                .icon("window-frame-linear"),
+        ];
+        for app in audio_apps {
+            let (group, ic, detail) = if app.has_audio_session {
+                ("Playing audio", "volume-loud-linear", "Audio session active")
+            } else {
+                ("Open apps", "window-frame-linear", "Visible window")
+            };
+            options.push(
+                SelectOption::new(app.key.clone(), app.name.clone())
+                    .group(group)
+                    .detail(detail)
+                    .icon(ic),
+            );
+        }
+        if let Some(target) = current_target.filter(|t| !t.trim().is_empty())
+            && !audio_apps.iter().any(|app| app.key == target)
+        {
+            let label = current_target_name
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target))
+                });
+            options.push(
+                SelectOption::new(target.to_string(), label)
+                    .group("Saved app")
+                    .detail("Not currently running")
+                    .icon("window-frame-linear"),
+            );
+        }
+        return options;
+    }
+
     match action {
         crate::HotkeyAction::SetDefaultInputDevice
         | crate::HotkeyAction::ToggleDefaultInputDevice => devices
@@ -777,6 +846,19 @@ fn target_options(
                 SelectOption::new(device.id, name).icon("volume-loud-linear")
             })
             .collect(),
+        _ if action.uses_mic_only_target() => {
+            let default_detail = default_target_detail(&devices, name_display);
+            std::iter::once(
+                SelectOption::new("", DEFAULT_TARGET_LABEL)
+                    .detail(default_detail)
+                    .icon("microphone-3-linear"),
+            )
+            .chain(devices.into_iter().map(|device| {
+                let name = device.display_name(name_display);
+                SelectOption::new(device.id, name).icon("microphone-3-linear")
+            }))
+            .collect()
+        }
         _ => {
             let default_detail = default_target_detail(&devices, name_display);
             std::iter::once(
@@ -801,58 +883,64 @@ fn target_options(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionCategory {
     Microphone,
-    Output,
-    Input,
     Volume,
-    App,
+    Apps,
+    Media,
+    Devices,
+    System,
 }
 
 impl ActionCategory {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Microphone,
-        Self::Output,
-        Self::Input,
         Self::Volume,
-        Self::App,
+        Self::Apps,
+        Self::Media,
+        Self::Devices,
+        Self::System,
     ];
 
     fn id(self) -> &'static str {
         match self {
             Self::Microphone => "microphone",
-            Self::Output => "output",
-            Self::Input => "input",
             Self::Volume => "volume",
-            Self::App => "app",
+            Self::Apps => "apps",
+            Self::Media => "media",
+            Self::Devices => "devices",
+            Self::System => "system",
         }
     }
 
     fn tab_label(self) -> &'static str {
         match self {
-            Self::Microphone => "Microphone",
-            Self::Output => "Output",
-            Self::Input => "Input",
+            Self::Microphone => "Mic",
             Self::Volume => "Volume",
-            Self::App => "App",
+            Self::Apps => "Apps",
+            Self::Media => "Media",
+            Self::Devices => "Devices",
+            Self::System => "System",
         }
     }
 
     fn title(self) -> &'static str {
         match self {
             Self::Microphone => "Microphone",
-            Self::Output => "Output device",
-            Self::Input => "Input device",
             Self::Volume => "Volume",
-            Self::App => "App",
+            Self::Apps => "App volume",
+            Self::Media => "Media",
+            Self::Devices => "Audio devices",
+            Self::System => "App",
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
             Self::Microphone => "microphone-3-linear",
-            Self::Output => "speaker-minimalistic-linear",
-            Self::Input => "microphone-large-linear",
             Self::Volume => "volume-loud-linear",
-            Self::App => "settings-linear",
+            Self::Apps => "window-frame-linear",
+            Self::Media => "music-note-2-linear",
+            Self::Devices => "headphones-round-sound-linear",
+            Self::System => "settings-linear",
         }
     }
 
@@ -866,26 +954,83 @@ impl ActionCategory {
                 HoldToUnmute,
                 HoldToMute,
                 HoldToToggle,
+                ToggleDeafen,
+                HoldToDeafen,
+                ToggleMicListen,
+                ToggleOverlayVisibility,
             ],
-            Self::Output => &[
+            Self::Volume => &[
+                IncreaseVolume,
+                DecreaseVolume,
+                SetVolume,
+                ToggleOutputMute,
+                ToggleOutputDuck,
+                HoldToDuckOutput,
+                OpenVolumePopup,
+            ],
+            Self::Apps => &[
+                ToggleAppMute,
+                IncreaseAppVolume,
+                DecreaseAppVolume,
+                SetAppVolume,
+                MuteAllExceptActiveApp,
+                UnmuteAllApps,
+            ],
+            Self::Media => &[
+                MediaPlayPause,
+                MediaNextTrack,
+                MediaPreviousTrack,
+                ShowNowPlaying,
+            ],
+            Self::Devices => &[
                 NextOutputDevice,
                 PreviousOutputDevice,
                 SetDefaultOutputDevice,
                 ToggleDefaultOutputDevice,
+                SetDefaultInputDevice,
+                ToggleDefaultInputDevice,
             ],
-            Self::Input => &[SetDefaultInputDevice, ToggleDefaultInputDevice],
-            Self::Volume => &[IncreaseVolume, DecreaseVolume, SetVolume, ToggleOutputMute],
-            Self::App => &[OpenSettings, OpenDevices],
+            Self::System => &[OpenSettings, OpenDevices],
         }
     }
+}
 
-    /// Hotkeys of a disabled module stay configurable but do nothing.
-    fn enabled(self, config: &crate::Config) -> bool {
-        match self {
-            Self::Microphone | Self::Input => config.modules.microphone,
-            Self::Output | Self::Volume => config.modules.volume,
-            Self::App => true,
+/// Hotkeys of a disabled module stay configurable but do nothing.
+fn action_enabled(action: crate::HotkeyAction, config: &crate::Config) -> bool {
+    match action.module() {
+        crate::HotkeyModule::Microphone => config.modules.microphone,
+        crate::HotkeyModule::Volume => config.modules.volume,
+        crate::HotkeyModule::System => true,
+    }
+}
+
+fn action_search_keywords(action: crate::HotkeyAction) -> &'static str {
+    use crate::HotkeyAction::*;
+    match action {
+        ToggleMute | Mute | Unmute => "mic microphone",
+        HoldToToggle | HoldToMute | HoldToUnmute => "ptt push to talk mic microphone hold",
+        ToggleDeafen | HoldToDeafen => "deafen silence all mute everything both",
+        ToggleMicListen => "listen monitor sidetone playback loopback streamer",
+        ToggleOverlayVisibility => "overlay hide show indicator hud screen share",
+        IncreaseVolume | DecreaseVolume | SetVolume => "output master speaker level",
+        ToggleOutputMute => "speaker sound mute output",
+        ToggleOutputDuck | HoldToDuckOutput => "duck dim lower attenuate quiet focus",
+        OpenVolumePopup => "popup mixer flyout slider tray",
+        ToggleAppMute | IncreaseAppVolume | DecreaseAppVolume | SetAppVolume => {
+            "app application program process discord spotify browser game active foreground"
         }
+        MuteAllExceptActiveApp => "mute others focus solo active foreground app",
+        UnmuteAllApps => "unmute restore apps programs",
+        MediaPlayPause => "play pause resume stop music spotify media",
+        MediaNextTrack => "skip next song track music spotify media",
+        MediaPreviousTrack => "back previous prev song track music spotify media",
+        ShowNowPlaying => "now playing song track cover artist music info",
+        SetDefaultOutputDevice | ToggleDefaultOutputDevice | NextOutputDevice | PreviousOutputDevice => {
+            "output speaker headphones switch cycle device"
+        }
+        SetDefaultInputDevice | ToggleDefaultInputDevice => "input mic microphone switch device",
+        OpenSettings => "settings preferences options",
+        OpenDevices => "sound devices mmsys control panel",
     }
 }
 
@@ -898,15 +1043,27 @@ fn action_icon(action: crate::HotkeyAction) -> &'static str {
         HoldToUnmute => "hand-shake-linear",
         HoldToMute => "hand-stars-linear",
         HoldToToggle => "oven-mitts-linear",
+        ToggleDeafen | HoldToDeafen => "headphones-off-linear",
+        ToggleMicListen => "soundwave-linear",
+        ToggleOverlayVisibility => "eye-closed-linear",
         SetDefaultOutputDevice => "speaker-minimalistic-linear",
         ToggleDefaultOutputDevice | ToggleDefaultInputDevice => "transfer-horizontal-linear",
         NextOutputDevice => "alt-arrow-right-linear",
         PreviousOutputDevice => "alt-arrow-left-linear",
         SetDefaultInputDevice => "microphone-large-linear",
-        IncreaseVolume => "volume-loud-linear",
-        DecreaseVolume => "volume-small-linear",
-        SetVolume => "tuning-2-linear",
-        ToggleOutputMute => "volume-cross-linear",
+        IncreaseVolume | IncreaseAppVolume => "volume-loud-linear",
+        DecreaseVolume | DecreaseAppVolume | ToggleOutputDuck | HoldToDuckOutput => {
+            "volume-small-linear"
+        }
+        SetVolume | SetAppVolume => "tuning-2-linear",
+        ToggleOutputMute | ToggleAppMute => "volume-cross-linear",
+        OpenVolumePopup => "slider-minimalistic-horizontal-linear",
+        MuteAllExceptActiveApp => "forbidden-circle-linear",
+        UnmuteAllApps => "check-circle-linear",
+        MediaPlayPause => "play-linear",
+        MediaNextTrack => "skip-next-linear",
+        MediaPreviousTrack => "skip-previous-linear",
+        ShowNowPlaying => "music-note-2-linear",
         OpenSettings => "settings-linear",
         OpenDevices => "headphones-round-sound-linear",
     }
@@ -950,15 +1107,23 @@ fn target_label(
     target_2_name: Option<&str>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
     name_display: &str,
 ) -> String {
-    if action.needs_second_target() {
+    if action.uses_volume_second_target() {
+        let app = app_target_label(target, target_name, audio_apps);
+        let value = volume_second_target_value(target_2.unwrap_or_default(), action);
+        return format!("{app} · {value}%");
+    }
+
+    if action.needs_second_device_target() {
         let first = device_target_label(
             action,
             target,
             target_name,
             devices,
             output_devices,
+            audio_apps,
             name_display,
         );
         let second = device_target_label(
@@ -967,6 +1132,7 @@ fn target_label(
             target_2_name,
             devices,
             output_devices,
+            audio_apps,
             name_display,
         );
         return format!("{first} / {second}");
@@ -978,8 +1144,31 @@ fn target_label(
         target_name,
         devices,
         output_devices,
+        audio_apps,
         name_display,
     )
+}
+
+fn app_target_label(
+    target: Option<&str>,
+    saved_name: Option<&str>,
+    audio_apps: &[crate::volume_sessions::SelectableApp],
+) -> String {
+    let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+        return "Active app".to_string();
+    };
+    audio_apps
+        .iter()
+        .find(|app| app.key == target)
+        .map(|app| app.name.clone())
+        .or_else(|| {
+            saved_name
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target))
+        })
 }
 
 fn device_target_label(
@@ -988,11 +1177,16 @@ fn device_target_label(
     saved_name: Option<&str>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
     name_display: &str,
 ) -> String {
     if action_uses_volume_target(action) {
         let value = volume_target_value(target.unwrap_or_default(), action);
         return format!("{value}%");
+    }
+
+    if action.uses_app_target() {
+        return app_target_label(target, saved_name, audio_apps);
     }
 
     if matches!(
@@ -1001,7 +1195,14 @@ fn device_target_label(
     ) {
         return target
             .and_then(|target| {
-                device_name_for_action(action, target, devices, output_devices, name_display)
+                device_name_for_action(
+                    action,
+                    target,
+                    devices,
+                    output_devices,
+                    audio_apps,
+                    name_display,
+                )
             })
             .or_else(|| {
                 saved_name
@@ -1018,7 +1219,14 @@ fn device_target_label(
     ) {
         return target
             .and_then(|target| {
-                device_name_for_action(action, target, devices, output_devices, name_display)
+                device_name_for_action(
+                    action,
+                    target,
+                    devices,
+                    output_devices,
+                    audio_apps,
+                    name_display,
+                )
             })
             .or_else(|| {
                 saved_name
@@ -1035,7 +1243,14 @@ fn device_target_label(
     target
         .filter(|target| !target.is_empty())
         .and_then(|target| {
-            device_name_for_action(action, target, devices, output_devices, name_display)
+            device_name_for_action(
+                action,
+                target,
+                devices,
+                output_devices,
+                audio_apps,
+                name_display,
+            )
         })
         .or_else(|| {
             saved_name
@@ -1050,8 +1265,21 @@ fn device_name_for_action(
     target: &str,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
     name_display: &str,
 ) -> Option<String> {
+    if action_uses_volume_target(action) {
+        return None;
+    }
+    if action.uses_app_target() {
+        if target.trim().is_empty() {
+            return None;
+        }
+        return audio_apps
+            .iter()
+            .find(|app| app.key == target)
+            .map(|app| app.name.clone());
+    }
     if matches!(
         action,
         crate::HotkeyAction::SetDefaultOutputDevice
@@ -1084,13 +1312,35 @@ fn target_is_valid_for_action(
         | crate::HotkeyAction::ToggleDefaultOutputDevice => {
             output_devices.iter().any(|device| device.id == target)
         }
-        crate::HotkeyAction::SetVolume
-        | crate::HotkeyAction::IncreaseVolume
-        | crate::HotkeyAction::DecreaseVolume => {
+        crate::HotkeyAction::ToggleMicListen => {
+            target != crate::HOTKEY_TARGET_ALL_MICROPHONES
+                && (target.is_empty() || devices.iter().any(|device| device.id == target))
+        }
+        _ if action.uses_volume_target() => {
             target.trim().parse::<u8>().is_ok_and(|value| value <= 100)
         }
         _ => true,
     }
+}
+
+fn second_target_is_valid_for_action(
+    action: crate::HotkeyAction,
+    target: &str,
+    devices: &[crate::MicDevice],
+    output_devices: &[crate::AudioDevice],
+) -> bool {
+    if action.uses_volume_second_target() {
+        let min = if action == crate::HotkeyAction::SetAppVolume {
+            0
+        } else {
+            1
+        };
+        return target
+            .trim()
+            .parse::<u8>()
+            .is_ok_and(|value| (min..=100).contains(&value));
+    }
+    target_is_valid_for_action(action, target, devices, output_devices)
 }
 
 fn default_target_for_action(
@@ -1111,6 +1361,9 @@ fn default_target_for_action(
             .map(|device| device.id.clone())
             .unwrap_or_default(),
         crate::HotkeyAction::SetVolume => "100".to_string(),
+        crate::HotkeyAction::ToggleOutputDuck | crate::HotkeyAction::HoldToDuckOutput => {
+            "15".to_string()
+        }
         crate::HotkeyAction::IncreaseVolume | crate::HotkeyAction::DecreaseVolume => hotkeys
             .iter()
             .find(|hotkey| {
@@ -1127,26 +1380,34 @@ fn default_target_for_action(
 }
 
 fn action_uses_volume_target(action: crate::HotkeyAction) -> bool {
-    matches!(
-        action,
-        crate::HotkeyAction::SetVolume
-            | crate::HotkeyAction::IncreaseVolume
-            | crate::HotkeyAction::DecreaseVolume
-    )
+    action.uses_volume_target()
 }
 
 fn volume_target_value(target: &str, action: crate::HotkeyAction) -> u8 {
     target
         .trim()
         .parse::<u8>()
-        .unwrap_or_else(|_| {
-            if matches!(action, crate::HotkeyAction::SetVolume) {
-                100
-            } else {
-                10
-            }
+        .unwrap_or_else(|_| match action {
+            crate::HotkeyAction::SetVolume => 100,
+            crate::HotkeyAction::ToggleOutputDuck | crate::HotkeyAction::HoldToDuckOutput => 15,
+            _ => 10,
         })
         .min(100)
+}
+
+fn volume_second_target_value(target: &str, action: crate::HotkeyAction) -> u8 {
+    let parsed = target.trim().parse::<u8>().unwrap_or_else(|_| {
+        if action == crate::HotkeyAction::SetAppVolume {
+            100
+        } else {
+            10
+        }
+    });
+    if action == crate::HotkeyAction::SetAppVolume {
+        parsed.min(100)
+    } else {
+        parsed.clamp(1, 100)
+    }
 }
 
 fn default_second_target_for_action(
@@ -1168,6 +1429,10 @@ fn default_second_target_for_action(
             .or_else(|| output_devices.first())
             .map(|device| device.id.clone())
             .unwrap_or_default(),
+        crate::HotkeyAction::SetAppVolume => "100".to_string(),
+        crate::HotkeyAction::IncreaseAppVolume | crate::HotkeyAction::DecreaseAppVolume => {
+            "10".to_string()
+        }
         _ => String::new(),
     }
 }
@@ -1216,6 +1481,7 @@ fn draft_target_name_for(
     previous_name: Option<String>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
     name_display: &str,
 ) -> Option<String> {
     if !action.needs_target()
@@ -1226,10 +1492,23 @@ fn draft_target_name_for(
         return None;
     }
 
-    device_name_for_action(action, target, devices, output_devices, name_display).or_else(|| {
+    device_name_for_action(
+        action,
+        target,
+        devices,
+        output_devices,
+        audio_apps,
+        name_display,
+    )
+    .or_else(|| {
         (previous_target == Some(target))
             .then_some(previous_name)
             .flatten()
+    })
+    .or_else(|| {
+        action.uses_app_target().then(|| {
+            crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target))
+        })
     })
 }
 
@@ -1476,7 +1755,7 @@ fn picker_matches(
 ) -> bool {
     (tab == "all" || tab == category.id())
         && (query.is_empty()
-            || [action.label(), category.title()]
+            || [action.label(), category.title(), action_search_keywords(action)]
                 .iter()
                 .any(|text| text.to_lowercase().contains(query)))
 }
@@ -1656,13 +1935,13 @@ fn action_picker(
                     .flex_grow(1.)
                     .flex_shrink_0()
                     .h(px(34.))
-                    .px(px(12.))
+                    .px(px(9.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
+                    .gap(px(5.))
                     .rounded(px(8.))
-                    .text_size(px(13.))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight(650.))
                     .bg(lerp(TRANSPARENT, p.surface_color[3], active).hsla())
                     .text_color(color.hsla())
@@ -1676,7 +1955,7 @@ fn action_picker(
                     .child(
                         svg()
                             .path(icon(tab_icon))
-                            .size(px(16.))
+                            .size(px(15.))
                             .flex_shrink_0()
                             .text_color(color.hsla()),
                     )
@@ -1718,7 +1997,9 @@ fn action_picker(
             continue;
         }
         any = true;
-        let enabled = category.enabled(&app.snapshot.config);
+        let group_any_enabled = actions
+            .iter()
+            .any(|a| action_enabled(*a, &app.snapshot.config));
         let mut rows = div()
             .flex()
             .flex_col()
@@ -1735,6 +2016,7 @@ fn action_picker(
                         .bg(p.border.hsla()),
                 );
             }
+            let enabled = action_enabled(row_action, &app.snapshot.config);
             let in_use = shortcut_in_use(&app.snapshot.config, row_action, &draft_id);
             let selected = row_action == action;
             let id = SharedString::from(format!("hotkey-action-row-{}", row_action.id()));
@@ -1770,6 +2052,20 @@ fn action_picker(
                         .text_ellipsis()
                         .child(row_action.label()),
                 )
+                .when(!enabled && group_any_enabled, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(p.surface_3.hsla())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(p.faint.hsla())
+                            .child("Module is off"),
+                    )
+                })
                 .when_some(in_use, |el, keys| {
                     el.child(
                         div()
@@ -1834,7 +2130,7 @@ fn action_picker(
                         // Rows: 4px card padding + 12px row padding.
                         .pl(px(16.))
                         .child(style::group(category.title(), cx))
-                        .when(!enabled, |el| {
+                        .when(!group_any_enabled, |el| {
                             el.child(
                                 div()
                                     .px(px(7.))
@@ -2061,6 +2357,13 @@ pub(crate) fn modal_host(
         if action_uses_volume_target(draft.action) {
             let value =
                 volume_target_value(draft.target.as_deref().unwrap_or_default(), draft.action);
+            let label = match draft.action {
+                crate::HotkeyAction::SetVolume => "Volume",
+                crate::HotkeyAction::ToggleOutputDuck | crate::HotkeyAction::HoldToDuckOutput => {
+                    "Dim to"
+                }
+                _ => "Amount",
+            };
             targets = targets.child(controls::range(
                 "hotkey-volume",
                 value as f64,
@@ -2068,12 +2371,7 @@ pub(crate) fn modal_host(
                     min: 0.,
                     max: 100.,
                     step: 1.,
-                    label: if draft.action == crate::HotkeyAction::SetVolume {
-                        "Volume"
-                    } else {
-                        "Amount"
-                    }
-                    .into(),
+                    label: label.into(),
                     value_label: format!("{value}%").into(),
                     icon: Some("volume-loud-linear".into()),
                 },
@@ -2086,9 +2384,113 @@ pub(crate) fn modal_host(
                     persist(app, false, cx);
                 },
             ));
+        } else if draft.action.uses_app_target() {
+            let mut options = SelectOptions::new(target_options(
+                draft.action,
+                app.snapshot.devices.clone(),
+                app.snapshot.output_devices.clone(),
+                &app.snapshot.audio_apps,
+                draft.target.as_deref(),
+                draft.target_name.as_deref(),
+                &app.snapshot.config.advanced.audio_device_name_display,
+            ));
+            options.searchable = true;
+            options.trigger_height = Some(48.);
+            let select = controls::select(
+                "hotkey-target",
+                draft.target.clone().unwrap_or_default(),
+                options,
+                app,
+                window,
+                cx,
+                move |app, value, _, cx| {
+                    if let Some(d) = app.sections.hotkeys.draft.as_mut() {
+                        d.target = draft_target_for(d.action, value.to_string());
+                        d.target_name = None;
+                    }
+                    persist(app, false, cx);
+                },
+            );
+            let browse = controls::button(
+                "hotkey-browse-app",
+                ButtonKind::Secondary,
+                Some("folder-open-linear"),
+                Some("Browse .exe".into()),
+                false,
+                window,
+                cx,
+                |_, _, _, cx| {
+                    cx.spawn(async move |this, cx| {
+                        let picked = cx
+                            .background_executor()
+                            .spawn(async move {
+                                rfd::FileDialog::new()
+                                    .set_title("Choose application")
+                                    .add_filter("Applications", &["exe"])
+                                    .pick_file()
+                            })
+                            .await;
+                        if let Some(path) = picked {
+                            let key = path.to_string_lossy().to_lowercase();
+                            let name = crate::volume_sessions::app_display_name_for_path(&path);
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(d) = app.sections.hotkeys.draft.as_mut() {
+                                    d.target = Some(key);
+                                    d.target_name = Some(name);
+                                }
+                                persist(app, false, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                },
+            )
+            .h(px(48.));
+            targets = targets.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(style::label("Application"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().flex_1().min_w_0().child(select))
+                            .child(browse),
+                    ),
+            );
+            if draft.action.uses_volume_second_target() {
+                let value = volume_second_target_value(
+                    draft.target_2.as_deref().unwrap_or_default(),
+                    draft.action,
+                );
+                let is_set = draft.action == crate::HotkeyAction::SetAppVolume;
+                targets = targets.child(controls::range(
+                    "hotkey-app-volume",
+                    value as f64,
+                    RangeOptions {
+                        min: if is_set { 0. } else { 1. },
+                        max: 100.,
+                        step: 1.,
+                        label: if is_set { "Volume" } else { "Amount" }.into(),
+                        value_label: format!("{value}%").into(),
+                        icon: Some("volume-loud-linear".into()),
+                    },
+                    window,
+                    cx,
+                    |app, value, _, cx| {
+                        if let Some(d) = app.sections.hotkeys.draft.as_mut() {
+                            d.target_2 = Some((value as u8).to_string());
+                        }
+                        persist(app, false, cx);
+                    },
+                ));
+            }
         } else {
             for second in [false, true] {
-                if second && !draft.action.needs_second_target() {
+                if second && !draft.action.needs_second_device_target() {
                     continue;
                 }
                 let target = if second {
@@ -2100,6 +2502,13 @@ pub(crate) fn modal_host(
                     draft.action,
                     app.snapshot.devices.clone(),
                     app.snapshot.output_devices.clone(),
+                    &app.snapshot.audio_apps,
+                    target.as_deref(),
+                    if second {
+                        draft.target_2_name.as_deref()
+                    } else {
+                        draft.target_name.as_deref()
+                    },
                     &app.snapshot.config.advanced.audio_device_name_display,
                 ));
                 options.trigger_height = Some(48.);
@@ -2132,7 +2541,7 @@ pub(crate) fn modal_host(
                         .gap(px(10.))
                         .child(style::label(if second {
                             "Target 2"
-                        } else if draft.action.needs_second_target() {
+                        } else if draft.action.needs_second_device_target() {
                             "Target 1"
                         } else {
                             "Target"

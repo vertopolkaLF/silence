@@ -151,3 +151,5 @@ const LLKHF_EXTENDED: u32 = 0x01;
 const VK_VOLUME_MUTE: u32 = 0xAD;
 const VK_VOLUME_DOWN: u32 = 0xAE;
 const VK_VOLUME_UP: u32 = 0xAF;
+/// `dwExtraInfo` tag for synthetic media key events sent as GSMTC fallback.
+pub(crate) const SILENCE_SYNTHETIC_KEY_EXTRA_INFO: usize = 0x5349_4C45;

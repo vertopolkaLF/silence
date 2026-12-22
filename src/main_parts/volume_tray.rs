@@ -367,6 +367,7 @@ fn show_volume_popup() {
     if volume_popup::volume_popup_just_closed() {
         return;
     }
+    let _ = volume_osd::volume_osd_init();
     volume_popup::volume_popup_show(volume_tray_anchor(), popup_state(&output_volume_state()));
 }
 

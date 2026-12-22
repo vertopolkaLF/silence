@@ -783,6 +783,23 @@ pub fn set_device_exclusive(device_id: &str, allow: bool, priority: bool) -> Res
     Ok(())
 }
 
+pub fn read_device_listen(device_id: &str) -> Result<(bool, String)> {
+    let id_w = crate::wide(device_id);
+    unsafe {
+        let enumerator = crate::audio_device_enumerator()?;
+        let device = enumerator
+            .GetDevice(PCWSTR(id_w.as_ptr()))
+            .context("get capture device for listen state")?;
+        let store = device
+            .OpenPropertyStore(STGM_READ)
+            .context("open property store for listen state")?;
+        let enabled = read_prop_bool(&store, &PKEY_LISTEN_ENABLED).unwrap_or(false);
+        let target =
+            crate::endpoint_property_string(&store, &PKEY_LISTEN_TARGET).unwrap_or_default();
+        Ok((enabled, target))
+    }
+}
+
 pub fn set_device_listen(
     device_id: &str,
     enabled: bool,

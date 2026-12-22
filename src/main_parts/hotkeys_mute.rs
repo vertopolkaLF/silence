@@ -19,6 +19,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
     let event = wparam.0 as u32;
     let kb = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if kb.dwExtraInfo == SILENCE_SYNTHETIC_KEY_EXTRA_INFO {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
     let vk = normalized_keyboard_vk(kb.vkCode, kb.scanCode, kb.flags.0);
     let is_down = event == WM_KEYDOWN || event == 0x0104;
     let is_up = event == WM_KEYUP || event == 0x0105;
@@ -176,6 +179,68 @@ fn keyboard_release_actions(state: &mut AppState, vk: u32) -> (Vec<HotkeyRequest
         state.shortcut_down = false;
     }
     (actions, claimed, suppress_key)
+}
+
+#[cfg(test)]
+mod deafen_and_duck_tests {
+    use super::*;
+
+    #[test]
+    fn deafen_toggle_covers_all_state_transitions() {
+        // 1. Both live, no saved state -> deafen both, save (false, false).
+        assert_eq!(
+            decide_deafen_toggle(false, false, None),
+            (true, true, Some((false, false)))
+        );
+        // 2. Mic already muted, output live -> deafen both, save (true, false).
+        assert_eq!(
+            decide_deafen_toggle(true, false, None),
+            (true, true, Some((true, false)))
+        );
+        // 3. Deafened with saved muted mic -> restore (true, false), clear saved.
+        assert_eq!(
+            decide_deafen_toggle(true, true, Some((true, false))),
+            (true, false, None)
+        );
+        // 4. Both muted with no saved state -> undeafen both, clear saved.
+        assert_eq!(
+            decide_deafen_toggle(true, true, None),
+            (false, false, None)
+        );
+        // 5. Saved deafen state, user manually unmuted output -> re-deafen and save new state.
+        assert_eq!(
+            decide_deafen_toggle(true, false, Some((false, false))),
+            (true, true, Some((true, false)))
+        );
+    }
+
+    #[test]
+    fn output_duck_never_boosts_restores_and_reducks_after_manual_change() {
+        // Ducks down from 80% to 15%.
+        let (level, saved) = decide_output_duck_toggle(0.80, 0.15, true, None);
+        assert_eq!(level, Some(0.15));
+        assert_eq!(saved, Some((0.80, 0.15)));
+
+        // Toggling again near the ducked target restores 80%.
+        let (level, saved) = decide_output_duck_toggle(0.17, 0.15, true, Some((0.80, 0.15)));
+        assert_eq!(level, Some(0.80));
+        assert_eq!(saved, None);
+
+        // Never boosts when current level is already below target.
+        let (level, saved) = decide_output_duck_toggle(0.10, 0.30, true, None);
+        assert_eq!(level, Some(0.10));
+        assert_eq!(saved, Some((0.10, 0.10)));
+
+        // Manual adjustment away from ducked target re-ducks instead of restoring old volume.
+        let (level, saved) = decide_output_duck_toggle(0.60, 0.15, true, Some((0.80, 0.15)));
+        assert_eq!(level, Some(0.15));
+        assert_eq!(saved, Some((0.60, 0.15)));
+
+        // Device change re-ducks instead of restoring the previous device's level.
+        let (level, saved) = decide_output_duck_toggle(0.50, 0.15, false, Some((0.80, 0.15)));
+        assert_eq!(level, Some(0.15));
+        assert_eq!(saved, Some((0.50, 0.15)));
+    }
 }
 
 #[cfg(test)]
@@ -460,6 +525,14 @@ enum HotkeyRequest {
     ReleaseHold {
         id: String,
     },
+    ToggleDeafen,
+    StartHoldDeafen {
+        id: String,
+    },
+    ToggleMicListen {
+        target: Option<String>,
+    },
+    ToggleOverlayVisibility,
     SetDefaultInput {
         target: Option<String>,
     },
@@ -482,6 +555,30 @@ enum HotkeyRequest {
         direction: i32,
     },
     ToggleOutputMute,
+    ToggleOutputDuck {
+        target: Option<String>,
+    },
+    StartHoldOutputDuck {
+        id: String,
+        target: Option<String>,
+    },
+    OpenVolumePopup,
+    ToggleAppMute {
+        target: Option<String>,
+    },
+    ChangeAppVolume {
+        target: Option<String>,
+        amount: Option<String>,
+        direction: i32,
+    },
+    SetAppVolume {
+        target: Option<String>,
+        amount: Option<String>,
+    },
+    MuteAllExceptActiveApp,
+    UnmuteAllApps,
+    MediaCommand(media_session::MediaKey),
+    ShowNowPlaying,
     NextOutputDevice,
     PreviousOutputDevice,
     OpenSettings,
@@ -515,6 +612,14 @@ fn hotkey_action_request(hotkey: &HotkeyBinding) -> HotkeyRequest {
             target: hotkey.target.clone(),
             muted: false,
         },
+        HotkeyAction::ToggleDeafen => HotkeyRequest::ToggleDeafen,
+        HotkeyAction::HoldToDeafen => HotkeyRequest::StartHoldDeafen {
+            id: hotkey.id.clone(),
+        },
+        HotkeyAction::ToggleMicListen => HotkeyRequest::ToggleMicListen {
+            target: hotkey.target.clone(),
+        },
+        HotkeyAction::ToggleOverlayVisibility => HotkeyRequest::ToggleOverlayVisibility,
         HotkeyAction::SetDefaultInputDevice => HotkeyRequest::SetDefaultInput {
             target: hotkey.target.clone(),
         },
@@ -541,6 +646,39 @@ fn hotkey_action_request(hotkey: &HotkeyBinding) -> HotkeyRequest {
             direction: -1,
         },
         HotkeyAction::ToggleOutputMute => HotkeyRequest::ToggleOutputMute,
+        HotkeyAction::ToggleOutputDuck => HotkeyRequest::ToggleOutputDuck {
+            target: hotkey.target.clone(),
+        },
+        HotkeyAction::HoldToDuckOutput => HotkeyRequest::StartHoldOutputDuck {
+            id: hotkey.id.clone(),
+            target: hotkey.target.clone(),
+        },
+        HotkeyAction::OpenVolumePopup => HotkeyRequest::OpenVolumePopup,
+        HotkeyAction::ToggleAppMute => HotkeyRequest::ToggleAppMute {
+            target: hotkey.target.clone(),
+        },
+        HotkeyAction::IncreaseAppVolume => HotkeyRequest::ChangeAppVolume {
+            target: hotkey.target.clone(),
+            amount: hotkey.target_2.clone(),
+            direction: 1,
+        },
+        HotkeyAction::DecreaseAppVolume => HotkeyRequest::ChangeAppVolume {
+            target: hotkey.target.clone(),
+            amount: hotkey.target_2.clone(),
+            direction: -1,
+        },
+        HotkeyAction::SetAppVolume => HotkeyRequest::SetAppVolume {
+            target: hotkey.target.clone(),
+            amount: hotkey.target_2.clone(),
+        },
+        HotkeyAction::MuteAllExceptActiveApp => HotkeyRequest::MuteAllExceptActiveApp,
+        HotkeyAction::UnmuteAllApps => HotkeyRequest::UnmuteAllApps,
+        HotkeyAction::MediaPlayPause => HotkeyRequest::MediaCommand(media_session::MediaKey::PlayPause),
+        HotkeyAction::MediaNextTrack => HotkeyRequest::MediaCommand(media_session::MediaKey::Next),
+        HotkeyAction::MediaPreviousTrack => {
+            HotkeyRequest::MediaCommand(media_session::MediaKey::Previous)
+        }
+        HotkeyAction::ShowNowPlaying => HotkeyRequest::ShowNowPlaying,
         HotkeyAction::NextOutputDevice => HotkeyRequest::NextOutputDevice,
         HotkeyAction::PreviousOutputDevice => HotkeyRequest::PreviousOutputDevice,
         HotkeyAction::OpenSettings => HotkeyRequest::OpenSettings,
@@ -557,6 +695,15 @@ fn hotkey_request_allowed(action: &HotkeyRequest) -> bool {
         HotkeyRequest::StartHold { .. } | HotkeyRequest::StartHoldToggle { .. } => {
             module_enabled(HotkeyAction::HoldToMute.module())
         }
+        HotkeyRequest::ToggleDeafen | HotkeyRequest::StartHoldDeafen { .. } => {
+            module_enabled(HotkeyAction::ToggleDeafen.module())
+        }
+        HotkeyRequest::ToggleMicListen { .. } => {
+            module_enabled(HotkeyAction::ToggleMicListen.module())
+        }
+        HotkeyRequest::ToggleOverlayVisibility => {
+            module_enabled(HotkeyAction::ToggleOverlayVisibility.module())
+        }
         HotkeyRequest::SetDefaultInput { .. } => {
             module_enabled(HotkeyAction::SetDefaultInputDevice.module())
         }
@@ -572,6 +719,21 @@ fn hotkey_request_allowed(action: &HotkeyRequest) -> bool {
         HotkeyRequest::SetVolume { .. } => module_enabled(HotkeyAction::SetVolume.module()),
         HotkeyRequest::ChangeVolume { .. } => module_enabled(HotkeyAction::IncreaseVolume.module()),
         HotkeyRequest::ToggleOutputMute => module_enabled(HotkeyAction::ToggleOutputMute.module()),
+        HotkeyRequest::ToggleOutputDuck { .. } | HotkeyRequest::StartHoldOutputDuck { .. } => {
+            module_enabled(HotkeyAction::ToggleOutputDuck.module())
+        }
+        HotkeyRequest::OpenVolumePopup => module_enabled(HotkeyAction::OpenVolumePopup.module()),
+        HotkeyRequest::ToggleAppMute { .. } => module_enabled(HotkeyAction::ToggleAppMute.module()),
+        HotkeyRequest::ChangeAppVolume { .. } => {
+            module_enabled(HotkeyAction::IncreaseAppVolume.module())
+        }
+        HotkeyRequest::SetAppVolume { .. } => module_enabled(HotkeyAction::SetAppVolume.module()),
+        HotkeyRequest::MuteAllExceptActiveApp => {
+            module_enabled(HotkeyAction::MuteAllExceptActiveApp.module())
+        }
+        HotkeyRequest::UnmuteAllApps => module_enabled(HotkeyAction::UnmuteAllApps.module()),
+        HotkeyRequest::MediaCommand(_) => module_enabled(HotkeyAction::MediaPlayPause.module()),
+        HotkeyRequest::ShowNowPlaying => module_enabled(HotkeyAction::ShowNowPlaying.module()),
         HotkeyRequest::NextOutputDevice => module_enabled(HotkeyAction::NextOutputDevice.module()),
         HotkeyRequest::PreviousOutputDevice => {
             module_enabled(HotkeyAction::PreviousOutputDevice.module())
@@ -596,6 +758,10 @@ pub(crate) fn run_overlay_action(binding: OverlayActionBinding) {
         HotkeyAction::HoldToUnmute => HotkeyRequest::SetMute {
             target: binding.target.clone(),
             muted: false,
+        },
+        HotkeyAction::HoldToDeafen => HotkeyRequest::ToggleDeafen,
+        HotkeyAction::HoldToDuckOutput => HotkeyRequest::ToggleOutputDuck {
+            target: binding.target.clone(),
         },
         _ => hotkey_action_request(&HotkeyBinding {
             id: "overlay-action".to_string(),
@@ -626,6 +792,10 @@ fn run_hotkey_action(action: HotkeyRequest) {
             start_hold_hotkey(&id, target.as_deref(), None)
         }
         HotkeyRequest::ReleaseHold { id } => release_hold_hotkey(&id),
+        HotkeyRequest::ToggleDeafen => toggle_deafen(),
+        HotkeyRequest::StartHoldDeafen { id } => start_hold_deafen(&id),
+        HotkeyRequest::ToggleMicListen { target } => toggle_mic_listen(target.as_deref()),
+        HotkeyRequest::ToggleOverlayVisibility => toggle_overlay_visibility(),
         HotkeyRequest::SetDefaultInput { target } => {
             if let Some(device_id) = target {
                 if let Err(err) = set_default_capture_device(&device_id) {
@@ -665,6 +835,56 @@ fn run_hotkey_action(action: HotkeyRequest) {
                 eprintln!("failed to toggle output mute from hotkey: {err:?}");
             }
         }
+        HotkeyRequest::ToggleOutputDuck { target } => toggle_output_duck(target.as_deref()),
+        HotkeyRequest::StartHoldOutputDuck { id, target } => {
+            start_hold_output_duck(&id, target.as_deref());
+        }
+        HotkeyRequest::OpenVolumePopup => show_volume_popup(),
+        HotkeyRequest::ToggleAppMute { target } => {
+            if let Some(app) = volume_sessions::toggle_app_mute_target(target.as_deref()) {
+                show_app_volume_osd(app, None);
+            }
+        }
+        HotkeyRequest::ChangeAppVolume {
+            target,
+            amount,
+            direction,
+        } => {
+            let step = hotkey_volume_target_percent(amount.as_deref(), 10).max(1);
+            if let Some(app) = volume_sessions::change_app_volume_target(
+                target.as_deref(),
+                i32::from(step) * direction,
+            ) {
+                show_app_volume_osd(app, None);
+            }
+        }
+        HotkeyRequest::SetAppVolume { target, amount } => {
+            let level = hotkey_volume_target_percent(amount.as_deref(), 100);
+            if let Some(app) = volume_sessions::set_app_volume_target(target.as_deref(), level) {
+                show_app_volume_osd(app, None);
+            }
+        }
+        HotkeyRequest::MuteAllExceptActiveApp => {
+            if let Some(count) = volume_sessions::mute_all_except_active_app() {
+                let label = if count == 0 {
+                    "Other apps already muted"
+                } else {
+                    "Muted other apps"
+                };
+                show_status_osd(label, volume_osd::DeviceKind::Speakers);
+            }
+        }
+        HotkeyRequest::UnmuteAllApps => {
+            let count = volume_sessions::unmute_all_apps();
+            let label = if count == 0 {
+                "No muted apps"
+            } else {
+                "Unmuted all apps"
+            };
+            show_status_osd(label, volume_osd::DeviceKind::Speakers);
+        }
+        HotkeyRequest::MediaCommand(key) => media_session::send_command(key),
+        HotkeyRequest::ShowNowPlaying => media_session::show_now_playing(),
         HotkeyRequest::NextOutputDevice => {
             if let Err(err) = cycle_output_device(true) {
                 eprintln!("failed to switch to the next output device from hotkey: {err:?}");
@@ -680,15 +900,401 @@ fn run_hotkey_action(action: HotkeyRequest) {
     }
 }
 
-fn release_all_hold_hotkeys() {
-    let ids: Vec<String> = STATE
+fn decide_deafen_toggle(
+    mic_muted: bool,
+    out_muted: bool,
+    saved: Option<(bool, bool)>,
+) -> (bool, bool, Option<(bool, bool)>) {
+    if let Some((prev_mic, prev_out)) = saved
+        && out_muted
+    {
+        return (prev_mic, prev_out, None);
+    }
+    if mic_muted && out_muted {
+        return (false, false, None);
+    }
+    (true, true, Some((mic_muted, out_muted)))
+}
+
+fn toggle_deafen() {
+    let mic_on = microphone_module_enabled();
+    let vol_on = volume_module_enabled();
+    if !mic_on && !vol_on {
+        return;
+    }
+    let mic_state = if mic_on {
+        capture_volume_with_id(None)
+            .ok()
+            .and_then(|(volume, id)| effective_capture_mute(&volume, &id).ok().map(|m| (id, m)))
+    } else {
+        None
+    };
+    let out_muted = if vol_on {
+        with_output_volume(|volume| Ok(unsafe { volume.GetMute()?.as_bool() })).ok()
+    } else {
+        None
+    };
+    let prev_restore = STATE.lock().unwrap().deafen_restore.clone();
+    let saved_pair = prev_restore
+        .as_ref()
+        .map(|restore| (restore.mic_was_muted, restore.output_was_muted));
+    let cur_mic = mic_state.as_ref().map(|(_, m)| *m).unwrap_or(true);
+    let cur_out = out_muted.unwrap_or(true);
+    let (next_mic, next_out, next_saved) = decide_deafen_toggle(cur_mic, cur_out, saved_pair);
+    let restoring = next_saved.is_none() && prev_restore.is_some();
+
+    {
+        let mut state = STATE.lock().unwrap();
+        state.deafen_restore = next_saved.map(|(mic_was_muted, output_was_muted)| DeafenRestore {
+            mic_endpoint: mic_state.as_ref().map(|(id, _)| id.clone()),
+            mic_was_muted,
+            output_was_muted,
+        });
+    }
+
+    if mic_on {
+        let target_id = if restoring {
+            prev_restore
+                .as_ref()
+                .and_then(|r| r.mic_endpoint.as_deref())
+        } else {
+            mic_state.as_ref().map(|(id, _)| id.as_str())
+        };
+        let target_changed = match target_id {
+            Some(id) if mic_state.as_ref().map(|(cur, _)| cur.as_str()) == Some(id) => {
+                next_mic != cur_mic
+            }
+            _ => true,
+        };
+        if target_changed {
+            match set_mute(target_id, next_mic) {
+                Ok(muted) => {
+                    play_mute_sound(muted);
+                    set_global_mute_state(indicator_mute_state().ok(), true);
+                }
+                Err(err) => eprintln!("failed to toggle microphone during deafen: {err:?}"),
+            }
+        }
+    }
+    if vol_on && out_muted.is_some_and(|m| m != next_out) {
+        if let Err(err) = set_output_mute(next_out) {
+            eprintln!("failed to toggle output mute during deafen: {err:?}");
+        }
+    }
+}
+
+fn decide_output_duck_toggle(
+    current: f32,
+    target: f32,
+    same_device: bool,
+    saved: Option<(f32, f32)>,
+) -> (Option<f32>, Option<(f32, f32)>) {
+    if same_device
+        && let Some((prev, saved_target)) = saved
+        && (current - saved_target).abs() <= 0.05
+    {
+        return (Some(prev), None);
+    }
+    let dimmed = current.min(target.clamp(0.0, 1.0));
+    (Some(dimmed), Some((current, dimmed)))
+}
+
+fn toggle_output_duck(target: Option<&str>) {
+    if !volume_module_enabled() {
+        return;
+    }
+    let target_level = f32::from(hotkey_volume_target_percent(target, 15)) / 100.0;
+    let Ok(current) = with_output_volume(|volume| {
+        unsafe { volume.GetMasterVolumeLevelScalar() }.context("read output volume")
+    }) else {
+        eprintln!("failed to read output volume for ducking");
+        return;
+    };
+    let device_id = output_volume_state().device_id;
+    let (same_device, saved_pair) = {
+        let state = STATE.lock().unwrap();
+        match state.ducked_output.as_ref() {
+            Some(ducked) => (
+                !device_id.is_empty() && ducked.device_id == device_id,
+                Some((ducked.previous_level, ducked.target_level)),
+            ),
+            None => (false, None),
+        }
+    };
+    let (next_level, next_saved) =
+        decide_output_duck_toggle(current, target_level, same_device, saved_pair);
+    {
+        let mut state = STATE.lock().unwrap();
+        state.ducked_output = next_saved.map(|(previous_level, target_level)| DuckedOutput {
+            device_id,
+            previous_level,
+            target_level,
+        });
+    }
+    if let Some(level) = next_level
+        && let Err(err) = set_output_volume(level)
+    {
+        eprintln!("failed to set output volume for ducking: {err:?}");
+    }
+}
+
+fn start_hold_deafen(id: &str) {
+    {
+        let state = STATE.lock().unwrap();
+        let down = (state.hotkeys_down.contains(id) && !state.keyboard_holds_released.contains(id))
+            || state.gamepad_hotkeys_down.contains(id);
+        let same_binding = state
+            .hotkeys
+            .iter()
+            .any(|binding| binding.id == id && binding.action == HotkeyAction::HoldToDeafen);
+        if hotkeys_blocked(&state)
+            || !down
+            || !same_binding
+            || state.active_deafen_holds.iter().any(|hold| hold.id == id)
+        {
+            return;
+        }
+    }
+    let mic_on = microphone_module_enabled();
+    let vol_on = volume_module_enabled();
+    let mic_endpoint = if mic_on {
+        capture_volume_with_id(None)
+            .ok()
+            .and_then(|(volume, ep)| effective_capture_mute(&volume, &ep).ok().map(|m| (ep, m)))
+    } else {
+        None
+    };
+    let output_was_muted = if vol_on {
+        with_output_volume(|volume| Ok(unsafe { volume.GetMute()?.as_bool() })).ok()
+    } else {
+        None
+    };
+    if mic_endpoint.is_none() && output_was_muted.is_none() {
+        return;
+    }
+    STATE.lock().unwrap().active_deafen_holds.push(ActiveDeafenHold {
+        id: id.to_string(),
+        mic_endpoint: mic_endpoint.clone(),
+        output_was_muted,
+    });
+    if let Some((ep, was_muted)) = mic_endpoint
+        && !was_muted
+    {
+        match set_mute(Some(&ep), true) {
+            Ok(muted) => publish_hold_mute_state(muted, true),
+            Err(err) => eprintln!("failed to mute microphone for hold deafen: {err:?}"),
+        }
+    }
+    if output_was_muted == Some(false)
+        && let Err(err) = set_output_mute(true)
+    {
+        eprintln!("failed to mute output for hold deafen: {err:?}");
+    }
+}
+
+fn release_deafen_hold(id: &str) {
+    let (restore_mic, restore_out) = {
+        let mut state = STATE.lock().unwrap();
+        let Some(index) = state
+            .active_deafen_holds
+            .iter()
+            .position(|hold| hold.id == id)
+        else {
+            return;
+        };
+        let hold = state.active_deafen_holds.remove(index);
+        let mut restore_mic = hold.mic_endpoint;
+        let mut restore_out = hold.output_was_muted;
+        if let Some((ep, prev)) = restore_mic.clone() {
+            let successor = state.active_deafen_holds[index..]
+                .iter_mut()
+                .find_map(|h| h.mic_endpoint.as_mut().filter(|(id, _)| *id == ep));
+            if let Some((_, original)) = successor {
+                *original = prev;
+                restore_mic = None;
+            }
+        }
+        if let Some(prev) = restore_out {
+            let successor = state.active_deafen_holds[index..]
+                .iter_mut()
+                .find_map(|h| h.output_was_muted.as_mut());
+            if let Some(original) = successor {
+                *original = prev;
+                restore_out = None;
+            }
+        }
+        (restore_mic, restore_out)
+    };
+    if let Some((ep, prev)) = restore_mic
+        && let Ok((volume, actual_id)) = capture_volume_with_id(Some(&ep))
+        && effective_capture_mute(&volume, &actual_id).is_ok_and(|cur| cur != prev)
+    {
+        match set_mute(Some(&actual_id), prev) {
+            Ok(muted) => publish_hold_mute_state(muted, true),
+            Err(err) => eprintln!("failed to restore microphone after hold deafen: {err:?}"),
+        }
+    }
+    if let Some(prev) = restore_out
+        && with_output_volume(|v| Ok(unsafe { v.GetMute()?.as_bool() })).is_ok_and(|cur| cur != prev)
+        && let Err(err) = set_output_mute(prev)
+    {
+        eprintln!("failed to restore output mute after hold deafen: {err:?}");
+    }
+}
+
+fn start_hold_output_duck(id: &str, target: Option<&str>) {
+    if !volume_module_enabled() {
+        return;
+    }
+    {
+        let state = STATE.lock().unwrap();
+        let down = (state.hotkeys_down.contains(id) && !state.keyboard_holds_released.contains(id))
+            || state.gamepad_hotkeys_down.contains(id);
+        let same_binding = state.hotkeys.iter().any(|binding| {
+            binding.id == id
+                && binding.action == HotkeyAction::HoldToDuckOutput
+                && binding.target.as_deref() == target
+        });
+        if hotkeys_blocked(&state)
+            || !down
+            || !same_binding
+            || state
+                .active_output_duck_holds
+                .iter()
+                .any(|hold| hold.id == id)
+        {
+            return;
+        }
+    }
+    let Ok(current) = with_output_volume(|volume| {
+        unsafe { volume.GetMasterVolumeLevelScalar() }.context("read output volume")
+    }) else {
+        eprintln!("failed to read output volume for hold ducking");
+        return;
+    };
+    let device_id = output_volume_state().device_id;
+    let target_level = f32::from(hotkey_volume_target_percent(target, 15)) / 100.0;
+    let dimmed = current.min(target_level);
+    STATE
         .lock()
         .unwrap()
-        .active_hold_hotkeys
-        .iter()
-        .rev()
-        .map(|hold| hold.id.clone())
-        .collect();
+        .active_output_duck_holds
+        .push(ActiveOutputDuckHold {
+            id: id.to_string(),
+            device_id,
+            previous_level: current,
+        });
+    if (current - dimmed).abs() > 0.0005
+        && let Err(err) = set_output_volume(dimmed)
+    {
+        eprintln!("failed to dim output volume during hold: {err:?}");
+    }
+}
+
+fn release_output_duck_hold(id: &str) {
+    let restore = {
+        let mut state = STATE.lock().unwrap();
+        let Some(index) = state
+            .active_output_duck_holds
+            .iter()
+            .position(|hold| hold.id == id)
+        else {
+            return;
+        };
+        let hold = state.active_output_duck_holds.remove(index);
+        let successor = state.active_output_duck_holds[index..]
+            .iter_mut()
+            .find(|h| h.device_id == hold.device_id);
+        if let Some(next) = successor {
+            next.previous_level = hold.previous_level;
+            None
+        } else {
+            Some((hold.device_id, hold.previous_level))
+        }
+    };
+    if let Some((device_id, previous_level)) = restore
+        && (device_id.is_empty() || output_volume_state().device_id == device_id)
+        && let Err(err) = set_output_volume(previous_level)
+    {
+        eprintln!("failed to restore output volume after hold ducking: {err:?}");
+    }
+}
+
+fn toggle_mic_listen(target: Option<&str>) {
+    if !microphone_module_enabled() {
+        return;
+    }
+    let target = target.filter(|id| !id.is_empty());
+    let Ok((_, endpoint_id)) = capture_volume_with_id(target) else {
+        eprintln!("failed to resolve capture device for listen toggle");
+        return;
+    };
+    let Ok((enabled, listen_target)) = audio_devices::read_device_listen(&endpoint_id) else {
+        eprintln!("failed to read listen state for capture device {endpoint_id}");
+        return;
+    };
+    let next = !enabled;
+    match audio_devices::set_device_listen(&endpoint_id, next, &listen_target) {
+        Ok(()) => {
+            notify_settings_device_properties_changed();
+            show_status_osd(
+                if next {
+                    "Mic monitoring on"
+                } else {
+                    "Mic monitoring off"
+                },
+                volume_osd::DeviceKind::Microphone,
+            );
+        }
+        Err(audio_devices::ListenError::AccessDenied) => {
+            eprintln!("failed to toggle mic listen: access denied");
+            show_status_osd(
+                "Listen requires administrator",
+                volume_osd::DeviceKind::Microphone,
+            );
+        }
+        Err(audio_devices::ListenError::Other(err)) => {
+            eprintln!("failed to toggle mic listen: {err:?}");
+        }
+    }
+}
+
+fn toggle_overlay_visibility() {
+    match config_transaction(|config| {
+        config.overlay.enabled = !config.overlay.enabled;
+        Ok(())
+    }) {
+        Ok((config, modified)) => {
+            apply_live_config(&config, modified);
+            if config.overlay.enabled && config.overlay.visibility == "AfterToggle" {
+                let millis = (config.overlay.duration_secs.clamp(0.1, 10.0) * 1000.0) as u32;
+                show_overlay_temporarily(millis);
+            }
+        }
+        Err(err) => eprintln!("failed to toggle mic overlay visibility: {err:#}"),
+    }
+}
+
+fn release_all_hold_hotkeys() {
+    let ids: Vec<String> = {
+        let state = STATE.lock().unwrap();
+        let mut seen = HashSet::new();
+        state
+            .active_hold_hotkeys
+            .iter()
+            .rev()
+            .map(|hold| hold.id.clone())
+            .chain(state.active_deafen_holds.iter().rev().map(|h| h.id.clone()))
+            .chain(
+                state
+                    .active_output_duck_holds
+                    .iter()
+                    .rev()
+                    .map(|h| h.id.clone()),
+            )
+            .filter(|id| seen.insert(id.clone()))
+            .collect()
+    };
     for id in ids {
         release_hold_hotkey(&id);
     }
@@ -972,6 +1578,12 @@ fn record_hold_restore_failure(endpoint: &str, previous: bool, err: &anyhow::Err
 }
 
 fn release_hold_hotkey(id: &str) {
+    release_mic_hold_hotkey(id);
+    release_deafen_hold(id);
+    release_output_duck_hold(id);
+}
+
+fn release_mic_hold_hotkey(id: &str) {
     let restore = {
         let mut state = STATE.lock().unwrap();
         let Some(index) = state

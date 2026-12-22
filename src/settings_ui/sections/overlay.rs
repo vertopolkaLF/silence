@@ -93,6 +93,10 @@ impl State {
     pub(crate) fn active_section_id(&self) -> &'static str {
         self.active_tab.section_id()
     }
+
+    pub(crate) fn is_editor_open(&self) -> bool {
+        self.editor.is_some()
+    }
 }
 
 /// Switches the active overlay sub-page from the sidebar outline.
@@ -138,7 +142,7 @@ fn slider(
     };
     // The action editor is a side panel: it keeps the wide bar. Pages get
     // the card row.
-    let panel = id == "overlay-action-volume";
+    let panel = matches!(id, "overlay-action-volume" | "overlay-action-app-volume");
     let options = RangeOptions {
         min,
         max,
@@ -772,17 +776,59 @@ fn overlay_target_label(
     target_2: Option<&str>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
     name_display: &str,
 ) -> String {
-    if action.needs_second_target() {
-        let first =
-            overlay_single_target_label(action, target, devices, output_devices, name_display);
-        let second =
-            overlay_single_target_label(action, target_2, devices, output_devices, name_display);
+    if action.uses_volume_second_target() {
+        let app = overlay_app_target_label(target, audio_apps);
+        let value = volume_second_target_value(target_2.unwrap_or_default(), action);
+        return format!("{app} · {value}%");
+    }
+
+    if action.needs_second_device_target() {
+        let first = overlay_single_target_label(
+            action,
+            target,
+            devices,
+            output_devices,
+            audio_apps,
+            name_display,
+        );
+        let second = overlay_single_target_label(
+            action,
+            target_2,
+            devices,
+            output_devices,
+            audio_apps,
+            name_display,
+        );
         return format!("{first} / {second}");
     }
 
-    overlay_single_target_label(action, target, devices, output_devices, name_display)
+    overlay_single_target_label(
+        action,
+        target,
+        devices,
+        output_devices,
+        audio_apps,
+        name_display,
+    )
+}
+
+fn overlay_app_target_label(
+    target: Option<&str>,
+    audio_apps: &[crate::volume_sessions::SelectableApp],
+) -> String {
+    let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+        return "Active app".to_string();
+    };
+    audio_apps
+        .iter()
+        .find(|app| app.key == target)
+        .map(|app| app.name.clone())
+        .unwrap_or_else(|| {
+            crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target))
+        })
 }
 
 fn overlay_single_target_label(
@@ -790,11 +836,16 @@ fn overlay_single_target_label(
     target: Option<&str>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
     name_display: &str,
 ) -> String {
     if action_uses_volume_target(action) {
         let value = volume_target_value(target.unwrap_or_default(), action);
         return format!("{value}%");
+    }
+
+    if action.uses_app_target() {
+        return overlay_app_target_label(target, audio_apps);
     }
 
     if matches!(
@@ -844,19 +895,30 @@ fn overlay_binding_for_action(
         return binding;
     };
 
+    let target_kind_changed = previous_action.is_some_and(|prev| {
+        prev.uses_app_target() != action.uses_app_target()
+            || prev.uses_volume_target() != action.uses_volume_target()
+            || prev.uses_mic_only_target() != action.uses_mic_only_target()
+    });
     let mut target = binding.target.clone().unwrap_or_default();
-    if action_uses_volume_target(action) && previous_action != Some(action) {
-        target = default_target_for_action(action, devices, output_devices, hotkeys);
-    } else if !action.needs_target()
+    if (action_uses_volume_target(action) && previous_action != Some(action))
+        || target_kind_changed
+        || !action.needs_target()
         || !target_is_valid_for_action(action, &target, devices, output_devices)
     {
         target = default_target_for_action(action, devices, output_devices, hotkeys);
     }
     binding.target = action.needs_target().then_some(target.clone());
 
+    let second_kind_changed = previous_action.is_some_and(|prev| {
+        prev.uses_volume_second_target() != action.uses_volume_second_target()
+            || prev.needs_second_device_target() != action.needs_second_device_target()
+    });
     let mut target_2 = binding.target_2.clone().unwrap_or_default();
-    if !action.needs_second_target()
-        || !target_is_valid_for_action(action, &target_2, devices, output_devices)
+    if (action.uses_volume_second_target() && previous_action != Some(action))
+        || second_kind_changed
+        || !action.needs_second_target()
+        || !second_target_is_valid_for_action(action, &target_2, devices, output_devices)
     {
         target_2 = default_second_target_for_action(action, &target, devices, output_devices);
     }
@@ -869,19 +931,36 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
         crate::HotkeyAction::Mute,
         crate::HotkeyAction::Unmute,
         crate::HotkeyAction::ToggleMute,
+        crate::HotkeyAction::ToggleDeafen,
+        crate::HotkeyAction::ToggleMicListen,
+        crate::HotkeyAction::ToggleOverlayVisibility,
         crate::HotkeyAction::HoldToMute,
         crate::HotkeyAction::HoldToUnmute,
         crate::HotkeyAction::HoldToToggle,
+        crate::HotkeyAction::HoldToDeafen,
+        crate::HotkeyAction::HoldToDuckOutput,
+        crate::HotkeyAction::IncreaseVolume,
+        crate::HotkeyAction::DecreaseVolume,
+        crate::HotkeyAction::SetVolume,
+        crate::HotkeyAction::ToggleOutputMute,
+        crate::HotkeyAction::ToggleOutputDuck,
+        crate::HotkeyAction::OpenVolumePopup,
+        crate::HotkeyAction::ToggleAppMute,
+        crate::HotkeyAction::IncreaseAppVolume,
+        crate::HotkeyAction::DecreaseAppVolume,
+        crate::HotkeyAction::SetAppVolume,
+        crate::HotkeyAction::MuteAllExceptActiveApp,
+        crate::HotkeyAction::UnmuteAllApps,
+        crate::HotkeyAction::MediaPlayPause,
+        crate::HotkeyAction::MediaNextTrack,
+        crate::HotkeyAction::MediaPreviousTrack,
+        crate::HotkeyAction::ShowNowPlaying,
         crate::HotkeyAction::SetDefaultOutputDevice,
         crate::HotkeyAction::ToggleDefaultOutputDevice,
         crate::HotkeyAction::NextOutputDevice,
         crate::HotkeyAction::PreviousOutputDevice,
         crate::HotkeyAction::SetDefaultInputDevice,
         crate::HotkeyAction::ToggleDefaultInputDevice,
-        crate::HotkeyAction::IncreaseVolume,
-        crate::HotkeyAction::DecreaseVolume,
-        crate::HotkeyAction::SetVolume,
-        crate::HotkeyAction::ToggleOutputMute,
         crate::HotkeyAction::OpenSettings,
         crate::HotkeyAction::OpenDevices,
     ];
@@ -891,45 +970,78 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
         .map(|action| {
             let option = SelectOption::new(action.id(), action.label());
             match action {
-                crate::HotkeyAction::ToggleMute => option.group("Mute").icon("microphone-3-linear"),
-                crate::HotkeyAction::Mute => option.group("Mute").icon("microphone-3-linear"),
-                crate::HotkeyAction::Unmute => option.group("Mute").icon("microphone-3-linear"),
-                crate::HotkeyAction::HoldToToggle => {
+                crate::HotkeyAction::ToggleMute
+                | crate::HotkeyAction::Mute
+                | crate::HotkeyAction::Unmute => {
+                    option.group("Mute").icon("microphone-3-linear")
+                }
+                crate::HotkeyAction::ToggleDeafen => {
+                    option.group("Mute").icon("headphones-off-linear")
+                }
+                crate::HotkeyAction::ToggleMicListen => {
+                    option.group("Mute").icon("soundwave-linear")
+                }
+                crate::HotkeyAction::ToggleOverlayVisibility => {
+                    option.group("Mute").icon("eye-closed-linear")
+                }
+                crate::HotkeyAction::HoldToToggle
+                | crate::HotkeyAction::HoldToMute
+                | crate::HotkeyAction::HoldToUnmute => {
                     option.group("Hold to mute").icon("oven-mitts-linear")
                 }
-                crate::HotkeyAction::HoldToMute => {
-                    option.group("Hold to mute").icon("oven-mitts-linear")
+                crate::HotkeyAction::HoldToDeafen => {
+                    option.group("Hold to mute").icon("headphones-off-linear")
                 }
-                crate::HotkeyAction::HoldToUnmute => {
-                    option.group("Hold to mute").icon("oven-mitts-linear")
+                crate::HotkeyAction::HoldToDuckOutput => {
+                    option.group("Hold to mute").icon("volume-small-linear")
                 }
-                crate::HotkeyAction::SetDefaultInputDevice => {
+                crate::HotkeyAction::SetDefaultInputDevice
+                | crate::HotkeyAction::ToggleDefaultInputDevice => {
                     option.group("Devices").icon("microphone-3-linear")
                 }
-                crate::HotkeyAction::SetDefaultOutputDevice => {
+                crate::HotkeyAction::SetDefaultOutputDevice
+                | crate::HotkeyAction::ToggleDefaultOutputDevice
+                | crate::HotkeyAction::NextOutputDevice
+                | crate::HotkeyAction::PreviousOutputDevice => {
                     option.group("Devices").icon("volume-loud-linear")
                 }
-                crate::HotkeyAction::ToggleDefaultInputDevice => {
-                    option.group("Devices").icon("microphone-3-linear")
-                }
-                crate::HotkeyAction::ToggleDefaultOutputDevice => {
-                    option.group("Devices").icon("volume-loud-linear")
-                }
-                crate::HotkeyAction::NextOutputDevice => {
-                    option.group("Devices").icon("volume-loud-linear")
-                }
-                crate::HotkeyAction::PreviousOutputDevice => {
-                    option.group("Devices").icon("volume-loud-linear")
-                }
-                crate::HotkeyAction::SetVolume => option.group("Volume").icon("volume-loud-linear"),
-                crate::HotkeyAction::IncreaseVolume => {
+                crate::HotkeyAction::SetVolume
+                | crate::HotkeyAction::IncreaseVolume
+                | crate::HotkeyAction::DecreaseVolume
+                | crate::HotkeyAction::ToggleOutputMute => {
                     option.group("Volume").icon("volume-loud-linear")
                 }
-                crate::HotkeyAction::DecreaseVolume => {
-                    option.group("Volume").icon("volume-loud-linear")
+                crate::HotkeyAction::ToggleOutputDuck => {
+                    option.group("Volume").icon("volume-small-linear")
                 }
-                crate::HotkeyAction::ToggleOutputMute => {
-                    option.group("Volume").icon("volume-loud-linear")
+                crate::HotkeyAction::OpenVolumePopup => option
+                    .group("Volume")
+                    .icon("slider-minimalistic-horizontal-linear"),
+                crate::HotkeyAction::ToggleAppMute => {
+                    option.group("Apps").icon("volume-cross-linear")
+                }
+                crate::HotkeyAction::IncreaseAppVolume => {
+                    option.group("Apps").icon("volume-loud-linear")
+                }
+                crate::HotkeyAction::DecreaseAppVolume => {
+                    option.group("Apps").icon("volume-small-linear")
+                }
+                crate::HotkeyAction::SetAppVolume => option.group("Apps").icon("tuning-2-linear"),
+                crate::HotkeyAction::MuteAllExceptActiveApp => {
+                    option.group("Apps").icon("forbidden-circle-linear")
+                }
+                crate::HotkeyAction::UnmuteAllApps => {
+                    option.group("Apps").icon("check-circle-linear")
+                }
+                crate::HotkeyAction::MediaPlayPause => option.group("Media").icon("play-linear"),
+                crate::HotkeyAction::MediaNextTrack => {
+                    option.group("Media").icon("skip-next-linear")
+                }
+                crate::HotkeyAction::MediaPreviousTrack => {
+                    option.group("Media").icon("skip-previous-linear")
+                }
+                crate::HotkeyAction::ShowNowPlaying => {
+                    option.group("Media").icon("music-note-2-linear")
                 }
                 crate::HotkeyAction::OpenSettings => option.group("System").icon("settings-linear"),
                 crate::HotkeyAction::OpenDevices => {
@@ -944,8 +1056,44 @@ pub(crate) fn target_options(
     action: crate::HotkeyAction,
     devices: Vec<crate::MicDevice>,
     output_devices: Vec<crate::AudioDevice>,
+    audio_apps: &[crate::volume_sessions::SelectableApp],
+    current_target: Option<&str>,
     name_display: &str,
 ) -> Vec<SelectOption> {
+    if action.uses_app_target() {
+        let mut options = vec![
+            SelectOption::new("", "Active app")
+                .detail("Currently focused window")
+                .icon("window-frame-linear"),
+        ];
+        for app in audio_apps {
+            let (group, ic, detail) = if app.has_audio_session {
+                ("Playing audio", "volume-loud-linear", "Audio session active")
+            } else {
+                ("Open apps", "window-frame-linear", "Visible window")
+            };
+            options.push(
+                SelectOption::new(app.key.clone(), app.name.clone())
+                    .group(group)
+                    .detail(detail)
+                    .icon(ic),
+            );
+        }
+        if let Some(target) = current_target.filter(|t| !t.trim().is_empty())
+            && !audio_apps.iter().any(|app| app.key == target)
+        {
+            let label =
+                crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target));
+            options.push(
+                SelectOption::new(target.to_string(), label)
+                    .group("Saved app")
+                    .detail("Not currently running")
+                    .icon("window-frame-linear"),
+            );
+        }
+        return options;
+    }
+
     match action {
         crate::HotkeyAction::SetDefaultInputDevice
         | crate::HotkeyAction::ToggleDefaultInputDevice => devices
@@ -963,6 +1111,19 @@ pub(crate) fn target_options(
                 SelectOption::new(device.id, name).icon("volume-loud-linear")
             })
             .collect(),
+        _ if action.uses_mic_only_target() => {
+            let default_detail = default_target_detail(&devices, name_display);
+            std::iter::once(
+                SelectOption::new("", "Default")
+                    .detail(default_detail)
+                    .icon("microphone-3-linear"),
+            )
+            .chain(devices.into_iter().map(|device| {
+                let name = device.display_name(name_display);
+                SelectOption::new(device.id, name).icon("microphone-3-linear")
+            }))
+            .collect()
+        }
         _ => {
             let default_detail = default_target_detail(&devices, name_display);
             std::iter::once(
@@ -999,13 +1160,35 @@ pub(crate) fn target_is_valid_for_action(
         | crate::HotkeyAction::ToggleDefaultOutputDevice => {
             output_devices.iter().any(|device| device.id == target)
         }
-        crate::HotkeyAction::SetVolume
-        | crate::HotkeyAction::IncreaseVolume
-        | crate::HotkeyAction::DecreaseVolume => {
+        crate::HotkeyAction::ToggleMicListen => {
+            target != crate::HOTKEY_TARGET_ALL_MICROPHONES
+                && (target.is_empty() || devices.iter().any(|device| device.id == target))
+        }
+        _ if action.uses_volume_target() => {
             target.trim().parse::<u8>().is_ok_and(|value| value <= 100)
         }
         _ => true,
     }
+}
+
+fn second_target_is_valid_for_action(
+    action: crate::HotkeyAction,
+    target: &str,
+    devices: &[crate::MicDevice],
+    output_devices: &[crate::AudioDevice],
+) -> bool {
+    if action.uses_volume_second_target() {
+        let min = if action == crate::HotkeyAction::SetAppVolume {
+            0
+        } else {
+            1
+        };
+        return target
+            .trim()
+            .parse::<u8>()
+            .is_ok_and(|value| (min..=100).contains(&value));
+    }
+    target_is_valid_for_action(action, target, devices, output_devices)
 }
 
 pub(crate) fn default_target_for_action(
@@ -1026,6 +1209,9 @@ pub(crate) fn default_target_for_action(
             .map(|device| device.id.clone())
             .unwrap_or_default(),
         crate::HotkeyAction::SetVolume => "100".to_string(),
+        crate::HotkeyAction::ToggleOutputDuck | crate::HotkeyAction::HoldToDuckOutput => {
+            "15".to_string()
+        }
         crate::HotkeyAction::IncreaseVolume | crate::HotkeyAction::DecreaseVolume => hotkeys
             .iter()
             .find(|hotkey| {
@@ -1042,26 +1228,34 @@ pub(crate) fn default_target_for_action(
 }
 
 pub(crate) fn action_uses_volume_target(action: crate::HotkeyAction) -> bool {
-    matches!(
-        action,
-        crate::HotkeyAction::SetVolume
-            | crate::HotkeyAction::IncreaseVolume
-            | crate::HotkeyAction::DecreaseVolume
-    )
+    action.uses_volume_target()
 }
 
 pub(crate) fn volume_target_value(target: &str, action: crate::HotkeyAction) -> u8 {
     target
         .trim()
         .parse::<u8>()
-        .unwrap_or_else(|_| {
-            if matches!(action, crate::HotkeyAction::SetVolume) {
-                100
-            } else {
-                10
-            }
+        .unwrap_or_else(|_| match action {
+            crate::HotkeyAction::SetVolume => 100,
+            crate::HotkeyAction::ToggleOutputDuck | crate::HotkeyAction::HoldToDuckOutput => 15,
+            _ => 10,
         })
         .min(100)
+}
+
+fn volume_second_target_value(target: &str, action: crate::HotkeyAction) -> u8 {
+    let parsed = target.trim().parse::<u8>().unwrap_or_else(|_| {
+        if action == crate::HotkeyAction::SetAppVolume {
+            100
+        } else {
+            10
+        }
+    });
+    if action == crate::HotkeyAction::SetAppVolume {
+        parsed.min(100)
+    } else {
+        parsed.clamp(1, 100)
+    }
 }
 
 pub(crate) fn default_second_target_for_action(
@@ -1083,6 +1277,10 @@ pub(crate) fn default_second_target_for_action(
             .or_else(|| output_devices.first())
             .map(|device| device.id.clone())
             .unwrap_or_default(),
+        crate::HotkeyAction::SetAppVolume => "100".to_string(),
+        crate::HotkeyAction::IncreaseAppVolume | crate::HotkeyAction::DecreaseAppVolume => {
+            "10".to_string()
+        }
         _ => String::new(),
     }
 }
@@ -1102,6 +1300,7 @@ fn open_editor(app: &mut SettingsApp, slot: OverlayActionSlot, cx: &mut Context<
     s.picker = false;
     s.picker_closing = None;
     s.focus_pending = true;
+    app.refresh_audio_apps(cx);
     cx.notify();
 }
 fn close_editor(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
@@ -1182,6 +1381,7 @@ fn behaviour(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settin
             entry.binding.target_2.as_deref(),
             &app.snapshot.devices,
             &app.snapshot.output_devices,
+            &app.snapshot.audio_apps,
             &app.snapshot.config.advanced.audio_device_name_display,
         );
         let mut actions = div().flex().opacity(0.4 + 0.6 * hover);
@@ -1503,13 +1703,16 @@ fn editor(
     if let Some(action) = binding.action {
         if action_uses_volume_target(action) {
             let value = volume_target_value(binding.target.as_deref().unwrap_or_default(), action);
+            let label = match action {
+                crate::HotkeyAction::SetVolume => "Volume",
+                crate::HotkeyAction::ToggleOutputDuck | crate::HotkeyAction::HoldToDuckOutput => {
+                    "Dim to"
+                }
+                _ => "Amount",
+            };
             body = body.child(slider(
                 "overlay-action-volume",
-                if action == crate::HotkeyAction::SetVolume {
-                    "Volume"
-                } else {
-                    "Amount"
-                },
+                label,
                 value as f64,
                 0.,
                 100.,
@@ -1523,25 +1726,124 @@ fn editor(
                     set_overlay_slot_binding(o, slot, b);
                 },
             ));
+        } else if action.uses_app_target() {
+            let mut opts = SelectOptions::new(target_options(
+                action,
+                app.snapshot.devices.clone(),
+                app.snapshot.output_devices.clone(),
+                &app.snapshot.audio_apps,
+                binding.target.as_deref(),
+                &app.snapshot.config.advanced.audio_device_name_display,
+            ));
+            opts.searchable = true;
+            let select = controls::select(
+                "overlay-action-target",
+                binding.target.clone().unwrap_or_default(),
+                opts,
+                app,
+                window,
+                cx,
+                move |app, v, _, cx| {
+                    app.update_config(cx, |c| {
+                        let mut b = overlay_slot_binding(&c.overlay, slot);
+                        b.target = (!v.is_empty()).then(|| v.to_string());
+                        set_overlay_slot_binding(&mut c.overlay, slot, b);
+                    });
+                },
+            );
+            let browse = controls::button(
+                "overlay-action-browse-app",
+                ButtonKind::Secondary,
+                Some("folder-open-linear"),
+                Some("Browse .exe".into()),
+                false,
+                window,
+                cx,
+                move |_, _, _, cx| {
+                    cx.spawn(async move |this, cx| {
+                        let picked = cx
+                            .background_executor()
+                            .spawn(async move {
+                                rfd::FileDialog::new()
+                                    .set_title("Choose application")
+                                    .add_filter("Applications", &["exe"])
+                                    .pick_file()
+                            })
+                            .await;
+                        if let Some(path) = picked {
+                            let key = path.to_string_lossy().to_lowercase();
+                            let _ = this.update(cx, |app, cx| {
+                                app.update_config(cx, |c| {
+                                    let mut b = overlay_slot_binding(&c.overlay, slot);
+                                    b.target = Some(key);
+                                    set_overlay_slot_binding(&mut c.overlay, slot, b);
+                                });
+                            });
+                        }
+                    })
+                    .detach();
+                },
+            )
+            .h(px(44.));
+            body = body.child(field(
+                "Application",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().min_w_0().child(select))
+                    .child(browse),
+            ));
+            if action.uses_volume_second_target() {
+                let value = volume_second_target_value(
+                    binding.target_2.as_deref().unwrap_or_default(),
+                    action,
+                );
+                let is_set = action == crate::HotkeyAction::SetAppVolume;
+                body = body.child(slider(
+                    "overlay-action-app-volume",
+                    if is_set { "Volume" } else { "Amount" },
+                    value as f64,
+                    if is_set { 0. } else { 1. },
+                    100.,
+                    1.,
+                    "%",
+                    window,
+                    cx,
+                    move |o, v| {
+                        let mut b = overlay_slot_binding(o, slot);
+                        b.target_2 = Some((v as u8).to_string());
+                        set_overlay_slot_binding(o, slot, b);
+                    },
+                ));
+            }
         } else if action.needs_target() {
             for second in [false, true] {
-                if second && !action.needs_second_target() {
+                if second && !action.needs_second_device_target() {
                     continue;
                 }
-                let opts = target_options(
-                    action,
-                    app.snapshot.devices.clone(),
-                    app.snapshot.output_devices.clone(),
-                    &app.snapshot.config.advanced.audio_device_name_display,
-                );
                 let value = if second {
                     binding.target_2.clone()
                 } else {
                     binding.target.clone()
                 }
                 .unwrap_or_default();
+                let opts = target_options(
+                    action,
+                    app.snapshot.devices.clone(),
+                    app.snapshot.output_devices.clone(),
+                    &app.snapshot.audio_apps,
+                    Some(&value),
+                    &app.snapshot.config.advanced.audio_device_name_display,
+                );
                 body = body.child(field(
-                    if second { "Target 2" } else { "Target 1" },
+                    if second {
+                        "Target 2"
+                    } else if action.needs_second_device_target() {
+                        "Target 1"
+                    } else {
+                        "Target"
+                    },
                     controls::select(
                         if second {
                             "overlay-action-target-2"
@@ -1562,7 +1864,7 @@ fn editor(
                                     b.target_2 = Some(v.to_string());
                                 } else {
                                     b.target = Some(v.to_string());
-                                    if action.needs_second_target() {
+                                    if action.needs_second_device_target() {
                                         let old = b.target_2.as_deref().unwrap_or_default();
                                         if old == v.as_ref()
                                             || !target_is_valid_for_action(
@@ -1731,8 +2033,10 @@ fn picker(
         "Other",
         "Mute",
         "Hold to mute",
-        "Devices",
         "Volume",
+        "Apps",
+        "Media",
+        "Devices",
         "System",
     ] {
         let group = opts

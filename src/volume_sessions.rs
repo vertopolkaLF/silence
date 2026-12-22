@@ -16,10 +16,13 @@ use std::{
 use once_cell::sync::Lazy;
 use windows::{
     Win32::{
-        Foundation::S_OK,
-        Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, SelectObject,
+        Foundation::{BOOL, HWND, LPARAM, S_OK},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, SelectObject,
+            },
         },
         Media::Audio::{
             AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, ERole,
@@ -30,10 +33,14 @@ use windows::{
         System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
         UI::{
             Shell::SHDefExtractIconW,
-            WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON},
+            WindowsAndMessaging::{
+                DI_NORMAL, DestroyIcon, DrawIconEx, EnumWindows, FindWindowExW,
+                GetForegroundWindow, GetWindowTextLengthW, GetWindowThreadProcessId, HICON,
+                IsWindowVisible,
+            },
         },
     },
-    core::{HSTRING, Interface, PCWSTR},
+    core::{HSTRING, Interface, PCWSTR, w},
 };
 
 /// Key of the System Sounds row.
@@ -382,6 +389,411 @@ fn step_level_and_mute(level: f32, muted: bool, steps: i32, step: u8) -> (u8, bo
     (target as u8, unmute)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectableApp {
+    pub key: String,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub has_audio_session: bool,
+}
+
+/// Display name for an executable path (FileDescription, else file stem).
+pub fn app_display_name_for_path(path: &Path) -> String {
+    app_name(0, Some(path))
+}
+
+/// Apps with a live audio session plus visible desktop windows, sorted with
+/// audio-producing apps first.
+pub fn list_selectable_apps() -> Vec<SelectableApp> {
+    let Ok(_com) = crate::ComApartment::join_mta() else {
+        return Vec::new();
+    };
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+
+    let (_, mut sessions) = all_render_sessions(false);
+    sessions.sort_by_key(|session| !session.active);
+    for session in sessions {
+        if session.key.trim().is_empty() || !seen.insert(session.key.clone()) {
+            continue;
+        }
+        let name = session_app_name(&session);
+        apps.push(SelectableApp {
+            key: session.key,
+            name,
+            path: session.path,
+            has_audio_session: true,
+        });
+    }
+
+    for (pid, path) in visible_window_apps() {
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if crate::is_own_executable_name(file_name) || is_ignored_shell_exe(file_name) {
+            continue;
+        }
+        let key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let name = app_name(pid, Some(&path));
+        apps.push(SelectableApp {
+            key,
+            name,
+            path: Some(path),
+            has_audio_session: false,
+        });
+    }
+
+    apps.sort_by(|a, b| {
+        (!a.has_audio_session)
+            .cmp(&(!b.has_audio_session))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    apps
+}
+
+fn is_ignored_shell_exe(file_name: &str) -> bool {
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "applicationframehost.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+    )
+}
+
+fn resolve_window_process_path(hwnd: HWND) -> Option<(u32, PathBuf)> {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    let mut path = crate::process_image_path(pid)?;
+    let is_uwp_frame = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("applicationframehost.exe"));
+    if is_uwp_frame
+        && let Ok(child) = unsafe {
+            FindWindowExW(
+                hwnd,
+                HWND::default(),
+                w!("Windows.UI.Core.CoreWindow"),
+                PCWSTR::null(),
+            )
+        }
+        && !child.0.is_null()
+    {
+        let mut child_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(child, Some(&mut child_pid));
+        }
+        if child_pid != 0 && child_pid != pid
+            && let Some(child_path) = crate::process_image_path(child_pid)
+        {
+            pid = child_pid;
+            path = child_path;
+        }
+    }
+    Some((pid, path))
+}
+
+fn window_is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn visible_window_apps() -> Vec<(u32, PathBuf)> {
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        if unsafe { GetWindowTextLengthW(hwnd) } <= 0 || window_is_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        if let Some(entry) = resolve_window_process_path(hwnd) {
+            let out = unsafe { &mut *(data.0 as *mut Vec<(u32, PathBuf)>) };
+            out.push(entry);
+        }
+        BOOL(1)
+    }
+
+    let mut out = Vec::new();
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut out as *mut _ as isize)) };
+    out
+}
+
+/// Lowercase executable path key of the current foreground window, excluding silence! itself.
+pub fn foreground_app_key() -> Option<String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let (_, path) = resolve_window_process_path(hwnd)?;
+    let file_name = path.file_name().and_then(|name| name.to_str())?;
+    if crate::is_own_executable_name(file_name) {
+        return None;
+    }
+    Some(path.to_string_lossy().to_lowercase())
+}
+
+fn lowercase_file_name(path_or_key: &str) -> Option<String> {
+    Path::new(path_or_key)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+}
+
+/// Select indices matching `target_key`: exact lowercase key match first,
+/// falling back to executable filename match (for Squirrel/Electron versioned dirs).
+fn select_target_session_indices<T>(
+    items: &[T],
+    target_key: &str,
+    key_of: impl Fn(&T) -> &str,
+    file_name_of: impl Fn(&T) -> Option<String>,
+) -> Vec<usize> {
+    let target_lower = target_key.trim().to_lowercase();
+    if target_lower.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| key_of(item) == target_lower)
+        .map(|(index, _)| index)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let Some(target_file) = lowercase_file_name(&target_lower) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| file_name_of(item).as_deref() == Some(target_file.as_str()))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn filter_sessions_for_target(sessions: Vec<Session>, target_key: &str) -> Vec<Session> {
+    let indices = select_target_session_indices(
+        &sessions,
+        target_key,
+        |session| &session.key,
+        |session| {
+            session
+                .path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase())
+                .or_else(|| lowercase_file_name(&session.key))
+        },
+    );
+    let wanted: HashSet<usize> = indices.into_iter().collect();
+    sessions
+        .into_iter()
+        .enumerate()
+        .filter(|(index, session)| !session.system && wanted.contains(index))
+        .map(|(_, session)| session)
+        .collect()
+}
+
+fn resolve_target_app_key(target: Option<&str>) -> Option<String> {
+    match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(key) => Some(key.to_lowercase()),
+        None => foreground_app_key(),
+    }
+}
+
+fn apply_delta_level(level: f32, muted: bool, delta_percent: i32) -> (u8, bool) {
+    let current = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let next = (current + delta_percent).clamp(0, 100) as u8;
+    let unmute = delta_percent > 0 && muted;
+    (next, unmute)
+}
+
+/// Toggle mute on the specified app (or foreground app when `target` is empty).
+pub fn toggle_app_mute_target(target: Option<&str>) -> Option<AppVolume> {
+    let target_key = resolve_target_app_key(target)?;
+    let _com = crate::ComApartment::join_mta().ok()?;
+    let (defaults, sessions) = all_render_sessions(false);
+    let matching = filter_sessions_for_target(sessions, &target_key);
+    let groups = target_endpoint_groups(
+        matching,
+        &defaults,
+        |session| &session.endpoint_id,
+        |session| session.active,
+    );
+    let first = groups.first()?.first()?;
+    let was_muted = unsafe { first.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+    let next_muted = !was_muted;
+    let level = unsafe { first.volume.GetMasterVolume() }.unwrap_or(1.0);
+    let mut primary: Option<AppVolume> = None;
+    for group in &groups {
+        for session in group {
+            let _ = unsafe { session.volume.SetMute(next_muted, std::ptr::null()) };
+        }
+        if primary.is_none()
+            && let Some(item) = group.first()
+        {
+            primary = Some(AppVolume {
+                key: item.key.clone(),
+                endpoint_id: item.endpoint_id.clone(),
+                name: session_app_name(item),
+                icon_path: item.path.clone(),
+                percent: (level.clamp(0.0, 1.0) * 100.0).round() as u8,
+                muted: next_muted,
+                system: false,
+            });
+        }
+    }
+    primary
+}
+
+/// Change volume of the specified app (or foreground app) by `delta_percent`.
+pub fn change_app_volume_target(target: Option<&str>, delta_percent: i32) -> Option<AppVolume> {
+    let target_key = resolve_target_app_key(target)?;
+    let _com = crate::ComApartment::join_mta().ok()?;
+    let (defaults, sessions) = all_render_sessions(false);
+    let matching = filter_sessions_for_target(sessions, &target_key);
+    let groups = target_endpoint_groups(
+        matching,
+        &defaults,
+        |session| &session.endpoint_id,
+        |session| session.active,
+    );
+    let first = groups.first()?.first()?;
+    let level = unsafe { first.volume.GetMasterVolume() }.unwrap_or(1.0);
+    let muted = unsafe { first.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+    let (next_percent, unmute) = apply_delta_level(level, muted, delta_percent);
+    let next_scalar = f32::from(next_percent) / 100.0;
+    let mut primary: Option<AppVolume> = None;
+    for group in &groups {
+        for session in group {
+            let _ = unsafe {
+                session
+                    .volume
+                    .SetMasterVolume(next_scalar, std::ptr::null())
+            };
+            if unmute {
+                let _ = unsafe { session.volume.SetMute(false, std::ptr::null()) };
+            }
+        }
+        if primary.is_none()
+            && let Some(item) = group.first()
+        {
+            primary = Some(AppVolume {
+                key: item.key.clone(),
+                endpoint_id: item.endpoint_id.clone(),
+                name: session_app_name(item),
+                icon_path: item.path.clone(),
+                percent: next_percent,
+                muted: muted && !unmute,
+                system: false,
+            });
+        }
+    }
+    primary
+}
+
+/// Set volume of the specified app (or foreground app) to `percent` (`0..=100`).
+pub fn set_app_volume_target(target: Option<&str>, percent: u8) -> Option<AppVolume> {
+    let target_key = resolve_target_app_key(target)?;
+    let _com = crate::ComApartment::join_mta().ok()?;
+    let (defaults, sessions) = all_render_sessions(false);
+    let matching = filter_sessions_for_target(sessions, &target_key);
+    let groups = target_endpoint_groups(
+        matching,
+        &defaults,
+        |session| &session.endpoint_id,
+        |session| session.active,
+    );
+    let next_percent = percent.min(100);
+    let next_scalar = f32::from(next_percent) / 100.0;
+    let mut primary: Option<AppVolume> = None;
+    for group in &groups {
+        for session in group {
+            let _ = unsafe {
+                session
+                    .volume
+                    .SetMasterVolume(next_scalar, std::ptr::null())
+            };
+        }
+        if primary.is_none()
+            && let Some(item) = group.first()
+        {
+            let muted = unsafe { item.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+            primary = Some(AppVolume {
+                key: item.key.clone(),
+                endpoint_id: item.endpoint_id.clone(),
+                name: session_app_name(item),
+                icon_path: item.path.clone(),
+                percent: next_percent,
+                muted,
+                system: false,
+            });
+        }
+    }
+    primary
+}
+
+/// Mute every non-system audio session except the foreground app.
+/// Returns `None` if no valid foreground app could be determined.
+pub fn mute_all_except_active_app() -> Option<usize> {
+    let active_key = foreground_app_key()?;
+    let _com = crate::ComApartment::join_mta().ok()?;
+    let (_, sessions) = all_render_sessions(false);
+    let mut muted_count = 0usize;
+    for session in sessions {
+        if session.system || session.key == active_key {
+            continue;
+        }
+        let muted = unsafe { session.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+        if !muted && unsafe { session.volume.SetMute(true, std::ptr::null()) }.is_ok() {
+            muted_count += 1;
+        }
+    }
+    Some(muted_count)
+}
+
+/// Unmute every muted non-system audio session.
+pub fn unmute_all_apps() -> usize {
+    let Ok(_com) = crate::ComApartment::join_mta() else {
+        return 0;
+    };
+    let (_, sessions) = all_render_sessions(false);
+    let mut unmuted_count = 0usize;
+    for session in sessions {
+        if session.system {
+            continue;
+        }
+        let muted = unsafe { session.volume.GetMute() }.is_ok_and(|muted| muted.as_bool());
+        if muted && unsafe { session.volume.SetMute(false, std::ptr::null()) }.is_ok() {
+            unmuted_count += 1;
+        }
+    }
+    unmuted_count
+}
+
 /// Moves the apps behind `keys` by `steps` notches of `step` percent, onto
 /// that grid, across active output endpoints (or all matching endpoints when
 /// paused), and returns the highest-priority one as it is now. A step up
@@ -446,7 +858,10 @@ fn snap_step(current: i32, steps: i32, step: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{RenderDefaults, snap_step, step_level_and_mute, target_endpoint_groups};
+    use super::{
+        RenderDefaults, apply_delta_level, select_target_session_indices, snap_step,
+        step_level_and_mute, target_endpoint_groups,
+    };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct StubSession {
@@ -601,6 +1016,50 @@ mod tests {
         assert_eq!(step_level_and_mute(0.40, true, 1, 5), (45, true));
         assert_eq!(step_level_and_mute(0.40, true, -1, 5), (35, false));
         assert_eq!(step_level_and_mute(0.37, false, 1, 2), (38, false));
+    }
+
+    #[test]
+    fn app_target_prefers_exact_path_and_falls_back_to_filename() {
+        let items = [
+            (r"c:\users\a\appdata\local\discord\app-1.0.9160\discord.exe", "discord.exe"),
+            (r"c:\program files\spotify\spotify.exe", "spotify.exe"),
+        ];
+        // Exact match wins over filename fallback.
+        let exact = select_target_session_indices(
+            &items,
+            r"C:\Users\a\AppData\Local\Discord\app-1.0.9160\Discord.exe",
+            |i| i.0,
+            |i| Some(i.1.to_string()),
+        );
+        assert_eq!(exact, vec![0]);
+
+        // After a Squirrel/Electron version update, fallback matches by filename.
+        let fallback = select_target_session_indices(
+            &items,
+            r"c:\users\a\appdata\local\discord\app-1.0.9150\discord.exe",
+            |i| i.0,
+            |i| Some(i.1.to_string()),
+        );
+        assert_eq!(fallback, vec![0]);
+
+        // Unmatched app returns empty.
+        let missing = select_target_session_indices(
+            &items,
+            r"c:\games\doom.exe",
+            |i| i.0,
+            |i| Some(i.1.to_string()),
+        );
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn apply_delta_level_clamps_and_unmutes_on_positive_delta() {
+        assert_eq!(apply_delta_level(0.50, false, 10), (60, false));
+        assert_eq!(apply_delta_level(0.95, false, 10), (100, false));
+        assert_eq!(apply_delta_level(0.05, false, -10), (0, false));
+        assert_eq!(apply_delta_level(0.40, true, 5), (45, true));
+        assert_eq!(apply_delta_level(0.40, true, -5), (35, false));
+        assert_eq!(apply_delta_level(0.40, true, 0), (40, false));
     }
 }
 

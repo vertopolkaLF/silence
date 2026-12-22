@@ -268,6 +268,17 @@ pub fn set_output_volume(level: f32) -> Result<()> {
     })
 }
 
+pub fn set_output_mute(muted: bool) -> Result<()> {
+    with_output_volume(|volume| {
+        unsafe {
+            volume
+                .SetMute(BOOL::from(muted), &OUTPUT_VOLUME_EVENT_CONTEXT)
+                .context("set output mute")?;
+        }
+        Ok(())
+    })
+}
+
 pub fn toggle_output_mute() -> Result<()> {
     with_output_volume(|volume| {
         let muted = unsafe { volume.GetMute().context("read output mute")?.as_bool() };
@@ -755,6 +766,36 @@ pub(crate) fn save_moved_volume_osd() {
         Ok((config, modified)) => apply_live_config(&config, modified),
         Err(err) => eprintln!("failed to save volume OSD position: {err:#}"),
     }
+}
+
+pub(crate) fn show_status_osd(label: impl Into<String>, kind: volume_osd::DeviceKind) {
+    show_volume_osd(volume_osd::VolumeOsdContent::Device {
+        name: label.into(),
+        kind,
+        percent: 0,
+        muted: false,
+    });
+}
+
+/// Explicitly show the current track on the music OSD regardless of event toggles.
+pub(crate) fn show_now_playing_osd(
+    track: std::sync::Arc<media_session::NowPlaying>,
+    playing: bool,
+) {
+    let style = {
+        let app = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        music_osd_style(&app.volume)
+    };
+    if let Err(err) = volume_osd::volume_osd_init() {
+        eprintln!("failed to start volume OSD: {err:?}");
+        return;
+    }
+    let action = if playing {
+        volume_osd::MediaAction::Play
+    } else {
+        volume_osd::MediaAction::Pause
+    };
+    volume_osd::volume_osd_show(volume_osd::VolumeOsdContent::Media { track, action }, &style);
 }
 
 /// The music widget, from the media session watcher's thread. Each kind of
