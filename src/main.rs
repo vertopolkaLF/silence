@@ -136,6 +136,7 @@ mod volume_osd;
 mod volume_popup;
 mod volume_sessions;
 mod taskbar_apps;
+mod toast;
 mod settings_ui;
 pub mod updater;
 #[path = "main_parts/wheel_volume.rs"]

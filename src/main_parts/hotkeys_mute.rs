@@ -1904,35 +1904,22 @@ fn set_global_mute_state(muted: Option<bool>, trigger_overlay: bool) {
 pub fn send_test_push_notification() {
     register_notification_integration();
 
-    let mut toast = winrt_toast::Toast::new();
+    let mut toast = toast::Toast::new();
     apply_toast_logo(&mut toast);
     toast
         .text1("silence! push")
         .text2("System notification pipeline is alive.")
-        .duration(winrt_toast::ToastDuration::Short)
+        .duration(toast::ToastDuration::Short)
         .launch("open-settings")
-        .action(
-            winrt_toast::Action::new("Toggle mute", "silence://toggle-mute", "button")
-                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
-        )
-        .action(
-            winrt_toast::Action::new("Settings", "silence://open-settings", "button")
-                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
-        );
+        .protocol_action("Toggle mute", "silence://toggle-mute")
+        .protocol_action("Settings", "silence://open-settings");
 
-    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
-    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
-        match arguments
-            .ok()
-            .and_then(|arguments| notification_action_from_text(&arguments))
-        {
+    if let Err(err) = toast::show(APP_USER_MODEL_ID, &toast, move |arguments| {
+        match arguments.and_then(|arguments| notification_action_from_text(&arguments)) {
             Some(action) => handle_notification_action(action),
             None => open_settings_window(),
         }
-    })
-        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
-
-    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
+    }) {
         eprintln!("failed to show push notification: {err:?}");
     }
 }

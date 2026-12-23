@@ -19,29 +19,21 @@ fn maybe_show_updated_notification() {
 fn show_updated_notification(version: &str) {
     register_notification_integration();
 
-    let mut toast = winrt_toast::Toast::new();
+    let mut toast = toast::Toast::new();
     apply_toast_logo(&mut toast);
     toast
         .text1(format!("Updated to {version} successfully"))
-        .duration(winrt_toast::ToastDuration::Long)
+        .duration(toast::ToastDuration::Long)
         .launch("whats-new")
-        .action(
-            winrt_toast::Action::new("What's new", "silence://whats-new", "button")
-                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
-        );
+        .protocol_action("What's new", "silence://whats-new");
 
-    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
-    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
-        if let Some(action) = arguments
-            .ok()
-            .and_then(|arguments| notification_action_from_text(&arguments))
+    if let Err(err) = toast::show(APP_USER_MODEL_ID, &toast, move |arguments| {
+        if let Some(action) =
+            arguments.and_then(|arguments| notification_action_from_text(&arguments))
         {
             handle_notification_action(action);
         }
-    })
-        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
-
-    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
+    }) {
         eprintln!("failed to show updated notification: {err:?}");
     }
 }
@@ -120,34 +112,26 @@ fn launched_from_installer() -> bool {
 
 fn show_update_notification(update: &updater::UpdateInfo) {
     register_notification_integration();
-    let mut toast = winrt_toast::Toast::new();
+    let mut toast = toast::Toast::new();
     apply_toast_logo(&mut toast);
     toast
         .text1("silence! update available")
-        .text2(&format!(
+        .text2(format!(
             "{} -> {}",
             updater::current_version_text(),
             update.version
         ))
-        .duration(winrt_toast::ToastDuration::Long)
+        .duration(toast::ToastDuration::Long)
         .launch("view-update")
-        .action(
-            winrt_toast::Action::new("View update", "silence://view-update", "button")
-                .with_activation_type(winrt_toast::content::action::ActivationType::Protocol),
-        );
+        .protocol_action("View update", "silence://view-update");
 
-    let manager = winrt_toast::ToastManager::new(APP_USER_MODEL_ID);
-    let activated = Some(Box::new(move |arguments: winrt_toast::Result<String>| {
-        if let Some(action) = arguments
-            .ok()
-            .and_then(|arguments| notification_action_from_text(&arguments))
+    if let Err(err) = toast::show(APP_USER_MODEL_ID, &toast, move |arguments| {
+        if let Some(action) =
+            arguments.and_then(|arguments| notification_action_from_text(&arguments))
         {
             handle_notification_action(action);
         }
-    })
-        as Box<dyn FnMut(winrt_toast::Result<String>) + Send + 'static>);
-
-    if let Err(err) = manager.show_with_callbacks(&toast, activated, None, None) {
+    }) {
         eprintln!("failed to show update notification: {err:?}");
     }
 }

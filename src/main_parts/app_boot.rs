@@ -785,7 +785,7 @@ fn register_notification_integration() {
     if let Err(err) = register_protocol_handler() {
         eprintln!("failed to register notification protocol handler: {err:?}");
     }
-    if let Err(err) = winrt_toast::register(
+    if let Err(err) = toast::register(
         APP_USER_MODEL_ID,
         "silence!",
         notification_icon_path().as_deref(),
@@ -877,18 +877,11 @@ fn find_asset_image(asset_dir: &Path, prefix: &str, suffix: &str) -> Option<Path
         })
 }
 
-fn apply_toast_logo(toast: &mut winrt_toast::Toast) {
+fn apply_toast_logo(toast: &mut toast::Toast) {
     let Some(path) = toast_logo_path() else {
         return;
     };
-    let Ok(image) = winrt_toast::Image::new_local(path).map(|image| {
-        image
-            .with_placement(winrt_toast::content::image::ImagePlacement::AppLogoOverride)
-            .with_alt("silence!")
-    }) else {
-        return;
-    };
-    toast.image(1, image);
+    toast.app_logo(path, "silence!");
 }
 
 fn register_protocol_handler() -> Result<()> {
