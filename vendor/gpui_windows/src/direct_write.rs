@@ -89,7 +89,7 @@ impl LazySystemFontCollection {
         if self.collection.get().is_none() {
             let mut result = None;
             unsafe {
-                factory.GetSystemFontCollection(false, &mut result, true)?;
+                factory.GetSystemFontCollection(false, &mut result, false)?;
             }
             let result = result.context("Failed to get system font collection")?;
             let _ = self.collection.set(result);
@@ -369,21 +369,43 @@ impl DirectWriteState {
         font: &Font,
     ) -> Option<FontId> {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
-            let system_collection = this
-                .system_font_collection
-                .get(&components.factory)
-                .log_err()?;
-            let info = [&this.custom_font_collection, system_collection]
-                .into_iter()
-                .find_map(|font_collection| unsafe {
+            let needs_system_fallbacks = font
+                .fallbacks
+                .as_ref()
+                .is_some_and(|fallbacks| !fallbacks.fallback_list().is_empty());
+            let info = if !needs_system_fallbacks {
+                unsafe {
                     DirectWriteState::make_font_from_font_collection(
                         font,
-                        font_collection,
+                        &this.custom_font_collection,
                         &components.factory,
-                        system_collection,
+                        None,
                         &components.system_ui_font_name,
                     )
-                })?;
+                }
+            } else {
+                None
+            };
+            let info = match info {
+                Some(info) => info,
+                None => {
+                    let system_collection = this
+                        .system_font_collection
+                        .get(&components.factory)
+                        .log_err()?;
+                    [&this.custom_font_collection, system_collection]
+                        .into_iter()
+                        .find_map(|font_collection| unsafe {
+                            DirectWriteState::make_font_from_font_collection(
+                                font,
+                                font_collection,
+                                &components.factory,
+                                Some(system_collection),
+                                &components.system_ui_font_name,
+                            )
+                        })?
+                }
+            };
 
             let font_id = FontId(this.fonts.len());
             let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
@@ -531,7 +553,7 @@ impl DirectWriteState {
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
-        system_font_collection: &IDWriteFontCollection1,
+        system_font_collection: Option<&IDWriteFontCollection1>,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
@@ -560,6 +582,7 @@ impl DirectWriteState {
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
+                    let system_font_collection = system_font_collection?;
                     Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
                         .log_err()
                         .flatten()

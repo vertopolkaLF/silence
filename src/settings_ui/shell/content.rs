@@ -1,6 +1,6 @@
 //! The content area (`assets/styles/layout.css`): sliding tab panels, the
 //! scroll container with a thin scrollbar, and active sub-section tracking.
-use super::nav::{SettingsTab, TabSlideDirection};
+use super::nav::{SettingsTab, SmoothScroll, TabSlideDirection};
 use crate::settings_ui::{
     SettingsApp,
     anim::{self, Easing, Transition, cubic_bezier},
@@ -8,13 +8,17 @@ use crate::settings_ui::{
 };
 use gpui::{
     AnyElement, BoxShadow, Context, InteractiveElement, IntoElement, ParentElement, Pixels,
-    ScrollHandle, Styled, Window, div, point, prelude::*, px,
+    ScrollDelta, ScrollHandle, ScrollWheelEvent, Styled, Window, div, point, prelude::*, px,
 };
 use std::time::Instant;
 
-/// `[data-settings-section] { scroll-margin-top: 50px }`.
-const SCROLL_MARGIN_TOP: f32 = 50.;
+/// Section blocks already include 28 px of leading space below the title bar.
+const SCROLL_MARGIN_TOP: f32 = 14.;
 const SMOOTH_SCROLL_MS: f32 = 450.;
+/// One mouse-wheel notch glides instead of jumping.
+const WHEEL_SCROLL_MS: f32 = 220.;
+/// `easeOutCubic`: fast start, so rapid notches feel immediate.
+const WHEEL_EASING: Easing = Easing::Bezier(0.33, 1., 0.68, 1.);
 /// Width reserved by `scrollbar-gutter: stable` with a thin scrollbar.
 const SCROLLBAR_GUTTER: f32 = 10.;
 
@@ -24,6 +28,7 @@ pub(crate) fn render(
     cx: &mut Context<SettingsApp>,
 ) -> impl IntoElement {
     let palette = app.palette;
+    let sliding = app.nav.transition.is_some();
     let animating = app.nav.tick();
     if animating {
         window.request_animation_frame();
@@ -33,6 +38,15 @@ pub(crate) fn render(
         if let Some(request) = app.pending_hotkey_modal_after_nav.take() {
             app.hotkey_modal_request = Some(request);
         }
+    }
+    // The incoming page first records its section bounds after the slide.
+    if !animating && app.nav.pending_section.is_some() {
+        if !sliding && app.nav.scroll.bounds().size.height.as_f32() > 0. {
+            if let Some(id) = app.nav.pending_section.take() {
+                scroll_to_section(app, id, window, cx);
+            }
+        }
+        window.request_animation_frame();
     }
     apply_smooth_scroll(app, window);
     track_active_section(app);
@@ -103,6 +117,53 @@ fn panel(
 ) -> AnyElement {
     let palette = app.palette;
     let blocks = sections::render(app, tab, window, cx);
+    let blocks = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| {
+            if tab.is_subpage_outline() {
+                return block;
+            }
+            let Some(section) = tab.outline().get(index) else {
+                return block;
+            };
+            let selected = app.nav.selected_section == Some(section.id);
+            let opacity = anim::tween(
+                window,
+                cx,
+                ("section-marker", tab.order() * 16 + index),
+                selected as u8 as f32,
+                Transition::new(180, Easing::Ease),
+            );
+            let (marker_top, marker_height) = if index == 0 {
+                (10., 20.)
+            } else if matches!(tab, SettingsTab::Sounds | SettingsTab::VolumeWheel)
+                || (tab == SettingsTab::MicMuting && index != 1)
+            {
+                (29., 18.)
+            } else if tab == SettingsTab::MicMuting {
+                (37., 18.)
+            } else {
+                (38., 20.)
+            };
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w_full()
+                .child(block)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(5.))
+                        .top(px(marker_top))
+                        .w(px(3.))
+                        .h(px(marker_height))
+                        .rounded_full()
+                        .bg(palette.accent_text.opacity(opacity).hsla()),
+                )
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
     // The thumb fades in once the panel rests (`scrollbar-color` transition).
     let thumb_alpha = anim::tween(
         window,
@@ -145,11 +206,15 @@ fn panel(
                         .py(px(44.))
                         .children(blocks);
                     if resting {
+                        // On the page, not the scroll container: a child's
+                        // listener runs before the container's own scrolling.
                         page.on_children_prepainted(|bounds, _, _| {
                             record_section_tops(bounds.iter().map(|b| b.origin.y).collect())
                         })
+                        .on_scroll_wheel(cx.listener(on_wheel))
+                        .into_any_element()
                     } else {
-                        page
+                        page.into_any_element()
                     }
                 }),
         )
@@ -171,7 +236,10 @@ fn scrollbar_thumb(scroll: &ScrollHandle, _window: &Window) -> Option<(f32, f32)
 }
 
 fn track_active_section(app: &mut SettingsApp) {
-    if app.nav.transition.is_some() {
+    if app.nav.transition.is_some()
+        || app.nav.selected_section.is_some()
+        || app.nav.displayed_tab.is_subpage_outline()
+    {
         return;
     }
     let sections = app.nav.displayed_tab.sections();
@@ -188,6 +256,11 @@ fn track_active_section(app: &mut SettingsApp) {
         if top <= activation {
             active = section.id;
         }
+    }
+    if offset < 1. {
+        active = sections[0].id;
+    } else if offset >= scroll.max_offset().y.as_f32() - 1. {
+        active = sections.last().unwrap().id;
     }
     app.nav.active_section = active;
 }
@@ -231,8 +304,22 @@ pub(crate) fn scroll_to_section(
     let max = scroll.max_offset().y.as_f32();
     let current = -scroll.offset().y.as_f32();
     // `max_offset` can be negative before the first layout; clamp would panic.
-    let target = (top - SCROLL_MARGIN_TOP).clamp(0., max.max(0.));
-    app.nav.smooth_scroll = Some((current, target, Instant::now()));
+    let target = if index == 0 {
+        0.
+    } else {
+        (top - SCROLL_MARGIN_TOP).clamp(0., max.max(0.))
+    };
+    // Several headings can share a clamped offset on short pages. Keep the
+    // requested one selected until the user scrolls the page manually.
+    app.nav.active_section = id;
+    app.nav.selected_section = Some(id);
+    app.nav.smooth_scroll = Some(SmoothScroll {
+        from: current,
+        to: target,
+        started: Instant::now(),
+        duration_ms: SMOOTH_SCROLL_MS,
+        easing: Easing::EaseInOut,
+    });
     // Not `window.request_animation_frame()`: outside render it has no current
     // view and panics. The re-render runs `apply_smooth_scroll`, which keeps
     // requesting frames until the scroll settles.
@@ -240,15 +327,54 @@ pub(crate) fn scroll_to_section(
 }
 
 fn apply_smooth_scroll(app: &mut SettingsApp, window: &mut Window) {
-    let Some((from, to, started)) = app.nav.smooth_scroll else {
+    let Some(smooth) = app.nav.smooth_scroll else {
         return;
     };
-    let t = (started.elapsed().as_secs_f32() * 1000. / SMOOTH_SCROLL_MS).min(1.);
-    let y = from + (to - from) * Easing::EaseInOut.apply(t);
-    app.nav.scroll.set_offset(point(px(0.), px(-y)));
-    if t >= 1. {
+    app.nav
+        .scroll
+        .set_offset(point(px(0.), px(-smooth.value())));
+    if smooth.progress() >= 1. {
         app.nav.smooth_scroll = None;
     } else {
         window.request_animation_frame();
     }
+}
+
+/// Mouse wheel: glide to the new offset, adding notches to the running target.
+/// Touchpads report pixel deltas that are already smooth; they scroll natively.
+fn on_wheel(
+    app: &mut SettingsApp,
+    event: &ScrollWheelEvent,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) {
+    app.nav.selected_section = None;
+    if !matches!(event.delta, ScrollDelta::Lines(_)) {
+        app.nav.smooth_scroll = None;
+        return;
+    }
+    let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
+    if delta == 0. {
+        return;
+    }
+    cx.stop_propagation();
+    let scroll = &app.nav.scroll;
+    let max = scroll.max_offset().y.as_f32().max(0.);
+    let current = -scroll.offset().y.as_f32();
+    let base = match app.nav.smooth_scroll {
+        Some(smooth) if smooth.progress() < 1. => smooth.to,
+        _ => current,
+    };
+    let target = (base - delta).clamp(0., max);
+    if (target - current).abs() < 0.5 {
+        return;
+    }
+    app.nav.smooth_scroll = Some(SmoothScroll {
+        from: current,
+        to: target,
+        started: Instant::now(),
+        duration_ms: WHEEL_SCROLL_MS,
+        easing: WHEEL_EASING,
+    });
+    cx.notify();
 }

@@ -18,12 +18,12 @@ pub(crate) enum SettingsTab {
     Hotkeys,
     General,
     Devices,
-    HoldToMute,
+    MicMuting,
     Sounds,
     Overlay,
     TrayIcon,
-    AutoMute,
     About,
+    VolumeWheel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,14 +44,15 @@ pub(crate) struct TabTransition {
 }
 
 impl SettingsTab {
+    /// Visual order. Drives the content slide direction.
     pub const ALL: &'static [Self] = &[
         Self::Hotkeys,
         Self::Devices,
-        Self::Sounds,
+        Self::MicMuting,
+        Self::VolumeWheel,
         Self::Overlay,
-        Self::HoldToMute,
+        Self::Sounds,
         Self::TrayIcon,
-        Self::AutoMute,
         Self::General,
         Self::About,
     ];
@@ -60,13 +61,13 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Devices => "Devices",
-            Self::HoldToMute => "Hold to Mute",
+            Self::MicMuting => "Microphone",
             Self::Hotkeys => "Hotkeys",
             Self::Sounds => "Sounds",
             Self::Overlay => "Overlay",
-            Self::TrayIcon => "Tray Icon",
-            Self::AutoMute => "Auto-Mute",
+            Self::TrayIcon => "Tray icons",
             Self::About => "About",
+            Self::VolumeWheel => "Volume",
         }
     }
 
@@ -74,14 +75,14 @@ impl SettingsTab {
     pub fn icon(self) -> &'static str {
         match self {
             Self::General => "settings-linear",
-            Self::Devices => "microphone-3-linear",
-            Self::HoldToMute => "oven-mitts-linear",
+            Self::Devices => "headphones-round-sound-linear",
+            Self::MicMuting => "microphone-3-linear",
             Self::Hotkeys => "keyboard-linear",
-            Self::Sounds => "volume-loud-linear",
+            Self::Sounds => "music-note-2-linear",
             Self::Overlay => "monitor-linear",
             Self::TrayIcon => "widget-linear",
-            Self::AutoMute => "clock-circle-linear",
             Self::About => "info-circle-linear",
+            Self::VolumeWheel => "volume-loud-linear",
         }
     }
 
@@ -89,14 +90,14 @@ impl SettingsTab {
     pub fn active_icon(self) -> &'static str {
         match self {
             Self::General => "settings-bold",
-            Self::Devices => "microphone-3-bold",
-            Self::HoldToMute => "oven-mitts-bold",
+            Self::Devices => "headphones-round-sound-bold",
+            Self::MicMuting => "microphone-3-bold",
             Self::Hotkeys => "keyboard-bold",
-            Self::Sounds => "volume-loud-bold",
+            Self::Sounds => "music-note-2-bold",
             Self::Overlay => "monitor-bold",
             Self::TrayIcon => "widget-bold",
-            Self::AutoMute => "clock-circle-bold",
             Self::About => "info-circle-bold",
+            Self::VolumeWheel => "volume-loud-bold",
         }
     }
 
@@ -115,21 +116,46 @@ impl SettingsTab {
                 s!("general-import-export", "Import/Export"),
             ],
             Self::Devices => &[s!("devices-overview", "Devices")],
-            Self::HoldToMute => &[s!("hold-to-mute-overview", "Hold to Mute")],
+            Self::MicMuting => &[
+                s!("muting", "Muting"),
+                s!("hold", "Hold to mute"),
+                s!("auto", "Auto mute"),
+            ],
             Self::Hotkeys => &[s!("hotkeys-overview", "Hotkeys")],
-            Self::Sounds => &[s!("sounds-overview", "Sounds")],
+            Self::Sounds => &[
+                s!("sounds-overview", "Microphone"),
+                s!("sounds-hold", "Hold to mute"),
+                s!("sounds-volume", "Volume"),
+                s!("sounds-files", "Sound library"),
+            ],
             Self::Overlay => &[
-                s!("overlay-overview", "Overlay"),
-                s!("overlay-appearance", "Appearance"),
-                s!("overlay-behaviour", "Behaviour"),
+                s!("overlay-mic", "Microphone"),
+                s!("overlay-volume", "Volume"),
+                s!("overlay-music", "Now playing"),
             ],
-            Self::TrayIcon => &[
-                s!("tray-icon-overview", "Tray Icon"),
-                s!("tray-icon-mic-in-use", "Mic in use"),
-            ],
-            Self::AutoMute => &[s!("auto-mute-overview", "Auto-Mute")],
+            Self::TrayIcon => &[s!("tray-mic", "Microphone"), s!("tray-volume", "Volume")],
             Self::About => &[s!("about-overview", "About")],
+            Self::VolumeWheel => &[
+                s!("volume-wheel", "Scroll wheel"),
+                s!("volume-clicks", "Tray icon clicks"),
+                s!("volume-popup", "Slider popup"),
+            ],
         }
+    }
+
+    pub fn outline(self) -> &'static [SettingsSection] {
+        match self {
+            Self::MicMuting | Self::VolumeWheel | Self::Overlay | Self::Sounds | Self::TrayIcon => {
+                self.sections()
+            }
+            _ => &[],
+        }
+    }
+
+    /// Tabs whose sidebar outline switches sub-pages instead of scrolling one
+    /// stacked page.
+    pub fn is_subpage_outline(self) -> bool {
+        matches!(self, Self::Overlay)
     }
 
     pub fn first_section_id(self) -> &'static str {
@@ -148,6 +174,9 @@ pub(crate) struct Nav {
     pub active_tab: SettingsTab,
     pub displayed_tab: SettingsTab,
     pub active_section: &'static str,
+    pub outline_open: bool,
+    pub pending_section: Option<&'static str>,
+    pub selected_section: Option<&'static str>,
     pub transition: Option<TabTransition>,
     pub transition_id: u64,
     pub pending_tab: Option<SettingsTab>,
@@ -157,8 +186,29 @@ pub(crate) struct Nav {
     pub scroll: ScrollHandle,
     /// Scroll handle kept for the outgoing panel during a slide.
     pub outgoing_scroll: ScrollHandle,
-    /// Smooth scroll toward a section: (start offset, target offset, start time).
-    pub smooth_scroll: Option<(f32, f32, Instant)>,
+    /// Animated scroll in progress (section jump or mouse wheel).
+    pub smooth_scroll: Option<SmoothScroll>,
+}
+
+/// Scroll offset animating from `from` to `to` (content pixels, positive down).
+#[derive(Clone, Copy)]
+pub(crate) struct SmoothScroll {
+    pub from: f32,
+    pub to: f32,
+    pub started: Instant,
+    pub duration_ms: f32,
+    pub easing: crate::settings_ui::anim::Easing,
+}
+
+impl SmoothScroll {
+    pub fn value(&self) -> f32 {
+        let t = self.progress();
+        self.from + (self.to - self.from) * self.easing.apply(t)
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.started.elapsed().as_secs_f32() * 1000. / self.duration_ms).min(1.)
+    }
 }
 
 impl Nav {
@@ -167,6 +217,9 @@ impl Nav {
             active_tab: tab,
             displayed_tab: tab,
             active_section: tab.first_section_id(),
+            outline_open: true,
+            pending_section: None,
+            selected_section: None,
             transition: None,
             transition_id: 0,
             pending_tab: None,
@@ -179,11 +232,11 @@ impl Nav {
 
     /// Sidebar click / programmatic navigation.
     pub fn select(&mut self, next: SettingsTab) {
+        self.pending_section = None;
+        self.outline_open = true;
         if let Some(current) = self.transition {
-            if current.to != next {
-                // The latest user intent replaces any older queued tab.
-                self.pending_tab = Some(next);
-            }
+            // Clicking the in-flight destination also cancels an older request.
+            self.pending_tab = (current.to != next).then_some(next);
             return;
         }
         if self.active_tab == next {
@@ -192,10 +245,16 @@ impl Nav {
         self.start(next);
     }
 
+    pub fn select_section(&mut self, tab: SettingsTab, id: &'static str) {
+        self.select(tab);
+        self.pending_section = Some(id);
+    }
+
     fn start(&mut self, next: SettingsTab) {
         let previous = self.displayed_tab;
         self.active_tab = next;
         self.active_section = next.first_section_id();
+        self.selected_section = None;
         self.pending_tab = None;
         self.handoff_at = None;
         self.smooth_scroll = None;

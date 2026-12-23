@@ -1,14 +1,13 @@
-//! Overlay themes. "Custom" maps the user's appearance controls; every other
-//! theme supplies its look while sharing labels, content mode and placement.
+//! Shared microphone and volume theme catalogue.
 use super::Snapshot;
 use crate::OverlayConfig;
 use gpui::{Rgba, SharedString, rgba};
 
-pub(crate) const CUSTOM: &str = "Custom";
+pub(crate) const DEFAULT_THEME: &str = "silence!";
 
-/// Theme ids and labels in picker order; Custom always comes first.
 pub(crate) const THEMES: &[(&str, &str)] = &[
-    (CUSTOM, "Custom"),
+    (DEFAULT_THEME, DEFAULT_THEME),
+    ("Opal", "Opal"),
     ("Windows", "Windows"),
     ("MaterialYou", "Material You"),
     ("Cute", "Cute"),
@@ -18,21 +17,85 @@ pub(crate) const THEMES: &[(&str, &str)] = &[
     ("Terminal", "Terminal"),
     ("Blueprint", "Blueprint"),
     ("Cassette", "Cassette"),
-    ("Arcade", "Arcade"),
     ("Paper", "Paper"),
-    ("Frosted", "Frosted"),
-    ("Porcelain", "Porcelain"),
     ("Radar", "Radar"),
+    ("Silk", "Silk"),
+    ("Studio76", "Studio 76"),
+    ("Punch", "Punch"),
+    ("Orbit", "Orbit"),
+    ("EPaper", "E-Paper"),
+    ("Airline", "Airline"),
+    ("Sprint", "Sprint"),
+    ("Mixtape", "Mixtape"),
 ];
+
+/// Seeds for the editor. Missing overrides keep the native theme, including
+/// the current Windows accent and the distinct mic and volume defaults.
+pub(super) fn color_seeds(theme: &str, volume: bool, system: System) -> Option<[u32; 2]> {
+    Some(match theme {
+        DEFAULT_THEME | "Opal" => {
+            let style = signature_style(theme);
+            [if volume { style.accent } else { style.live }, style.muted]
+        }
+        "Windows" => [
+            system.accent(),
+            if volume {
+                system.accent()
+            } else if system.light {
+                0x1b1b1b
+            } else {
+                0xffffff
+            },
+        ],
+        "MaterialYou" => [
+            material_palette(system, false, None).2,
+            material_palette(system, true, None).2,
+        ],
+        "Neon" => [0x19f0ff, 0xff2e88],
+        "Brutalism" => [0xc6ff3d, 0xff5a5f],
+        "Terminal" => [0x7cf7b4, 0xffbd69],
+        "Blueprint" => [0xa7e5ff, 0xffcf9c],
+        "Paper" => [0x28634f, 0xa23748],
+        "Radar" => [0x98dba0, 0xefb775],
+        "Orbit" => [
+            if volume { 0xa1daff } else { 0x9fffd6 },
+            if volume { 0xff8078 } else { 0xff756f },
+        ],
+        "Sprint" => [0xc4ff49, 0xff837d],
+        "Mixtape" => [0x9bf3c9, 0xff837d],
+        "Airline" => [
+            if volume { 0xffffff } else { 0x9fffd6 },
+            if volume { 0xff8078 } else { 0xff756f },
+        ],
+        _ => return None,
+    })
+}
+
+/// User-selected RGB is the final accent, including black and white.
+pub(super) fn custom_ink(theme: &str, system: System, seed: Option<u32>) -> Option<u32> {
+    let color = seed? & 0xffffff;
+    color_seeds(theme, false, system)?;
+    Some(color)
+}
+
+/// Choose the contrasting glyph without modifying its background.
+pub(super) fn on_accent(color: u32) -> u32 {
+    let linear = |shift: u32| {
+        let c = ((color >> shift) & 255) as f32 / 255.;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+    if luminance > 0.179 { 0x000000 } else { 0xffffff }
+}
 
 /// Applied on each explicit theme selection; later icon edits remain independent.
 pub(crate) fn default_icon_pair(theme: &str) -> &'static str {
     match theme {
-        "Windows" | CUSTOM => "fluent",
+        "Windows" | DEFAULT_THEME | "Opal" => "fluent",
         "MaterialYou" => "material",
         "Cute" => "mingcute-fill",
         "CuteSticker" | "Neon" => "lucide",
-        "Brutalism" | "Arcade" => "mdi",
+        "Brutalism" => "mdi",
         "Cassette" => "phosphor",
         "Paper" => "tabler",
         _ => "solar",
@@ -40,7 +103,7 @@ pub(crate) fn default_icon_pair(theme: &str) -> &'static str {
 }
 
 pub(crate) fn supports_corner_radius(theme: &str) -> bool {
-    !matches!(theme, "Windows" | "CuteSticker")
+    !matches!(theme, "Windows" | "CuteSticker" | "Orbit" | "Airline" | "Sprint" | "Mixtape")
 }
 
 /// UI fallback matches the preset geometry; it does not alter untouched themes.
@@ -49,17 +112,19 @@ pub(crate) fn corner_radius(settings: &OverlayConfig) -> u8 {
         return (*radius).min(32);
     }
     match settings.theme.as_str() {
+        DEFAULT_THEME | "Opal" => signature_style(&settings.theme).radius as u8,
         "MaterialYou" => 28,
         "Cute" => 25,
         "Neon" => 12,
-        "Brutalism" | "Blueprint" | "Arcade" => 0,
+        "Brutalism" | "Blueprint" => 0,
         "Terminal" => 3,
         "Cassette" => 9,
         "Paper" => 2,
-        "Frosted" => 18,
-        "Porcelain" => 30,
         "Radar" => 8,
-        _ => settings.border_radius.min(24),
+        "Silk" | "Punch" => 27,
+        "Studio76" => 10,
+        "EPaper" => 6,
+        _ => 6,
     }
 }
 
@@ -72,17 +137,19 @@ pub(super) struct System {
 
 impl System {
     pub fn load() -> Self {
+        let light = crate::windows_uses_light_system_theme();
         Self {
-            accent: crate::WindowsAccent::load().accent,
-            light: crate::windows_uses_light_system_theme(),
+            accent: crate::WindowsAccent::load().fill(light),
+            light,
         }
     }
-    fn accent(self) -> u32 {
+    pub(super) fn accent(self) -> u32 {
         let (r, g, b) = self.accent;
         (r as u32) << 16 | (g as u32) << 8 | b as u32
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Shadow {
     /// The original subtle drop shadow, clipped to the surface.
     Soft,
@@ -100,13 +167,15 @@ pub(super) enum Detail {
     Terminal,
     Blueprint,
     Cassette,
-    Arcade,
     Paper,
-    Frosted,
-    Porcelain,
     Radar,
+    Silk(bool),
+    Signal,
+    Sprint,
+    Mixtape,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct IconBox {
     pub size: f32,
     /// Logical radius; `None` keeps the box concentric with the card.
@@ -135,7 +204,7 @@ pub(super) struct Look {
     pub shadow: Shadow,
     /// Transparent margin around the card so shadows are not clipped.
     pub gutter: f32,
-    /// Fill, corners and shadow come from the HWND (DWM acrylic), not a painted card.
+    /// A clipped host backdrop sits beneath the translucent GPUI tint.
     pub acrylic: bool,
     pub font: SharedString,
     pub weight: u16,
@@ -151,34 +220,63 @@ impl Look {
     pub fn resolve(state: &Snapshot, system: System) -> Self {
         let settings = &state.settings;
         let warning = settings.icon_pair == crate::MUTE_FAILURE_ICON_PAIR;
+        let custom = custom_ink(
+            &settings.theme,
+            system,
+            settings.theme_colors.get(&settings.theme).and_then(|pair| pair[state.muted as usize]),
+        );
         let mut look = match settings.theme.as_str() {
             "Windows" => windows(state, system),
-            "MaterialYou" => material_you(state, system),
+            "MaterialYou" => material_you(state, system, custom),
             "Cute" => cute(state),
             "CuteSticker" if warning => cute(state),
             "CuteSticker" => cute_sticker(state),
-            "Neon" => neon(state),
-            "Brutalism" => brutalism(state),
-            "Terminal" => terminal(state),
+            "Neon" => neon(state, custom),
+            "Brutalism" => brutalism(state, custom),
+            "Terminal" => terminal(state, custom),
             "Blueprint" => blueprint(state),
             "Cassette" => cassette(state),
-            "Arcade" => arcade(state),
             "Paper" => paper(state),
-            "Frosted" => frosted(state),
-            "Porcelain" => porcelain(state),
             "Radar" => radar(state),
-            _ => custom(state, system),
+            "Silk" | "Studio76" | "Punch" | "Orbit" | "EPaper" | "Airline"
+            | "Sprint" | "Mixtape" => collection(state),
+            _ => signature(state),
         };
+        if let Some(family) = settings.theme_fonts.get(&settings.theme) {
+            look.font = family.clone().into();
+        }
+        if let Some(ink) = custom {
+            match settings.theme.as_str() {
+                "MaterialYou" if settings.variant == "Text" => look.foreground = ink,
+                "MaterialYou" | "Brutalism" | "Terminal" | "Neon" => {}
+                _ => {
+                    look.icon = ink;
+                    if settings.variant == "Text" {
+                        look.foreground = ink;
+                    }
+                    if look.dot {
+                        look.surface = color_alpha(ink, 1.);
+                    }
+                    if settings.theme == "Orbit" {
+                        look.border = Some((color_alpha(ink, 0.9), 2.));
+                    }
+                }
+            }
+        }
         if supports_corner_radius(&settings.theme) {
             if let Some(radius) = settings.corner_radii.get(&settings.theme) {
                 look.radius = f32::from((*radius).min(32));
             }
         }
         // Content is a persistent user preference, independent of the theme.
-        if settings.theme != CUSTOM && settings.variant != "Dot" {
+        if settings.variant != "Dot" {
             look.has_icon = matches!(settings.variant.as_str(), "MicIcon" | "IconText");
             look.has_text = matches!(settings.variant.as_str(), "IconText" | "Text")
                 || (settings.variant == "MicIcon" && settings.show_text);
+        }
+        if matches!(look.detail, Detail::Signal) && look.has_icon && !look.has_text && !warning {
+            look.detail = Detail::None;
+            look.border = Some((color_alpha(look.icon, 1.), 2.));
         }
         if warning {
             // Keep theme chrome and typography, but never hide or mislabel a failure.
@@ -198,89 +296,83 @@ impl Look {
     }
 }
 
-fn custom(state: &Snapshot, system: System) -> Look {
-    let settings = &state.settings;
-    let light = settings.background_style == "Light";
-    let has_icon = matches!(settings.variant.as_str(), "MicIcon" | "IconText");
-    let has_text = matches!(settings.variant.as_str(), "IconText" | "Text")
-        || (settings.variant == "MicIcon" && settings.show_text);
-    let dot = settings.variant == "Dot";
-    let icon = custom_icon_color(state, system);
-    let foreground = if light { 0x202631 } else { 0xf1f4f8 };
-    let surface = settings.background_opacity.min(100) as f32 / 100.;
-    let surface = if dot {
-        color_alpha(
-            mic_state_color(state.muted),
-            settings.content_opacity.clamp(20, 100) as f32 / 100.,
-        )
+/// Shared geometry and palette for the microphone, meter and media cards.
+pub(super) struct Signature {
+    pub surface: u32,
+    pub foreground: u32,
+    pub accent: u32,
+    pub live: u32,
+    pub muted: u32,
+    pub height: f32,
+    pub radius: f32,
+    pub pad: f32,
+    pub shadow: Shadow,
+    pub detail: Detail,
+}
+
+pub(super) fn signature_style(theme: &str) -> Signature {
+    if theme == "Opal" {
+        Signature {
+            surface: 0xfff9f0,
+            foreground: 0x27253e,
+            accent: 0x634bdc,
+            live: 0x008568,
+            muted: 0xd63f56,
+            height: 56.,
+            radius: 32.,
+            pad: 18.,
+            shadow: Shadow::Hard(color_alpha(0xdbcee8, 1.), 0., 5.),
+            detail: Detail::None,
+        }
     } else {
-        color_alpha(if light { 0xf7f9fc } else { 0x1b1c21 }, surface)
-    };
-    Look {
-        detail: Detail::None,
-        height: if dot { 24. } else { 48. },
-        radius: settings.border_radius.min(24) as f32,
-        pad_icon: 8.,
-        pad: 14.,
-        gap: 10.,
-        icon_size: 24.,
-        icon_path: icon_path(state, &settings.icon_pair),
-        icon,
-        icon_box: Some(IconBox {
-            size: 32.,
-            radius: None,
-            fill: color_alpha(icon, 0.14),
-            border: Some((color_alpha(icon, 0.22), 1.)),
-        }),
-        surface,
-        foreground,
-        border: settings.show_border.then(|| {
-            (
-                if light {
-                    color_alpha(0x0f172a, 0.12)
-                } else {
-                    color_alpha(0xffffff, 0.10)
-                },
-                1.,
-            )
-        }),
-        sheen: if dot {
-            0.
-        } else if light {
-            0.55
-        } else {
-            0.06
-        },
-        glow: if light { 0.10 } else { 0.16 },
-        shadow: Shadow::Soft,
-        gutter: 0.,
-        acrylic: false,
-        font: if settings.text_font.trim().is_empty() {
-            super::fonts::DEFAULT.into()
-        } else {
-            settings.text_font.clone().into()
-        },
-        weight: settings.text_font_weight.clamp(100, 900),
-        text_size: 14.,
-        label: user_label(settings, state.muted),
-        content_opacity: settings.content_opacity.clamp(20, 100) as f32 / 100.,
-        has_icon,
-        has_text,
-        dot,
+        Signature {
+            surface: 0x19191d,
+            foreground: 0xfffaf4,
+            accent: 0xff935a,
+            live: 0x71e6b1,
+            muted: 0xff796d,
+            height: 52.,
+            radius: 15.,
+            pad: 16.,
+            shadow: Shadow::Drop(color_alpha(0x100a26, 0.25), 8., 12.),
+            detail: Detail::Signal,
+        }
     }
 }
 
-/// Mirrors the Windows 11 volume/brightness flyout: the HWND itself is the
-/// surface (DWM acrylic, rounding and shadow); GPUI only paints a tint over it.
+fn signature(state: &Snapshot) -> Look {
+    let style = signature_style(&state.settings.theme);
+    let ink = if state.muted { style.muted } else { style.live };
+    let mut look = preset(state, style.surface, style.foreground, ink);
+    look.height = style.height;
+    look.radius = style.radius;
+    look.pad = style.pad;
+    look.pad_icon = style.pad;
+    look.icon_size = 21.;
+    look.shadow = style.shadow;
+    look.detail = style.detail;
+    if state.settings.theme == DEFAULT_THEME
+        && state.settings.variant == "Dot"
+        && state.settings.icon_pair != crate::MUTE_FAILURE_ICON_PAIR
+    {
+        look.dot = true;
+        look.has_icon = false;
+        look.has_text = false;
+        look.height = 24.;
+        look.surface = color_alpha(ink, 1.);
+        look.detail = Detail::None;
+    }
+    look
+}
+
+/// Use the same luminosity and tint as the Windows volume flyout.
 fn windows(state: &Snapshot, system: System) -> Look {
-    // DWM's transient acrylic is lighter than the shell flyout's. Pure black
-    // darkens it without graying out the wallpaper hue that shows through,
-    // which is what makes the shell flyout read as "deep".
-    let (tint, foreground) = if system.light {
-        (color_alpha(0xfcfcfc, 0.5), 0x1b1b1b)
+    let (surface, foreground) = if system.light {
+        (0xf9f9f9, 0x1b1b1b)
     } else {
-        (color_alpha(0x000000, 0.45), 0xffffff)
+        (0x2c2c2c, 0xffffff)
     };
+    let tint = color_alpha(surface, super::backdrop::glass_tint(system.light));
     Look {
         detail: Detail::None,
         height: 48.,
@@ -316,12 +408,19 @@ fn windows(state: &Snapshot, system: System) -> Look {
     }
 }
 
-/// Material 3 tonal palette seeded by the Windows accent (the wallpaper color
-/// when Windows picks it automatically), just like dynamic color on Android.
-fn material_you(state: &Snapshot, system: System) -> Look {
-    let (hue, saturation, _) = hsl(system.accent());
+/// Only derive the surrounding tones when the user picked the badge color.
+pub(super) fn material_palette(system: System, muted: bool, custom: Option<u32>) -> (u32, u32, u32, u32) {
+    let (hue, saturation, _) = hsl(custom.unwrap_or_else(|| system.accent()));
+    if let Some(color) = custom {
+        let (surface, foreground) = if system.light {
+            (from_hsl(hue, saturation.min(0.40), 0.95), from_hsl(hue, saturation.min(0.10), 0.12))
+        } else {
+            (from_hsl(hue, saturation.min(0.12), 0.13), from_hsl(hue, saturation.min(0.10), 0.90))
+        };
+        return (surface, foreground, color, on_accent(color));
+    }
     let tone = |s: f32, l: f32| from_hsl(hue, s.min(saturation.max(0.18)), l);
-    let (surface, foreground, container, on_container) = match (system.light, state.muted) {
+    match (system.light, muted) {
         (false, false) => (
             tone(0.12, 0.13),
             tone(0.10, 0.90),
@@ -336,7 +435,11 @@ fn material_you(state: &Snapshot, system: System) -> Look {
             tone(0.60, 0.18),
         ),
         (true, true) => (tone(0.40, 0.95), tone(0.10, 0.12), 0xf9dedc, 0x410e0b),
-    };
+    }
+}
+
+fn material_you(state: &Snapshot, system: System, custom: Option<u32>) -> Look {
+    let (surface, foreground, container, on_container) = material_palette(system, state.muted, custom);
     Look {
         detail: Detail::None,
         height: 56.,
@@ -442,8 +545,8 @@ fn cute_sticker(state: &Snapshot) -> Look {
 }
 
 /// Glowing tube sign: hot pink while muted, cyan on air.
-fn neon(state: &Snapshot) -> Look {
-    let tube = if state.muted { 0xff2e88 } else { 0x19f0ff };
+fn neon(state: &Snapshot, custom: Option<u32>) -> Look {
+    let tube = custom.unwrap_or(if state.muted { 0xff2e88 } else { 0x19f0ff });
     Look {
         detail: Detail::None,
         height: 46.,
@@ -477,8 +580,9 @@ fn neon(state: &Snapshot) -> Look {
 }
 
 /// Raw slab: flat signal color, thick black rule, hard offset shadow.
-fn brutalism(state: &Snapshot) -> Look {
-    let slab = if state.muted { 0xff5a5f } else { 0xc6ff3d };
+fn brutalism(state: &Snapshot, custom: Option<u32>) -> Look {
+    let slab = custom.unwrap_or(if state.muted { 0xff5a5f } else { 0xc6ff3d });
+    let ink = on_accent(slab);
     Look {
         detail: Detail::None,
         height: 50.,
@@ -492,11 +596,11 @@ fn brutalism(state: &Snapshot) -> Look {
         icon_box: Some(IconBox {
             size: 34.,
             radius: Some(0.),
-            fill: color_alpha(0x000000, 1.),
+            fill: color_alpha(ink, 1.),
             border: None,
         }),
         surface: color_alpha(slab, 1.),
-        foreground: 0x000000,
+        foreground: ink,
         border: Some((color_alpha(0x000000, 1.), 3.)),
         sheen: 0.,
         glow: 0.,
@@ -514,7 +618,7 @@ fn brutalism(state: &Snapshot) -> Look {
     }
 }
 
-/// Presets share content semantics, but never inherit Custom appearance controls.
+/// Common typography and spacing for preset themes.
 fn preset(state: &Snapshot, surface: u32, foreground: u32, signal: u32) -> Look {
     let mut look = cute(state);
     look.height = 48.;
@@ -537,8 +641,8 @@ fn preset(state: &Snapshot, surface: u32, foreground: u32, signal: u32) -> Look 
     look
 }
 
-fn terminal(state: &Snapshot) -> Look {
-    let signal = if state.muted { 0xffbd69 } else { 0x7cf7b4 };
+fn terminal(state: &Snapshot, custom: Option<u32>) -> Look {
+    let signal = custom.unwrap_or(if state.muted { 0xffbd69 } else { 0x7cf7b4 });
     let mut look = preset(state, 0x0d1914, signal, signal);
     look.detail = Detail::Terminal;
     look.height = 42.;
@@ -571,7 +675,7 @@ fn cassette(state: &Snapshot) -> Look {
     let signal = if state.muted { 0xa6463d } else { 0x2c726e };
     let mut look = preset(state, 0xe9dcc1, 0x39352e, signal);
     look.detail = Detail::Cassette;
-    look.height = 58.;
+    look.height = 52.;
     look.radius = 9.;
     look.pad_icon = 16.;
     look.pad = 24.;
@@ -579,23 +683,6 @@ fn cassette(state: &Snapshot) -> Look {
     look.icon_box = None;
     look.border = Some((color_alpha(0x75664e, 0.8), 1.));
     look.font = "Google Sans".into();
-    look
-}
-
-fn arcade(state: &Snapshot) -> Look {
-    let signal = if state.muted { 0xff7fa9 } else { 0x8fe8ff };
-    let mut look = preset(state, 0x30204d, 0xffefab, signal);
-    look.detail = Detail::Arcade;
-    look.height = 46.;
-    look.radius = 0.;
-    look.font = "Orbitron".into();
-    look.weight = 800;
-    look.text_size = 13.;
-    look.icon_path = icon_path(state, &state.settings.icon_pair);
-    look.pad_icon = 14.;
-    look.border = Some((color_alpha(0xb997ed, 1.), 2.));
-    look.shadow = Shadow::Hard(color_alpha(0x170e2c, 1.), 5., 5.);
-    look.gutter = 7.;
     look
 }
 
@@ -614,51 +701,6 @@ fn paper(state: &Snapshot) -> Look {
     look
 }
 
-fn frosted(state: &Snapshot) -> Look {
-    let signal = if state.muted { 0x9a476d } else { 0x245c8a };
-    let mut look = preset(state, 0xdcecf7, 0x253e58, signal);
-    look.detail = Detail::Frosted;
-    look.height = 56.;
-    look.radius = 18.;
-    look.surface = color_alpha(0xdcecf7, 0.94);
-    look.sheen = 0.8;
-    look.icon_box = Some(IconBox {
-        size: 34.,
-        radius: Some(10.),
-        fill: color_alpha(0xffffff, 0.6),
-        border: Some((color_alpha(0xffffff, 0.9), 1.)),
-    });
-    look.border = Some((color_alpha(0xffffff, 0.9), 1.));
-    look.font = "Google Sans".into();
-    look.weight = 500;
-    look.shadow = Shadow::Drop(color_alpha(0x4b779d, 0.28), 4., 10.);
-    look.gutter = 34.;
-    look
-}
-
-fn porcelain(state: &Snapshot) -> Look {
-    let signal = if state.muted { 0x9d3b43 } else { 0x315cad };
-    let mut look = preset(state, 0xf5f6f9, 0x283d69, signal);
-    look.detail = Detail::Porcelain;
-    look.height = 60.;
-    look.radius = 30.;
-    look.pad_icon = 10.;
-    look.pad = 26.;
-    look.gap = 14.;
-    look.icon_box = Some(IconBox {
-        size: 40.,
-        radius: Some(20.),
-        fill: color_alpha(0xe5eaf5, 1.),
-        border: Some((color_alpha(0x8ca1c9, 0.6), 1.)),
-    });
-    look.font = "Nunito".into();
-    look.weight = 800;
-    look.border = Some((color_alpha(0x8ca1c9, 0.7), 1.));
-    look.shadow = Shadow::Drop(color_alpha(0x253c65, 0.20), 4., 8.);
-    look.gutter = 28.;
-    look
-}
-
 fn radar(state: &Snapshot) -> Look {
     let signal = if state.muted { 0xefb775 } else { 0x98dba0 };
     let mut look = preset(state, 0x182d29, 0xdae9d9, signal);
@@ -674,33 +716,109 @@ fn radar(state: &Snapshot) -> Look {
     look
 }
 
+fn collection(state: &Snapshot) -> Look {
+    let signal = if state.muted { 0xff756f } else { 0x9fffd6 };
+    let mut look = preset(state, 0x1c1d23, 0xffffff, signal);
+    match state.settings.theme.as_str() {
+        "Silk" => {
+            look.height = 54.;
+            look.radius = 27.;
+            look.pad_icon = 6.;
+            look.surface = color_alpha(0x554d81, 0.79);
+            look.sheen = 0.24;
+            look.border = Some((color_alpha(0xffffff, 0.45), 1.));
+            look.icon = 0x192c36;
+            look.icon_box = Some(IconBox {
+                size: 42.,
+                radius: Some(21.),
+                fill: color_alpha(signal, 1.),
+                border: None,
+            });
+            look.detail = Detail::Silk(state.muted);
+        }
+        "Studio76" => {
+            look.height = 56.;
+            look.font = "Consolas".into();
+            look.foreground = signal;
+            look.sheen = 0.1;
+            look.border = Some((color_alpha(0x09090b, 1.), 1.));
+            look.shadow = Shadow::Hard(color_alpha(0x0e0e10, 1.), 0., 4.);
+        }
+        "Punch" => {
+            look.height = 52.;
+            look.radius = 26.;
+            look.surface = color_alpha(if state.muted { 0xff8569 } else { 0xc5fc63 }, 1.);
+            look.icon = 0x201823;
+            look.foreground = look.icon;
+            look.font = "Archivo Black".into();
+            look.weight = 400;
+            look.text_size = 18.;
+            look.border = Some((color_alpha(look.icon, 1.), 3.));
+            look.shadow = Shadow::Hard(color_alpha(look.icon, 1.), 3., 5.);
+        }
+        "Orbit" => {
+            look.height = 76.;
+            look.radius = 38.;
+            look.icon_size = 27.;
+            look.sheen = 0.13;
+            look.pad_icon = 12.;
+            look.pad = 26.;
+            look.border = Some((color_alpha(signal, 0.9), 2.));
+            look.icon_box = Some(IconBox {
+                size: 52.,
+                radius: Some(26.),
+                fill: color_alpha(0x363b49, 1.),
+                border: Some((color_alpha(0xffffff, 0.24), 1.)),
+            });
+        }
+        "EPaper" => {
+            look.radius = 6.;
+            look.icon = 0x1e2d2a;
+            look.foreground = look.icon;
+            look.font = "Consolas".into();
+            look.surface = color_alpha(0xdce3c8, 1.);
+            look.border = Some((color_alpha(0xf2f2da, 1.), 3.));
+            look.shadow = Shadow::Hard(color_alpha(0x969e8c, 1.), 0., 3.);
+        }
+        "Sprint" | "Mixtape" => {
+            let sprint = state.settings.theme == "Sprint";
+            look.surface.a = 0.;
+            look.shadow = Shadow::Soft;
+            look.radius = 0.;
+            look.height = 54.;
+            look.icon_size = 25.;
+            look.gap = 10.;
+            look.pad = if sprint { 38. } else { 12. };
+            look.icon = if state.muted { 0xff837d } else if sprint { 0xc4ff49 } else { 0x9bf3c9 };
+            look.detail = if sprint { Detail::Sprint } else { Detail::Mixtape };
+            look.font = if sprint { "Anton" } else { "Caveat" }.into();
+            look.text_size = if sprint { 30. } else { 34. };
+            look.weight = if sprint { 400 } else { 700 };
+            // Shorten only the stock captions. The user's wording stays intact.
+            if state.muted && look.label.as_ref() == crate::default_overlay_muted_label() {
+                look.label = if sprint { "MUTED" } else { "Muted" }.into();
+            } else if !state.muted && look.label.as_ref() == crate::default_overlay_unmuted_label() {
+                look.label = if sprint { "LIVE" } else { "On air" }.into();
+            }
+        }
+        "Airline" => {
+            look.surface = color_alpha(0x090c19, 0.);
+            look.icon_size = 28.;
+            look.font = "Georgia".into();
+            look.text_size = 23.;
+            look.weight = 400;
+            look.shadow = Shadow::Soft;
+        }
+        _ => unreachable!(),
+    }
+    look
+}
+
 fn icon_path(state: &Snapshot, pair: &str) -> SharedString {
     if state.settings.icon_pair == crate::MUTE_FAILURE_ICON_PAIR {
         return "warning".into();
     }
     format!("{pair}/{}", if state.muted { "muted" } else { "live" }).into()
-}
-
-fn custom_icon_color(state: &Snapshot, system: System) -> u32 {
-    if state.settings.icon_pair == crate::MUTE_FAILURE_ICON_PAIR {
-        return 0xffb454;
-    }
-    match state.settings.icon_style.as_str() {
-        "Monochrome" => {
-            if state.settings.background_style == "Light" {
-                0x202631
-            } else {
-                0xf1f4f8
-            }
-        }
-        "SystemColor" => system.accent(),
-        _ => mic_state_color(state.muted),
-    }
-}
-
-fn mic_state_color(muted: bool) -> u32 {
-    // Match the settings UI's --danger / --success palette.
-    if muted { 0xef4444 } else { 0x10b981 }
 }
 
 fn user_label(settings: &OverlayConfig, muted: bool) -> SharedString {
@@ -717,7 +835,7 @@ pub(super) fn color_alpha(color: u32, alpha: f32) -> Rgba {
     rgba((color << 8) | (alpha.clamp(0., 1.) * 255.).round() as u32)
 }
 
-fn hsl(color: u32) -> (f32, f32, f32) {
+pub(super) fn hsl(color: u32) -> (f32, f32, f32) {
     let r = ((color >> 16) & 0xff) as f32 / 255.;
     let g = ((color >> 8) & 0xff) as f32 / 255.;
     let b = (color & 0xff) as f32 / 255.;
@@ -739,7 +857,7 @@ fn hsl(color: u32) -> (f32, f32, f32) {
     (h, s, l)
 }
 
-fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
+pub(super) fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
     let c = (1. - (2. * l - 1.).abs()) * s;
     let x = c * (1. - ((h / 60.).rem_euclid(2.) - 1.).abs());
     let m = l - c / 2.;
@@ -753,4 +871,78 @@ fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
     };
     let channel = |v: f32| ((v + m).clamp(0., 1.) * 255.).round() as u32;
     channel(r) << 16 | channel(g) << 8 | channel(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{System, THEMES, color_seeds, custom_ink, material_palette};
+
+    #[test]
+    fn overlay_font_applies_to_every_text_theme() {
+        let system = System { accent: (1, 2, 3), light: false };
+        for &(id, _) in THEMES {
+            let mut state = super::Snapshot {
+                settings: crate::OverlayConfig {
+                    theme: id.into(),
+                    variant: "IconText".into(),
+                    ..Default::default()
+                },
+                muted: true,
+                visible: true,
+                positioning: false,
+            };
+            state.settings.theme_fonts.insert(id.into(), "Georgia".into());
+            assert_eq!(super::Look::resolve(&state, system).font.as_ref(), "Georgia", "{id}");
+        }
+    }
+
+    #[test]
+    fn floating_themes_keep_custom_captions_and_have_no_card() {
+        let system = System { accent: (1, 2, 3), light: false };
+        for (id, font, live, muted) in [
+            ("Sprint", "Anton", "LIVE", "MUTED"),
+            ("Mixtape", "Caveat", "On air", "Muted"),
+        ] {
+            let mut state = super::Snapshot {
+                settings: crate::OverlayConfig {
+                    theme: id.to_string(),
+                    variant: "IconText".to_string(),
+                    ..Default::default()
+                },
+                muted: false,
+                visible: true,
+                positioning: false,
+            };
+            for (off, label) in [(false, live), (true, muted)] {
+                state.muted = off;
+                let look = super::Look::resolve(&state, system);
+                assert_eq!(look.surface.a, 0.);
+                assert!(look.border.is_none() && look.has_icon && look.has_text);
+                assert_eq!(look.font.as_ref(), font);
+                assert_eq!(look.label.as_ref(), label);
+            }
+            state.settings.muted_label = "Custom".into();
+            assert_eq!(super::Look::resolve(&state, system).label.as_ref(), "Custom");
+        }
+    }
+
+    #[test]
+    fn picker_rgb_is_preserved_in_both_states() {
+        for light in [false, true] {
+            let system = System { accent: (245, 120, 15), light };
+            for color in [0xff0000, 0x0000ff, 0x000000, 0xffffff, 0x595959] {
+                for &(id, _) in THEMES {
+                    let expected = color_seeds(id, false, system).map(|_| color);
+                    assert_eq!(custom_ink(id, system, Some(color)), expected, "{id}");
+                }
+                for muted in [false, true] {
+                    let (_, _, badge, glyph) = material_palette(system, muted, Some(color));
+                    assert_eq!(badge, color);
+                    assert_ne!(glyph, badge);
+                    let defaults = color_seeds("MaterialYou", false, system).unwrap();
+                    assert_eq!(defaults[muted as usize], material_palette(system, muted, None).2);
+                }
+            }
+        }
+    }
 }

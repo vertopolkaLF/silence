@@ -87,6 +87,122 @@ function Invoke-Checked {
     }
 }
 
+function Assert-NoForbiddenImports {
+    param([string]$ExePath)
+
+    $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+    if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) {
+        throw "Invalid PE executable (missing MZ signature): $ExePath"
+    }
+
+    $peOffset = [long][BitConverter]::ToUInt32($bytes, 0x3C)
+    if ($peOffset + 24 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, [int]$peOffset) -ne 0x00004550) {
+        throw "Invalid PE executable (missing PE signature): $ExePath"
+    }
+
+    $coff = $peOffset + 4
+    $numSections = [int][BitConverter]::ToUInt16($bytes, [int]($coff + 2))
+    $sizeOfOpt = [long][BitConverter]::ToUInt16($bytes, [int]($coff + 16))
+    $opt = $coff + 20
+    $optEnd = $opt + $sizeOfOpt
+    if ($optEnd -gt $bytes.Length -or $sizeOfOpt -lt 2) {
+        throw "Invalid PE executable (truncated optional header): $ExePath"
+    }
+
+    $magic = [BitConverter]::ToUInt16($bytes, [int]$opt)
+    if ($magic -eq 0x10B) {
+        $numRvaOffset = $opt + 92
+        $importDirOffset = $opt + 104
+    }
+    elseif ($magic -eq 0x20B) {
+        $numRvaOffset = $opt + 108
+        $importDirOffset = $opt + 120
+    }
+    else {
+        throw ("Unsupported PE optional header magic 0x{0:X}: {1}" -f $magic, $ExePath)
+    }
+
+    if ($importDirOffset + 8 -gt $optEnd) {
+        throw "Invalid PE executable (import directory outside optional header): $ExePath"
+    }
+
+    $numRva = [BitConverter]::ToUInt32($bytes, [int]$numRvaOffset)
+    if ($numRva -lt 2) {
+        throw "PE executable has no import directory: $ExePath"
+    }
+
+    $importRva = [long][BitConverter]::ToUInt32($bytes, [int]$importDirOffset)
+    if ($importRva -eq 0) {
+        throw "PE executable has empty import directory: $ExePath"
+    }
+
+    $sections = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $sec = $optEnd + ([long]$i * 40)
+        if ($sec + 40 -gt $bytes.Length) {
+            throw "Invalid PE executable (truncated section table): $ExePath"
+        }
+        $sections.Add([pscustomobject]@{
+            VirtualSize = [long][BitConverter]::ToUInt32($bytes, [int]($sec + 8))
+            VirtualAddress = [long][BitConverter]::ToUInt32($bytes, [int]($sec + 12))
+            RawSize = [long][BitConverter]::ToUInt32($bytes, [int]($sec + 16))
+            RawPtr = [long][BitConverter]::ToUInt32($bytes, [int]($sec + 20))
+        })
+    }
+
+    $resolveRva = {
+        param([long]$Rva)
+        foreach ($section in $sections) {
+            $span = [Math]::Max($section.VirtualSize, $section.RawSize)
+            $delta = $Rva - $section.VirtualAddress
+            if ($delta -ge 0 -and $delta -lt $span -and $delta -lt $section.RawSize) {
+                $offset = $section.RawPtr + $delta
+                if ($offset -ge 0 -and $offset -lt $bytes.Length) {
+                    return $offset
+                }
+            }
+        }
+        return -1L
+    }
+
+    $desc = & $resolveRva $importRva
+    if ($desc -lt 0) {
+        throw "Could not map PE import directory RVA for: $ExePath"
+    }
+
+    $imports = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    while ($desc + 20 -le $bytes.Length) {
+        $origFirstThunk = [BitConverter]::ToUInt32($bytes, [int]$desc)
+        $timeDateStamp = [BitConverter]::ToUInt32($bytes, [int]($desc + 4))
+        $forwarderChain = [BitConverter]::ToUInt32($bytes, [int]($desc + 8))
+        $nameRva = [long][BitConverter]::ToUInt32($bytes, [int]($desc + 12))
+        $firstThunk = [BitConverter]::ToUInt32($bytes, [int]($desc + 16))
+        if ($origFirstThunk -eq 0 -and $timeDateStamp -eq 0 -and $forwarderChain -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) {
+            break
+        }
+        if ($nameRva -ne 0) {
+            $nameOff = & $resolveRva $nameRva
+            if ($nameOff -lt 0) {
+                throw "Could not map PE imported DLL name RVA for: $ExePath"
+            }
+            $end = [Array]::IndexOf($bytes, [byte]0, [int]$nameOff)
+            if ($end -lt 0) {
+                throw "Unterminated PE imported DLL name in: $ExePath"
+            }
+            $dllName = [System.Text.Encoding]::ASCII.GetString($bytes, [int]$nameOff, $end - [int]$nameOff)
+            [void]$imports.Add($dllName)
+        }
+        $desc += 20
+    }
+
+    if (-not $imports.Contains("kernel32.dll")) {
+        throw "PE import check sanity failure (kernel32.dll not found): $ExePath"
+    }
+    if ($imports.Contains("vertdll.dll")) {
+        throw "Forbidden import vertdll.dll detected in $ExePath (see rust-lang/rust#165915)."
+    }
+}
+
 function Copy-PortableApp {
     param(
         [string]$SourceExe,
@@ -109,6 +225,11 @@ function Copy-PortableApp {
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cargoTomlPath = Join-Path $repoRoot "Cargo.toml"
 $package = Get-CargoPackageMetadata -CargoTomlPath $cargoTomlPath
+$coreVersionMatch = [regex]::Match($package.Version, '^(?<core>\d+\.\d+\.\d+)')
+if (-not $coreVersionMatch.Success) {
+    throw "Could not extract numeric X.Y.Z version from package version '$($package.Version)'"
+}
+$viVersion = "$($coreVersionMatch.Groups['core'].Value).0"
 $versionRoot = Join-Path $repoRoot ("dist\" + $package.Version)
 $stagingRoot = Join-Path $versionRoot "_staging"
 $safeName = ($package.Name.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
@@ -164,6 +285,7 @@ try {
             if (-not (Test-Path $builtExe)) {
                 throw "Expected built executable was not found: $builtExe"
             }
+            Assert-NoForbiddenImports -ExePath $builtExe
 
             Copy-PortableApp -SourceExe $builtExe -PortableDir $portableDir -ZipPath $zipPath
 
@@ -171,6 +293,7 @@ try {
             Invoke-Checked -FilePath $makensis -Arguments @(
                 "/V2",
                 "/DVERSION=$($package.Version)",
+                "/DVI_VERSION=$viVersion",
                 "/DARCH=$arch",
                 "/DSOURCE_EXE=$builtExe",
                 "/DOUT_FILE=$finalInstallerPath",

@@ -1,7 +1,34 @@
+/// Balance each successful COM initialization, including S_FALSE.
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn join_mta() -> Result<Self> {
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return Ok(Self(false));
+        }
+        result.ok().context("initialize COM apartment")?;
+        Ok(Self(true))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 fn cleanup() {
+    release_all_hold_hotkeys();
+    let _ = restore_all_premute_capture_volumes();
+    let hwnd = STATE.lock().unwrap().hwnd;
+    bt_media::shutdown(hwnd);
     shutdown_audio_notification_registration();
     native_overlay::destroy();
     remove_tray_icon();
+    remove_volume_tray_icon();
     let (hook, mouse_hook) = {
         let state = STATE.lock().unwrap();
         (state.hook, state.mouse_hook)
@@ -27,6 +54,17 @@ fn is_modifier(vk: u32) -> bool {
 }
 
 fn update_modifier_state(modifiers: &mut ModifierState, vk: u32, pressed: bool) {
+    let pressed = pressed || match vk {
+        0xA0 => key_down(0xA1), // Left Shift, Right Shift
+        0xA1 => key_down(0xA0),
+        0xA2 => key_down(0xA3), // Left Ctrl, Right Ctrl
+        0xA3 => key_down(0xA2),
+        0xA4 => key_down(0xA5), // Left Alt, Right Alt
+        0xA5 => key_down(0xA4),
+        VK_LWIN => key_down(VK_RWIN),
+        VK_RWIN => key_down(VK_LWIN),
+        _ => false,
+    };
     match modifier_kind(vk) {
         Some(ModifierKind::Ctrl) => modifiers.ctrl = pressed,
         Some(ModifierKind::Alt) => modifiers.alt = pressed,

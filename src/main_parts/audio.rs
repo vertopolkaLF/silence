@@ -1,7 +1,6 @@
 fn current_mute_state() -> Result<bool> {
-    let volume = capture_volume(None)?;
-    let muted = unsafe { volume.GetMute()? };
-    Ok(muted.as_bool())
+    let (volume, id) = capture_volume_with_id(None)?;
+    effective_capture_mute(&volume, &id)
 }
 
 fn current_mic_in_use() -> Result<bool> {
@@ -20,7 +19,6 @@ fn active_capture_session_process_ids() -> Result<Vec<u32>> {
             .context("count capture endpoints for use state")?;
 
         let mut pids = Vec::new();
-        let mut seen = HashSet::new();
         for index in 0..count {
             let device = collection
                 .Item(index)
@@ -28,9 +26,28 @@ fn active_capture_session_process_ids() -> Result<Vec<u32>> {
             pids.extend(capture_device_active_session_process_ids(&device)?);
         }
 
-        pids.retain(|pid| *pid != 0 && seen.insert(*pid));
+        retain_external_capture_sessions(&mut pids);
         Ok(pids)
     }
+}
+
+fn retain_external_capture_sessions(pids: &mut Vec<u32>) {
+    // The speech detector's own WASAPI stream must not light up the tray or overlay.
+    let own_pid = std::process::id();
+    let mut seen = HashSet::new();
+    pids.retain(|pid| *pid != 0 && *pid != own_pid && seen.insert(*pid));
+}
+
+#[test]
+fn capture_sessions_exclude_the_detector_and_keep_other_apps() {
+    let own = std::process::id();
+    let other = if own == 1 { 2 } else { 1 };
+    let mut pids = vec![0, own];
+    retain_external_capture_sessions(&mut pids);
+    assert!(pids.is_empty());
+    pids.extend([own, other, own, other]);
+    retain_external_capture_sessions(&mut pids);
+    assert_eq!(pids, [other]);
 }
 
 unsafe fn capture_device_active_session_process_ids(device: &IMMDevice) -> Result<Vec<u32>> {
@@ -71,6 +88,17 @@ fn mic_using_apps() -> Result<Vec<MicUsingApp>> {
     mic_using_apps_filtered(&[])
 }
 
+fn is_own_executable_name(exe_name: &str) -> bool {
+    static OWN_EXE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let own = OWN_EXE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    });
+    own.as_deref()
+        .is_some_and(|name| exe_name.eq_ignore_ascii_case(name))
+}
+
 fn mic_using_apps_filtered(ignored_apps: &[String]) -> Result<Vec<MicUsingApp>> {
     let mut apps = active_capture_session_process_ids()?
         .into_iter()
@@ -80,7 +108,8 @@ fn mic_using_apps_filtered(ignored_apps: &[String]) -> Result<Vec<MicUsingApp>> 
                 .exe_name
                 .clone()
                 .unwrap_or_else(|| unknown_process_name(pid));
-            if is_process_image_ignored(&exe_name, ignored_apps) {
+            if is_own_executable_name(&exe_name) || is_process_image_ignored(&exe_name, ignored_apps)
+            {
                 return None;
             }
             Some(MicUsingApp {
@@ -101,25 +130,7 @@ fn mic_using_apps_filtered(ignored_apps: &[String]) -> Result<Vec<MicUsingApp>> 
 }
 
 pub fn current_mic_using_apps() -> Vec<MicUsingApp> {
-    active_capture_session_process_ids()
-        .map(|pids| {
-            pids.into_iter()
-                .map(|pid| {
-                    let process_image = process_image(pid);
-                    let exe_name = process_image
-                        .exe_name
-                        .clone()
-                        .unwrap_or_else(|| unknown_process_name(pid));
-                    MicUsingApp {
-                        pid,
-                        name: process_display_name(pid, process_image.image_path.as_deref(), &exe_name),
-                        exe_name,
-                        image_path: process_image.image_path,
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    mic_using_apps().unwrap_or_default()
 }
 
 fn is_process_image_ignored(exe_name: &str, ignored_apps: &[String]) -> bool {
@@ -248,9 +259,8 @@ fn unknown_process_name(pid: u32) -> String {
 }
 
 pub fn mic_mute_state(device_id: Option<&str>) -> Result<bool> {
-    let volume = capture_volume(device_id)?;
-    let muted = unsafe { volume.GetMute()? };
-    Ok(muted.as_bool())
+    let (volume, id) = capture_volume_with_id(device_id)?;
+    effective_capture_mute(&volume, &id)
 }
 
 /// Mute state of the microphone the tray icon and overlay report.
@@ -287,119 +297,509 @@ pub(crate) fn indicator_device_id(setting: &str, hotkeys: &[HotkeyBinding]) -> O
     }
 }
 
-fn target_mute_state(device_id: Option<&str>) -> Result<bool> {
-    if is_all_microphones_target(device_id) {
-        return current_mute_state();
+const MUTE_VERIFY_POLL_MS: u64 = 50;
+const MUTE_VERIFY_TIMEOUT_MS: u64 = 1_000;
+const MUTE_REVERSAL_SETTLE_MS: u64 = 200;
+
+fn bump_endpoint_mute_generation(device_id: &str) -> u64 {
+    let generation = NEXT_ENDPOINT_MUTE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    ENDPOINT_MUTE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(device_id.to_string(), generation);
+    generation
+}
+
+fn endpoint_mute_generation(device_id: &str) -> u64 {
+    ENDPOINT_MUTE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(device_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn resolve_effective_mute(actual: bool, pending: Option<bool>) -> (bool, bool) {
+    match pending {
+        Some(expected) if actual == expected => (actual, true),
+        Some(expected) => (expected, false),
+        None => (actual, false),
     }
-    mic_mute_state(device_id.filter(|id| !id.is_empty()))
+}
+
+fn record_pending_endpoint_mute(
+    device_id: &str,
+    muted: bool,
+    generation: u64,
+    deadline: Instant,
+) {
+    PENDING_ENDPOINT_MUTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            device_id.to_string(),
+            PendingEndpointMute {
+                muted,
+                generation,
+                deadline,
+            },
+        );
+}
+
+fn clear_pending_endpoint_mute(device_id: &str, expected_generation: Option<u64>) {
+    let mut pending = PENDING_ENDPOINT_MUTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let should_remove = match (pending.get(device_id), expected_generation) {
+        (Some(entry), Some(expected)) => entry.generation == expected,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if should_remove {
+        pending.remove(device_id);
+    }
+}
+
+fn pending_endpoint_mute_entry(device_id: &str, now: Instant) -> Option<PendingEndpointMute> {
+    let current_generation = endpoint_mute_generation(device_id);
+    let mut pending = PENDING_ENDPOINT_MUTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = *pending.get(device_id)?;
+    if entry.generation != current_generation || now >= entry.deadline {
+        pending.remove(device_id);
+        return None;
+    }
+    Some(entry)
+}
+
+fn pending_endpoint_mute(device_id: &str, now: Instant) -> Option<bool> {
+    pending_endpoint_mute_entry(device_id, now).map(|entry| entry.muted)
+}
+
+fn effective_capture_mute(volume: &IAudioEndpointVolume, device_id: &str) -> Result<bool> {
+    let actual = unsafe { volume.GetMute()? }.as_bool();
+    let pending = pending_endpoint_mute_entry(device_id, Instant::now());
+    let (effective, settled) = resolve_effective_mute(actual, pending.map(|entry| entry.muted));
+    if settled && let Some(entry) = pending {
+        clear_pending_endpoint_mute(device_id, Some(entry.generation));
+    }
+    Ok(effective)
+}
+
+fn capture_endpoint_has_pending_mute(device_id: Option<&str>) -> bool {
+    let resolved_id = match device_id.filter(|id| !id.is_empty()) {
+        Some(id) => Some(id.to_string()),
+        None => capture_volume_with_id(None).ok().map(|(_, id)| id),
+    };
+    resolved_id.is_some_and(|id| pending_endpoint_mute(&id, Instant::now()).is_some())
+}
+
+struct PendingMuteTarget {
+    device_id: String,
+    muted: bool,
+    generation: u64,
+    last_seen: Option<bool>,
+    confirm_not_before: Option<Instant>,
+}
+
+enum MuteWriteOutcome {
+    Confirmed,
+    Pending(PendingMuteTarget),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MuteChangeResult {
+    muted: bool,
+    pending: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MuteVerifyKind {
+    SyncOnly,
+    Standard { notify_failure: bool },
+    SpeechAutoMute {
+        notify_failure: bool,
+        play_sound: bool,
+        previous_retry: Option<MuteRetry>,
+    },
+    HoldRelease { previous: bool },
+    HoldRetry,
+    InactivityAutoMute {
+        activity: Option<InputActivity>,
+        play_sound: bool,
+    },
+}
+
+struct PendingMuteVerification {
+    targets: Vec<PendingMuteTarget>,
+    expected_muted: bool,
+    succeeded_so_far: usize,
+    kind: MuteVerifyKind,
+    deadline: Instant,
+    failed: Vec<(String, u64, anyhow::Error)>,
+}
+
+impl PendingMuteVerification {
+    fn new(
+        targets: Vec<PendingMuteTarget>,
+        expected_muted: bool,
+        succeeded_so_far: usize,
+        kind: MuteVerifyKind,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            targets,
+            expected_muted,
+            succeeded_so_far,
+            kind,
+            deadline,
+            failed: Vec::new(),
+        }
+    }
+}
+
+fn format_mute_mismatch_error(last_seen: Option<bool>) -> anyhow::Error {
+    anyhow::anyhow!(
+        "microphone did not accept the requested mute state (still reports {})",
+        last_seen
+            .map(|m| if m { "muted" } else { "live" })
+            .unwrap_or("unknown")
+    )
+}
+
+fn verify_mute_readback(
+    muted: bool,
+    read_same: impl FnOnce() -> Result<bool>,
+    read_fresh: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if read_same()? == muted {
+        return Ok(true);
+    }
+    Ok(read_fresh()? == muted)
 }
 
 fn set_mute_to_inverse(device_id: Option<&str>) -> Result<bool> {
-    change_capture_mute(device_id, None)
+    change_capture_mute(device_id, None, true)
 }
 
 fn set_mute(device_id: Option<&str>, muted: bool) -> Result<bool> {
-    change_capture_mute(device_id, Some(muted))
+    change_capture_mute(device_id, Some(muted), true)
 }
 
-fn change_capture_mute(device_id: Option<&str>, requested: Option<bool>) -> Result<bool> {
+fn change_capture_mute(
+    device_id: Option<&str>,
+    requested: Option<bool>,
+    notify_failure: bool,
+) -> Result<bool> {
+    change_capture_mute_with_kind(
+        device_id,
+        requested,
+        MuteVerifyKind::Standard { notify_failure },
+    )
+    .map(|outcome| outcome.muted)
+}
+
+fn change_capture_mute_with_kind(
+    device_id: Option<&str>,
+    requested: Option<bool>,
+    kind: MuteVerifyKind,
+) -> Result<MuteChangeResult> {
+    let notify_failure = match kind {
+        MuteVerifyKind::Standard { notify_failure }
+        | MuteVerifyKind::SpeechAutoMute { notify_failure, .. } => notify_failure,
+        MuteVerifyKind::SyncOnly
+        | MuteVerifyKind::HoldRelease { .. }
+        | MuteVerifyKind::HoldRetry
+        | MuteVerifyKind::InactivityAutoMute { .. } => true,
+    };
     let mut attempted = requested;
-    let result = (|| -> Result<bool> {
+    let result = (|| -> Result<(bool, Option<PendingMuteVerification>)> {
         if is_all_microphones_target(device_id) {
             let next = match requested {
                 Some(muted) => muted,
                 None => !current_mute_state()?,
             };
             attempted = Some(next);
-            set_all_capture_devices_mute(next)?;
-            return Ok(next);
+            let pending = apply_all_capture_mutes(next, kind)?;
+            return Ok((next, pending));
         }
         let (volume, id) = capture_volume_with_id(device_id.filter(|id| !id.is_empty()))?;
         let next = match requested {
             Some(muted) => muted,
-            None => unsafe { !volume.GetMute()?.as_bool() },
+            None => !effective_capture_mute(&volume, &id)?,
         };
         attempted = Some(next);
-        apply_capture_mute(&volume, &id, next)?;
-        Ok(next)
+        let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
+        let outcome = apply_capture_mute(&volume, &id, next, deadline)?;
+        clear_capture_mute_tracking(&id);
+        let pending = match outcome {
+            MuteWriteOutcome::Confirmed => None,
+            MuteWriteOutcome::Pending(target) => Some(PendingMuteVerification::new(
+                vec![target],
+                next,
+                0,
+                kind,
+                deadline,
+            )),
+        };
+        Ok((next, pending))
     })();
-    match &result {
-        Ok(_) => {
+    match result {
+        Ok((muted, pending)) => {
+            let is_pending = pending.is_some();
+            // A quick mute/unmute pair can fall entirely between tray refreshes.
+            // Keep `voice_live_since_ms` intact until a deferred SpeechAutoMute confirms
+            // so verification failure preserves retry backoff.
+            if muted
+                && voice_capture_mode() != VoiceCaptureMode::Off
+                && (!is_pending || !matches!(kind, MuteVerifyKind::SpeechAutoMute { .. }))
+                && (device_id.is_none_or(str::is_empty)
+                    || is_all_microphones_target(device_id)
+                    || current_mute_state().unwrap_or(false))
+            {
+                STATE.lock().unwrap().voice_live_since_ms = None;
+            }
             // A successful later action must also cancel warning messages still in the queue.
+            // Bump before queueing deferred checks so fast worker errors aren't suppressed.
             MUTE_OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             clear_mute_failure_notice();
+            if let Some(job) = pending {
+                queue_mute_verification(job);
+            }
+            Ok(MuteChangeResult {
+                muted,
+                pending: is_pending,
+            })
         }
-        Err(err) => report_mute_failure(attempted, err),
+        Err(err) => {
+            // A batch can succeed on the indicator's microphone before another fails.
+            set_global_mute_state(indicator_mute_state().ok(), false);
+            if notify_failure {
+                report_mute_failure(attempted, &err);
+            }
+            Err(err)
+        }
     }
-    result
 }
 
-fn set_capture_endpoint_mute(volume: &IAudioEndpointVolume, muted: bool) -> Result<()> {
+fn apply_all_capture_mutes(
+    muted: bool,
+    kind: MuteVerifyKind,
+) -> Result<Option<PendingMuteVerification>> {
+    let volumes = active_capture_device_volumes()?.collect::<Vec<_>>();
+    anyhow::ensure!(!volumes.is_empty(), "no active microphones");
+    let mut written = Vec::with_capacity(volumes.len());
+    let mut first_error = None;
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for entry in volumes {
+        let result = entry.and_then(|(id, volume)| {
+            let (generation, was_pending_opposite) = write_capture_mute(&volume, &id, muted)
+                .with_context(|| format!("change mute on capture endpoint {id}"))?;
+            Ok((id, volume, generation, was_pending_opposite))
+        });
+        match result {
+            Ok(item) => written.push(item),
+            Err(err) => {
+                failed += 1;
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(MUTE_VERIFY_TIMEOUT_MS);
+    let mut pending = Vec::new();
+    for (id, volume, generation, was_pending_opposite) in written {
+        match finish_capture_mute_verification(
+            &volume,
+            &id,
+            muted,
+            generation,
+            was_pending_opposite,
+            deadline,
+        )
+        .with_context(|| format!("change mute on capture endpoint {id}"))
+        {
+            Ok(MuteWriteOutcome::Confirmed) => {
+                clear_capture_mute_tracking(&id);
+                succeeded += 1;
+            }
+            Ok(MuteWriteOutcome::Pending(target)) => {
+                clear_capture_mute_tracking(&id);
+                pending.push(target);
+            }
+            Err(err) => {
+                failed += 1;
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        if !pending.is_empty() {
+            queue_mute_verification(PendingMuteVerification::new(
+                pending,
+                muted,
+                succeeded,
+                MuteVerifyKind::SyncOnly,
+                deadline,
+            ));
+        }
+        return if succeeded > 0 {
+            Err(err.context(PartialCaptureMute { succeeded, failed }))
+        } else {
+            Err(err)
+        };
+    }
+    Ok((!pending.is_empty())
+        .then(|| PendingMuteVerification::new(pending, muted, succeeded, kind, deadline)))
+}
+
+fn clear_capture_mute_tracking(id: &str) {
+    let mut state = STATE.lock().unwrap();
+    // A later explicit action supersedes every nested hold for this endpoint.
+    forget_held_endpoint(&mut state.active_hold_hotkeys, id);
+    state.pending_hold_remutes.remove(id);
+    if state.auto_muted_endpoint.as_deref() == Some(id) {
+        state.auto_muted_endpoint = None;
+    }
+}
+
+fn write_capture_mute(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+) -> Result<(u64, bool)> {
+    if !muted {
+        restore_premute_capture_volume(device_id, volume).context("restore microphone gain")?;
+    }
+    let was_pending_opposite = pending_endpoint_mute(device_id, Instant::now()) == Some(!muted);
+    clear_pending_endpoint_mute(device_id, None);
+    let generation = bump_endpoint_mute_generation(device_id);
     unsafe {
         volume.SetMute(muted, null()).context("set microphone mute")?;
-        anyhow::ensure!(
-            volume.GetMute().context("verify microphone mute")?.as_bool() == muted,
-            "microphone did not accept the requested mute state"
-        );
+    }
+    Ok((generation, was_pending_opposite))
+}
+
+fn verify_capture_mute_now(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+    generation: u64,
+    was_pending_opposite: bool,
+    deadline: Instant,
+) -> Result<MuteWriteOutcome> {
+    // Some endpoints (notably Bluetooth hands-free, e.g. AirPods) cache the mute
+    // state on the existing IAudioEndpointVolume activation and refresh it
+    // asynchronously. Checking a freshly activated endpoint confirms those
+    // immediately without sleeping; genuinely delayed endpoints fall back to the
+    // background audio worker.
+    if was_pending_opposite {
+        record_pending_endpoint_mute(device_id, muted, generation, deadline);
+        return Ok(MuteWriteOutcome::Pending(PendingMuteTarget {
+            device_id: device_id.to_string(),
+            muted,
+            generation,
+            last_seen: None,
+            confirm_not_before: Some(
+                Instant::now() + Duration::from_millis(MUTE_REVERSAL_SETTLE_MS),
+            ),
+        }));
+    }
+    let confirmed = verify_mute_readback(
+        muted,
+        || unsafe { Ok(volume.GetMute().context("verify microphone mute")?.as_bool()) },
+        || {
+            let fresh = capture_volume(Some(device_id))?;
+            unsafe { Ok(fresh.GetMute().context("verify microphone mute")?.as_bool()) }
+        },
+    )?;
+    if confirmed {
+        Ok(MuteWriteOutcome::Confirmed)
+    } else {
+        record_pending_endpoint_mute(device_id, muted, generation, deadline);
+        Ok(MuteWriteOutcome::Pending(PendingMuteTarget {
+            device_id: device_id.to_string(),
+            muted,
+            generation,
+            last_seen: Some(!muted),
+            confirm_not_before: None,
+        }))
+    }
+}
+
+fn finish_capture_mute_verification(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+    generation: u64,
+    was_pending_opposite: bool,
+    deadline: Instant,
+) -> Result<MuteWriteOutcome> {
+    let outcome = verify_capture_mute_now(
+        volume,
+        device_id,
+        muted,
+        generation,
+        was_pending_opposite,
+        deadline,
+    )?;
+    if matches!(outcome, MuteWriteOutcome::Confirmed)
+        && muted
+        && capture_volume_zero_mute_enabled()
+        && let Err(err) = zero_capture_mute_volume(device_id, volume)
+    {
+        eprintln!("failed to update microphone gain: {err:#}");
+    }
+    Ok(outcome)
+}
+
+fn apply_capture_mute(
+    volume: &IAudioEndpointVolume,
+    device_id: &str,
+    muted: bool,
+    deadline: Instant,
+) -> Result<MuteWriteOutcome> {
+    let (generation, was_pending_opposite) = write_capture_mute(volume, device_id, muted)?;
+    finish_capture_mute_verification(
+        volume,
+        device_id,
+        muted,
+        generation,
+        was_pending_opposite,
+        deadline,
+    )
+}
+
+fn enforce_capture_mute_volumes() -> Result<()> {
+    let now = Instant::now();
+    for (id, volume) in active_capture_device_volumes()?.flatten() {
+        if pending_endpoint_mute(&id, now).is_some() {
+            continue;
+        }
+        let result = enforce_capture_mute_volume(&id, &volume).and_then(|muted| {
+            if muted {
+                Ok(())
+            } else {
+                restore_premute_capture_volume(&id, &volume)
+            }
+        });
+        if let Err(err) = result {
+            eprintln!("failed to enforce capture mute volume: {err:#}");
+        }
     }
     Ok(())
 }
 
-fn apply_capture_mute(volume: &IAudioEndpointVolume, device_id: &str, muted: bool) -> Result<()> {
+fn zero_capture_mute_volume(device_id: &str, volume: &IAudioEndpointVolume) -> Result<()> {
     unsafe {
-        if !capture_volume_zero_mute_enabled() {
-            set_capture_endpoint_mute(volume, muted)?;
-            return Ok(());
-        }
-
-        if muted {
-            let was_muted = volume.GetMute()?.as_bool();
-            if !was_muted {
-                let scalar = volume.GetMasterVolumeLevelScalar().unwrap_or(1.0);
-                ensure_premute_capture_volume(device_id, scalar);
-            } else if let Ok(scalar) = volume.GetMasterVolumeLevelScalar()
-                && scalar > f32::EPSILON
-            {
-                ensure_premute_capture_volume(device_id, scalar);
-            }
-            set_capture_endpoint_mute(volume, true)?;
+        let scalar = volume.GetMasterVolumeLevelScalar()?;
+        if scalar > f32::EPSILON {
             volume.SetMasterVolumeLevelScalar(0.0, null())?;
-        } else {
-            set_capture_endpoint_mute(volume, false)?;
-            let restore = take_premute_capture_volume(device_id).or_else(|| {
-                match volume.GetMasterVolumeLevelScalar() {
-                    Ok(current) if current <= f32::EPSILON => Some(1.0),
-                    _ => None,
-                }
-            });
-            if let Some(scalar) = restore {
-                volume.SetMasterVolumeLevelScalar(scalar, null())?;
-            }
+            ensure_premute_capture_volume(device_id, scalar);
         }
     }
     Ok(())
-}
-
-fn enforce_default_capture_mute_volume() -> Result<bool> {
-    if !capture_volume_zero_mute_enabled() {
-        return current_mute_state();
-    }
-
-    let (volume, id) = capture_volume_with_id(None)?;
-    let muted = enforce_capture_mute_volume(&id, &volume)?;
-
-    match active_capture_device_volumes() {
-        Ok(volumes) => {
-            for (id, volume) in volumes {
-                if let Err(err) = enforce_capture_mute_volume(&id, &volume) {
-                    eprintln!("failed to enforce capture mute volume: {err:?}");
-                }
-            }
-        }
-        Err(err) => eprintln!("failed to enumerate capture devices for mute enforcement: {err:?}"),
-    }
-
-    Ok(muted)
 }
 
 fn enforce_capture_mute_volume(device_id: &str, volume: &IAudioEndpointVolume) -> Result<bool> {
@@ -407,19 +807,14 @@ fn enforce_capture_mute_volume(device_id: &str, volume: &IAudioEndpointVolume) -
         if !volume.GetMute()?.as_bool() {
             return Ok(false);
         }
-
-        let scalar = volume.GetMasterVolumeLevelScalar()?;
-        if scalar > f32::EPSILON {
-            ensure_premute_capture_volume(device_id, scalar);
-            volume.SetMasterVolumeLevelScalar(0.0, null())?;
-        }
     }
+    zero_capture_mute_volume(device_id, volume)?;
     Ok(true)
 }
 
 fn sync_capture_volume_zero_mute_setting(enabled: bool) -> Result<()> {
     if enabled {
-        enforce_default_capture_mute_volume()?;
+        enforce_capture_mute_volumes()?;
     } else {
         restore_all_premute_capture_volumes()?;
     }
@@ -427,26 +822,28 @@ fn sync_capture_volume_zero_mute_setting(enabled: bool) -> Result<()> {
 }
 
 fn restore_all_premute_capture_volumes() -> Result<()> {
-    for (id, volume) in active_capture_device_volumes()? {
-        restore_premute_capture_volume(&id, &volume)?;
+    if CAPTURE_PREMUTE_VOLUMES.lock().unwrap().is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut first_error = None;
+    for (id, volume) in active_capture_device_volumes()?.flatten() {
+        if let Err(err) = restore_premute_capture_volume(&id, &volume) {
+            first_error.get_or_insert(err);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn restore_premute_capture_volume(device_id: &str, volume: &IAudioEndpointVolume) -> Result<()> {
-    let restore = take_premute_capture_volume(device_id).or_else(|| unsafe {
-        match volume.GetMasterVolumeLevelScalar() {
-            Ok(current) if current <= f32::EPSILON => Some(1.0),
-            _ => None,
-        }
-    });
-
-    if let Some(scalar) = restore {
+    let mut saved = CAPTURE_PREMUTE_VOLUMES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(&scalar) = saved.get(device_id) {
         unsafe {
             volume.SetMasterVolumeLevelScalar(scalar, null())?;
         }
+        saved.remove(device_id);
     }
-
     Ok(())
 }
 
@@ -465,13 +862,6 @@ fn ensure_premute_capture_volume(device_id: &str, scalar: f32) {
         .or_insert(scalar);
 }
 
-fn take_premute_capture_volume(device_id: &str) -> Option<f32> {
-    CAPTURE_PREMUTE_VOLUMES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(device_id)
-}
-
 fn hotkey_volume_target_percent(target: Option<&str>, fallback: u8) -> u8 {
     target
         .and_then(|target| target.trim().parse::<u8>().ok())
@@ -485,20 +875,24 @@ fn set_output_volume_from_hotkey(target: Option<&str>) -> Result<()> {
 
 fn change_output_volume_from_hotkey(target: Option<&str>, direction: i32) -> Result<()> {
     let amount = i32::from(hotkey_volume_target_percent(target, 10));
-    let volume = output_volume()?;
-    let current = unsafe { volume.GetMasterVolumeLevelScalar()? };
+    let current = with_output_volume(|volume| {
+        unsafe { volume.GetMasterVolumeLevelScalar() }.context("read output volume")
+    })?;
     let current_percent = (current * 100.0).round() as i32;
     let next = (current_percent + amount * direction).clamp(0, 100) as u8;
     set_output_volume_percent(next)
 }
 
 fn set_output_volume_percent(percent: u8) -> Result<()> {
-    let volume = output_volume()?;
-    let scalar = f32::from(percent.min(100)) / 100.0;
-    unsafe {
-        volume.SetMasterVolumeLevelScalar(scalar, null())?;
+    set_output_volume(f32::from(percent.min(100)) / 100.0)
+}
+
+fn prune_finished_audio() {
+    if let Ok(mut audio) = AUDIO_ENGINE.try_lock()
+        && let Some(audio) = audio.as_mut()
+    {
+        audio.prune_finished_sinks();
     }
-    Ok(())
 }
 
 fn play_mute_sound(muted: bool) {
@@ -618,10 +1012,19 @@ pub fn sound_themes() -> &'static [SoundTheme] {
     SOUND_THEMES
 }
 
-pub fn sound_theme_label(theme_id: &str) -> &'static str {
+pub fn volume_tick_sounds() -> &'static [SoundTheme] {
+    VOLUME_TICK_SOUNDS
+}
+
+fn builtin_sound_theme(theme_id: &str) -> Option<&'static SoundTheme> {
     SOUND_THEMES
         .iter()
+        .chain(VOLUME_TICK_SOUNDS.iter())
         .find(|theme| theme.id == theme_id)
+}
+
+pub fn sound_theme_label(theme_id: &str) -> &'static str {
+    builtin_sound_theme(theme_id)
         .map(|theme| theme.label)
         .unwrap_or(SOUND_THEMES[0].label)
 }
@@ -629,12 +1032,7 @@ pub fn sound_theme_label(theme_id: &str) -> &'static str {
 pub fn sound_selection_label<'a>(selection: &str, settings: &'a SoundSettings) -> &'a str {
     custom_sound_from_selection(selection, settings)
         .map(|sound| sound.original_file_name.as_str())
-        .or_else(|| {
-            SOUND_THEMES
-                .iter()
-                .find(|theme| theme.id == selection)
-                .map(|theme| theme.label)
-        })
+        .or_else(|| builtin_sound_theme(selection).map(|theme| theme.label))
         .unwrap_or(SOUND_THEMES[0].label)
 }
 
@@ -679,9 +1077,8 @@ fn play_sound_selection(
 ) -> Result<()> {
     let volume = f32::from(volume.min(100)) / 100.0;
     let sound = load_sound_selection(selection, settings, muted)?;
-    let mut audio = AUDIO_ENGINE.lock().unwrap();
-    let engine = audio.as_mut().expect("audio engine initialized");
-    engine.play_sound(sound, volume).map(|_| ())
+    play_sound_async(sound, volume);
+    Ok(())
 }
 
 fn play_preview_sound_selection(
@@ -783,12 +1180,14 @@ fn load_decoded_sound_bytes(cache_key: String, bytes: &'static [u8]) -> Result<S
 fn play_theme_sound(theme: &str, muted: bool, volume: u8) -> Result<()> {
     let volume = f32::from(volume.min(100)) / 100.0;
     let sound = load_theme_sound(theme, muted)?;
-    let mut audio = AUDIO_ENGINE.lock().unwrap();
-    let engine = audio.as_mut().expect("audio engine initialized");
-    engine.play_sound(sound, volume).map(|_| ())
+    play_sound_async(sound, volume);
+    Ok(())
 }
 
 fn sound_file_name(theme: &str, muted: bool) -> String {
+    if VOLUME_TICK_SOUNDS.iter().any(|known| known.id == theme) {
+        return format!("{theme}.wav");
+    }
     let theme = if SOUND_THEMES.iter().any(|known| known.id == theme) {
         theme
     } else {
@@ -834,6 +1233,24 @@ fn sound_asset_bytes(file: &str) -> Option<&'static [u8]> {
         "scifi_unmute.mp3" => include_bytes!("../../assets/sounds/scifi_unmute.mp3"),
         "vibrant_mute.mp3" => include_bytes!("../../assets/sounds/vibrant_mute.mp3"),
         "vibrant_unmute.mp3" => include_bytes!("../../assets/sounds/vibrant_unmute.mp3"),
+        "square.wav" => include_bytes!("../../assets/sounds/square.wav"),
+        "twang.wav" => include_bytes!("../../assets/sounds/twang.wav"),
+        "dual.wav" => include_bytes!("../../assets/sounds/dual.wav"),
+        "ding.wav" => include_bytes!("../../assets/sounds/ding.wav"),
+        "sparkle.wav" => include_bytes!("../../assets/sounds/sparkle.wav"),
+        "crystal.wav" => include_bytes!("../../assets/sounds/crystal.wav"),
+        "warm.wav" => include_bytes!("../../assets/sounds/warm.wav"),
+        "ping.wav" => include_bytes!("../../assets/sounds/ping.wav"),
+        "pure.wav" => include_bytes!("../../assets/sounds/pure.wav"),
+        "soft.wav" => include_bytes!("../../assets/sounds/soft.wav"),
+        "tick.wav" => include_bytes!("../../assets/sounds/tick.wav"),
+        "click.wav" => include_bytes!("../../assets/sounds/click.wav"),
+        "beep.wav" => include_bytes!("../../assets/sounds/beep.wav"),
+        "blip.wav" => include_bytes!("../../assets/sounds/blip.wav"),
+        "chime.wav" => include_bytes!("../../assets/sounds/chime.wav"),
+        "glass.wav" => include_bytes!("../../assets/sounds/glass.wav"),
+        "tap.wav" => include_bytes!("../../assets/sounds/tap.wav"),
+        "wood.wav" => include_bytes!("../../assets/sounds/wood.wav"),
         _ => return None,
     })
 }
@@ -909,45 +1326,62 @@ unsafe fn capture_device(
     device_id: Option<&str>,
 ) -> Result<IMMDevice> {
     if let Some(device_id) = device_id.filter(|id| !id.is_empty()) {
-        let id = wide(device_id);
-        if let Ok(device) = unsafe { enumerator.GetDevice(PCWSTR(id.as_ptr())) } {
-            if unsafe { device.GetState()? } == DEVICE_STATE_ACTIVE {
-                return Ok(device);
-            }
+        let device_id = wide(device_id);
+        let device = unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr()))? };
+        let endpoint: windows::Win32::Media::Audio::IMMEndpoint = device.cast()?;
+        anyhow::ensure!(
+            unsafe { endpoint.GetDataFlow()? } == eCapture,
+            "device is not a capture endpoint"
+        );
+        if unsafe { device.GetState()? } != DEVICE_STATE_ACTIVE {
+            return Err(windows::core::Error::from_hresult(
+                AUDCLNT_E_DEVICE_INVALIDATED,
+            ))
+            .context("microphone is inactive");
         }
+        return Ok(device);
     }
 
     unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
         .context("get default capture endpoint")
 }
 
-fn active_capture_device_volumes() -> Result<Vec<(String, IAudioEndpointVolume)>> {
+fn active_capture_device_volumes()
+-> Result<impl Iterator<Item = Result<(String, IAudioEndpointVolume)>>> {
     unsafe {
         let enumerator = audio_device_enumerator()?;
         let collection = enumerator
             .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
             .context("enumerate capture endpoints")?;
         let count = collection.GetCount().context("count capture endpoints")?;
-        let mut volumes = Vec::with_capacity(count as usize);
-
-        for index in 0..count {
-            let device = collection.Item(index).context("get capture endpoint")?;
-            let id = endpoint_device_id(&device)?;
+        Ok((0..count).map(move |index| {
+            let device = collection
+                .Item(index)
+                .with_context(|| format!("read capture endpoint {index}"))?;
+            let id = endpoint_device_id(&device)
+                .with_context(|| format!("read ID of capture endpoint {index}"))?;
             let volume = device
                 .Activate(CLSCTX_ALL, None)
-                .context("activate endpoint volume")?;
-            volumes.push((id, volume));
-        }
-
-        Ok(volumes)
+                .with_context(|| format!("activate capture endpoint {id}"))?;
+            Ok((id, volume))
+        }))
     }
 }
 
-fn set_all_capture_devices_mute(muted: bool) -> Result<()> {
-    for (id, volume) in active_capture_device_volumes()? {
-        apply_capture_mute(&volume, &id, muted)?;
+#[derive(Debug)]
+struct PartialCaptureMute {
+    succeeded: usize,
+    failed: usize,
+}
+
+impl std::fmt::Display for PartialCaptureMute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "updated {} microphones, {} failed",
+            self.succeeded, self.failed
+        )
     }
-    Ok(())
 }
 
 pub fn capture_devices() -> Result<Vec<MicDevice>> {
@@ -968,15 +1402,19 @@ pub fn render_devices() -> Result<Vec<AudioDevice>> {
     endpoint_devices(eRender, "Speaker")
 }
 
+const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY =
+    windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY {
+        fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
+        pid: 2,
+    };
+
 fn endpoint_devices(flow: EDataFlow, fallback_name: &str) -> Result<Vec<AudioDevice>> {
     unsafe {
         let enumerator = audio_device_enumerator()?;
-        let default_id = endpoint_device_id(
-            &enumerator
-                .GetDefaultAudioEndpoint(flow, eConsole)
-                .context("get default audio endpoint")?,
-        )
-        .ok();
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .ok()
+            .and_then(|device| endpoint_device_id(&device).ok());
         let collection = enumerator
             .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
             .context("enumerate audio endpoints")?;
@@ -986,13 +1424,15 @@ fn endpoint_devices(flow: EDataFlow, fallback_name: &str) -> Result<Vec<AudioDev
         for index in 0..count {
             let device = collection.Item(index).context("get audio endpoint")?;
             let id = endpoint_device_id(&device)?;
-            let (name, system_name) = endpoint_device_display_names(&device, &id, fallback_name);
+            let (name, system_name) = endpoint_device_display_names(&device, fallback_name);
+            let form_factor = audio_devices::read_form_factor(&device);
             let is_default = default_id.as_deref() == Some(id.as_str());
             devices.push(AudioDevice {
                 id,
                 name,
                 system_name,
                 is_default,
+                form_factor,
             });
         }
 
@@ -1057,7 +1497,7 @@ fn audio_device_name_propvariant(name: &str) -> Result<PROPVARIANT> {
     Ok(value)
 }
 
-fn open_audio_device_control_panel(input: bool) -> Result<()> {
+pub(crate) fn open_audio_device_control_panel(input: bool) -> Result<()> {
     let tab = if input { "1" } else { "0" };
     Command::new("rundll32.exe")
         .args(["shell32.dll,Control_RunDLL", &format!("mmsys.cpl,,{tab}")])
@@ -1067,21 +1507,8 @@ fn open_audio_device_control_panel(input: bool) -> Result<()> {
 }
 
 fn set_default_audio_device(device_id: &str) -> Result<()> {
-    let device_id = wide(device_id);
-    unsafe {
-        let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-            .context("create policy config client")?;
-        for role in [eConsole, eMultimedia, eCommunications] {
-            (Interface::vtable(&policy).SetDefaultEndpoint)(
-                Interface::as_raw(&policy),
-                PCWSTR(device_id.as_ptr()),
-                role,
-            )
-            .ok()
-            .context("set default audio endpoint")?;
-        }
-    }
-    Ok(())
+    let separate = STATE.lock().unwrap().advanced.separate_communication_device;
+    audio_devices::set_default_device(device_id, separate)
 }
 
 fn toggle_default_audio_device(
@@ -1124,11 +1551,18 @@ unsafe fn endpoint_device_id(device: &IMMDevice) -> Result<String> {
     Ok(text)
 }
 
-fn endpoint_device_display_names(
-    device: &IMMDevice,
-    device_id: &str,
-    fallback_name: &str,
-) -> (String, String) {
+fn endpoint_friendly_name(device: &IMMDevice) -> String {
+    unsafe {
+        device
+            .OpenPropertyStore(STGM_READ)
+            .ok()
+            .and_then(|store| endpoint_property_string(&store, &PKEY_Device_FriendlyName))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "Speaker".to_string())
+    }
+}
+
+fn endpoint_device_display_names(device: &IMMDevice, fallback_name: &str) -> (String, String) {
     unsafe {
         let Some(store) = device.OpenPropertyStore(STGM_READ).ok() else {
             return (fallback_name.to_string(), String::new());
@@ -1137,48 +1571,83 @@ fn endpoint_device_display_names(
             endpoint_property_string(&store, &PKEY_Device_FriendlyName).unwrap_or_default();
         let raw_desc =
             endpoint_property_string(&store, &PKEY_Device_DeviceDesc).unwrap_or_default();
-        let (friendly_name, friendly_system_name) = split_audio_device_name(&raw_friendly);
-        let raw_desc = raw_desc.trim().to_string();
-        if !raw_desc.is_empty() {
-            normalize_audio_device_name_variant(device, device_id, &raw_desc);
-        }
-
-        let name = if raw_desc.is_empty() {
-            if friendly_name.trim().is_empty() {
-                fallback_name.to_string()
-            } else {
-                friendly_name
-            }
-        } else {
-            raw_desc
-        };
-
-        (name, friendly_system_name)
+        let raw_interface_name =
+            endpoint_property_string(&store, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME)
+                .unwrap_or_default();
+        resolve_device_display_names(
+            &raw_friendly,
+            &raw_desc,
+            &raw_interface_name,
+            fallback_name,
+        )
     }
 }
 
-fn normalize_audio_device_name_variant(device: &IMMDevice, device_id: &str, name: &str) {
-    let normalized_key = (device_id.to_string(), name.to_string());
-    {
-        let mut normalized = NORMALIZED_AUDIO_DEVICE_NAMES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if normalized.contains(&normalized_key) {
-            return;
-        }
-        normalized.insert(normalized_key);
-    }
-
-    let Ok(value) = audio_device_name_propvariant(name) else {
-        return;
+fn resolve_device_display_names(
+    raw_friendly: &str,
+    raw_desc: &str,
+    raw_interface_name: &str,
+    fallback_name: &str,
+) -> (String, String) {
+    let raw_friendly = raw_friendly.trim();
+    let raw_desc = raw_desc.trim();
+    let raw_interface_name = raw_interface_name.trim();
+    let (fallback_pretty, fallback_system) = split_audio_device_name(raw_friendly);
+    let system_name = if !raw_interface_name.is_empty() {
+        raw_interface_name.to_string()
+    } else {
+        fallback_system
     };
+    let pretty_name = if !raw_desc.is_empty() {
+        raw_desc.to_string()
+    } else if !system_name.is_empty()
+        && let Some(prefix) = raw_friendly
+            .strip_suffix(')')
+            .and_then(|s| s.strip_suffix(&system_name))
+            .and_then(|s| s.strip_suffix(" ("))
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+    {
+        prefix.to_string()
+    } else if !fallback_pretty.is_empty() {
+        fallback_pretty
+    } else {
+        fallback_name.to_string()
+    };
+    (pretty_name, system_name)
+}
 
-    unsafe {
-        if let Ok(store) = device.OpenPropertyStore(STGM_READWRITE) {
-            let _ = store.SetValue(&PKEY_Device_DeviceDesc, &value);
-            let _ = store.Commit();
-        }
+fn disambiguated_device_labels(items: &[(&str, &str)], mode: &str) -> Vec<String> {
+    let normalized = normalize_audio_device_name_display(mode);
+    if normalized != AUDIO_DEVICE_NAME_PRETTY {
+        return items
+            .iter()
+            .map(|(pretty, system)| display_audio_device_name(pretty, system, normalized))
+            .collect();
     }
+    let mut counts = HashMap::<String, usize>::new();
+    for (pretty, _) in items {
+        *counts.entry(pretty.to_ascii_lowercase()).or_default() += 1;
+    }
+    items
+        .iter()
+        .map(|(pretty, system)| {
+            let duplicate = counts
+                .get(&pretty.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let item_mode = if duplicate
+                && !system.is_empty()
+                && !system.eq_ignore_ascii_case(pretty)
+            {
+                AUDIO_DEVICE_NAME_BOTH
+            } else {
+                AUDIO_DEVICE_NAME_PRETTY
+            };
+            display_audio_device_name(pretty, system, item_mode)
+        })
+        .collect()
 }
 
 fn endpoint_property_string(
@@ -1282,6 +1751,122 @@ mod indicator_device_tests {
         assert_eq!(
             indicator_device_id("mic-b", &hotkeys).as_deref(),
             Some("mic-b")
+        );
+    }
+}
+
+#[cfg(test)]
+mod mute_readback_tests {
+    use super::*;
+
+    #[test]
+    fn immediate_match_skips_fresh_activation() {
+        let mut fresh_called = false;
+        let confirmed = verify_mute_readback(
+            true,
+            || Ok(true),
+            || {
+                fresh_called = true;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(confirmed);
+        assert!(!fresh_called);
+    }
+
+    #[test]
+    fn stale_same_activation_uses_fresh_activation() {
+        let confirmed = verify_mute_readback(true, || Ok(false), || Ok(true)).unwrap();
+        assert!(confirmed);
+    }
+
+    #[test]
+    fn mismatch_on_both_activations_defers_to_worker() {
+        let confirmed = verify_mute_readback(false, || Ok(true), || Ok(true)).unwrap();
+        assert!(!confirmed);
+    }
+
+    #[test]
+    fn readback_errors_propagate() {
+        let err_same = verify_mute_readback(
+            true,
+            || anyhow::bail!("same read failed"),
+            || Ok(true),
+        )
+        .unwrap_err();
+        assert!(err_same.to_string().contains("same read failed"));
+
+        let err_fresh = verify_mute_readback(
+            true,
+            || Ok(false),
+            || anyhow::bail!("fresh read failed"),
+        )
+        .unwrap_err();
+        assert!(err_fresh.to_string().contains("fresh read failed"));
+    }
+
+    #[test]
+    fn resolve_effective_mute_keeps_optimistic_until_hardware_matches() {
+        assert_eq!(resolve_effective_mute(true, Some(false)), (false, false));
+        assert_eq!(resolve_effective_mute(false, Some(true)), (true, false));
+        assert_eq!(resolve_effective_mute(false, Some(false)), (false, true));
+        assert_eq!(resolve_effective_mute(true, Some(true)), (true, true));
+        assert_eq!(resolve_effective_mute(true, None), (true, false));
+        assert_eq!(resolve_effective_mute(false, None), (false, false));
+    }
+
+    #[test]
+    fn device_display_names_handle_nested_parens_and_empty_desc() {
+        assert_eq!(
+            resolve_device_display_names(
+                "Headset (AirPods Pro (2nd gen) Hands-Free)",
+                "",
+                "AirPods Pro (2nd gen) Hands-Free",
+                "Microphone",
+            ),
+            (
+                "Headset".to_string(),
+                "AirPods Pro (2nd gen) Hands-Free".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_device_display_names(
+                "Sony WF (WF-1000XM5)",
+                "",
+                "WF-1000XM5",
+                "Speaker",
+            ),
+            ("Sony WF".to_string(), "WF-1000XM5".to_string())
+        );
+        assert_eq!(
+            resolve_device_display_names("", "", "", "Speaker"),
+            ("Speaker".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn disambiguated_device_labels_append_adapter_only_on_pretty_collisions() {
+        let items = [
+            ("Headset", "WF-1000XM5 Hands-Free"),
+            ("Headset", "HUAWEI FreeBuds 5i Hands-Free"),
+            ("Fifine", "2- fifine Microphone"),
+        ];
+        assert_eq!(
+            disambiguated_device_labels(&items, AUDIO_DEVICE_NAME_PRETTY),
+            vec![
+                "Headset (WF-1000XM5 Hands-Free)",
+                "Headset (HUAWEI FreeBuds 5i Hands-Free)",
+                "Fifine",
+            ]
+        );
+        assert_eq!(
+            disambiguated_device_labels(&items, AUDIO_DEVICE_NAME_SYSTEM),
+            vec![
+                "WF-1000XM5 Hands-Free",
+                "HUAWEI FreeBuds 5i Hands-Free",
+                "2- fifine Microphone",
+            ]
         );
     }
 }

@@ -53,14 +53,44 @@ fn shortcut_is_alt_space(shortcut: &Shortcut) -> bool {
     shortcut.alt && !shortcut.ctrl && !shortcut.shift && !shortcut.win && shortcut.vk == 0x20
 }
 
-pub(crate) fn install_settings_window_guard(hwnd: isize) {
+/// Debug preview only: puts the settings window at a screen rectangle (in
+/// pixels) and shows it on top without taking focus.
+pub(crate) fn show_settings_preview_window(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
+    };
+    // From another thread, so the resize reaches GPUI through its message
+    // loop instead of re-entering it while the window is being set up.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        let hwnd = HWND(hwnd as *mut c_void);
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    });
+}
+
+/// Destroys the settings window while its DirectComposition visual is still
+/// alive so Windows DWM plays the native close animation without flashing.
+pub(crate) fn close_settings_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+    let hwnd = HWND(hwnd as *mut c_void);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+pub(crate) fn install_settings_window_guard(hwnd: isize, mica_enabled: bool) {
     if hwnd == 0 || SETTINGS_ORIGINAL_WNDPROC.load(Ordering::Relaxed) != 0 {
         return;
     }
 
-    let mica_enabled = load_config()
-        .map(|config| effective_settings_mica_enabled(&config))
-        .unwrap_or_default();
     SETTINGS_MICA_ENABLED.store(mica_enabled, Ordering::Relaxed);
     apply_settings_backdrop(HWND(hwnd as *mut c_void), mica_enabled);
 
@@ -90,6 +120,32 @@ pub(crate) fn notify_config_changed() {
     }
 }
 
+/// Tells the open settings window that an endpoint's properties changed.
+pub(crate) fn notify_settings_device_properties_changed() {
+    let title = wide(SETTINGS_WINDOW_TITLE);
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(null()), PCWSTR(title.as_ptr())) }
+        && !hwnd.0.is_null()
+    {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_DEVICE_PROPERTIES_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Settings "Move OSD" toggle.
+pub(crate) fn request_volume_osd_positioning(active: bool) {
+    if let Some(hwnd) = hidden_window() {
+        unsafe {
+            let _ = PostMessageW(
+                hwnd,
+                WM_VOLUME_OSD_POSITIONING,
+                WPARAM(usize::from(active)),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Mute/endpoint callbacks for the settings window, posted to its procedure.
 pub(crate) fn register_settings_audio_notifications(hwnd: isize) {
     ensure_audio_notification_registration_for(HWND(hwnd as *mut c_void));
@@ -101,6 +157,18 @@ pub(crate) fn rebind_settings_audio_notifications() {
             if let Err(err) = registration.rebind_indicator_capture_volume() {
                 eprintln!("failed to rebind settings mute notifications: {err:?}");
             }
+        }
+    });
+    // Keep the settings-process callback attached. Do not publish tray/OSD events here.
+    let _ = rebind_output_volume_for_message();
+}
+
+pub(crate) fn watch_settings_device_properties(id: Option<&str>) {
+    AUDIO_NOTIFICATION_REGISTRATION.with(|registration| {
+        if let Some(registration) = registration.borrow_mut().as_mut()
+            && let Err(err) = registration.watch_properties_volume(id)
+        {
+            eprintln!("failed to watch device properties: {err:#}");
         }
     });
 }
@@ -185,8 +253,25 @@ unsafe extern "system" fn settings_window_proc(
             settings_ui::live::push(settings_ui::live::LiveEvent::EndpointsChanged);
             return LRESULT(0);
         }
+        WM_OUTPUT_DEVICE_CHANGED => {
+            let _ = rebind_output_volume_for_message();
+            settings_ui::live::push(settings_ui::live::LiveEvent::EndpointsChanged);
+            return LRESULT(0);
+        }
+        WM_OUTPUT_VOLUME_CHANGED | WM_DEVICE_PROPERTIES_CHANGED => {
+            settings_ui::live::push(settings_ui::live::LiveEvent::DevicePropertiesChanged);
+            return LRESULT(0);
+        }
         WM_CONFIG_CHANGED => {
             settings_ui::live::push(settings_ui::live::LiveEvent::ConfigChanged);
+            return LRESULT(0);
+        }
+        WM_UPDATE_NOW => {
+            settings_ui::live::push(settings_ui::live::LiveEvent::OpenAbout);
+            return LRESULT(0);
+        }
+        WM_OPEN_DEVICES => {
+            settings_ui::live::push(settings_ui::live::LiveEvent::OpenDevices);
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE => settings_ui::live::push(settings_ui::live::LiveEvent::DisplaysChanged),
@@ -220,20 +305,85 @@ unsafe extern "system" fn settings_window_proc(
 
 struct AudioEngine {
     cached_sounds: HashMap<String, SamplesBuffer>,
-    active_sinks: Vec<ActiveSink>,
     preview_sink: Option<ActiveSink>,
 }
 
 struct ActiveSink {
-    sink: MixerDeviceSink,
+    _sink: MixerDeviceSink,
     finishes_at: Instant,
+}
+
+static SOUND_PLAYBACK_TX: std::sync::OnceLock<flume::Sender<(SamplesBuffer, f32)>> =
+    std::sync::OnceLock::new();
+
+fn open_active_sink(sound: SamplesBuffer, volume: f32) -> Result<(ActiveSink, Duration)> {
+    let mut sink =
+        DeviceSinkBuilder::open_default_sink().context("open default audio stream")?;
+    sink.log_on_drop(false);
+
+    let clip_duration = sound.total_duration().unwrap_or(Duration::from_secs(1));
+    sink.mixer().add(sound.amplify(volume));
+    Ok((
+        ActiveSink {
+            _sink: sink,
+            finishes_at: Instant::now() + clip_duration + Duration::from_millis(250),
+        },
+        clip_duration,
+    ))
+}
+
+fn play_sound_async(sound: SamplesBuffer, volume: f32) {
+    let tx = SOUND_PLAYBACK_TX.get_or_init(|| {
+        let (tx, rx) = flume::unbounded::<(SamplesBuffer, f32)>();
+        if let Err(err) = std::thread::Builder::new()
+            .name("silence-sound-playback".to_string())
+            .spawn(move || run_sound_playback_worker(rx))
+        {
+            eprintln!("failed to spawn sound playback worker: {err:#}");
+        }
+        tx
+    });
+    let _ = tx.send((sound, volume));
+}
+
+fn run_sound_playback_worker(rx: flume::Receiver<(SamplesBuffer, f32)>) {
+    if let Err(err) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+        eprintln!("failed to initialize COM on sound playback worker: {err:#}");
+    }
+
+    let mut active_sinks: Vec<ActiveSink> = Vec::new();
+    loop {
+        let now = Instant::now();
+        active_sinks.retain(|sink| sink.finishes_at > now);
+
+        let next_sound = if let Some(next_deadline) =
+            active_sinks.iter().map(|sink| sink.finishes_at).min()
+        {
+            match rx.recv_timeout(next_deadline.saturating_duration_since(now)) {
+                Ok(item) => Some(item),
+                Err(flume::RecvTimeoutError::Timeout) => None,
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(item) => Some(item),
+                Err(_) => break,
+            }
+        };
+
+        if let Some((sound, volume)) = next_sound {
+            match open_active_sink(sound, volume) {
+                Ok((active, _)) => active_sinks.push(active),
+                Err(err) => eprintln!("failed to play sound cue: {err:#}"),
+            }
+        }
+    }
 }
 
 impl AudioEngine {
     fn new() -> Result<Self> {
         Ok(Self {
             cached_sounds: HashMap::new(),
-            active_sinks: Vec::new(),
             preview_sink: None,
         })
     }
@@ -260,35 +410,10 @@ impl AudioEngine {
         Ok(sound)
     }
 
-    fn play_sound(&mut self, sound: SamplesBuffer, volume: f32) -> Result<Duration> {
-        self.prune_finished_sinks();
-
-        let mut sink =
-            DeviceSinkBuilder::open_default_sink().context("open default audio stream")?;
-        sink.log_on_drop(false);
-
-        let clip_duration = sound.total_duration().unwrap_or(Duration::from_secs(1));
-        sink.mixer().add(sound.amplify(volume));
-        self.active_sinks.push(ActiveSink {
-            sink,
-            finishes_at: Instant::now() + clip_duration + Duration::from_millis(250),
-        });
-        Ok(clip_duration)
-    }
-
     fn play_preview_sound(&mut self, sound: SamplesBuffer, volume: f32) -> Result<Duration> {
         self.stop_preview_sound();
-
-        let mut sink =
-            DeviceSinkBuilder::open_default_sink().context("open default audio stream")?;
-        sink.log_on_drop(false);
-
-        let clip_duration = sound.total_duration().unwrap_or(Duration::from_secs(1));
-        sink.mixer().add(sound.amplify(volume));
-        self.preview_sink = Some(ActiveSink {
-            sink,
-            finishes_at: Instant::now() + clip_duration + Duration::from_millis(250),
-        });
+        let (active, clip_duration) = open_active_sink(sound, volume)?;
+        self.preview_sink = Some(active);
         Ok(clip_duration)
     }
 
@@ -298,7 +423,6 @@ impl AudioEngine {
 
     fn prune_finished_sinks(&mut self) {
         let now = Instant::now();
-        self.active_sinks.retain(|sink| sink.finishes_at > now);
         if self
             .preview_sink
             .as_ref()
@@ -344,8 +468,96 @@ const SOUND_THEMES: &[SoundTheme] = &[
     },
 ];
 
+/// Short ticks for Volume → Sounds.
+const VOLUME_TICK_SOUNDS: &[SoundTheme] = &[
+    SoundTheme {
+        id: "square",
+        label: "Square",
+    },
+    SoundTheme {
+        id: "twang",
+        label: "Twang",
+    },
+    SoundTheme {
+        id: "dual",
+        label: "Double",
+    },
+    SoundTheme {
+        id: "ding",
+        label: "Ding",
+    },
+    SoundTheme {
+        id: "sparkle",
+        label: "Sparkle",
+    },
+    SoundTheme {
+        id: "crystal",
+        label: "Crystal",
+    },
+    SoundTheme {
+        id: "warm",
+        label: "Warm",
+    },
+    SoundTheme {
+        id: "ping",
+        label: "Ping",
+    },
+    SoundTheme {
+        id: "pure",
+        label: "Pure",
+    },
+    SoundTheme {
+        id: "soft",
+        label: "Soft",
+    },
+    SoundTheme {
+        id: "tick",
+        label: "Tick",
+    },
+    SoundTheme {
+        id: "click",
+        label: "Click",
+    },
+    SoundTheme {
+        id: "beep",
+        label: "Beep",
+    },
+    SoundTheme {
+        id: "blip",
+        label: "Blip",
+    },
+    SoundTheme {
+        id: "chime",
+        label: "Chime",
+    },
+    SoundTheme {
+        id: "glass",
+        label: "Glass",
+    },
+    SoundTheme {
+        id: "tap",
+        label: "Tap",
+    },
+    SoundTheme {
+        id: "wood",
+        label: "Wood",
+    },
+];
+
 fn main() -> Result<()> {
     set_dpi_awareness();
+
+    // Hidden dev entry. Must run before the single-instance mutex so a running
+    // tray app is left alone.
+    if std::env::args().any(|arg| arg == "--volume-osd-demo") {
+        return volume_osd::run_demo();
+    }
+
+    if std::env::args().any(|arg| arg == "--restore-handsfree") {
+        let _com = ComApartment::join_mta()?;
+        restore_bluetooth_handsfree_endpoints()?;
+        return Ok(());
+    }
 
     if let Some(action) = notification_action_from_args(std::env::args().skip(1)) {
         if dispatch_notification_action(action) {
@@ -354,8 +566,21 @@ fn main() -> Result<()> {
         PENDING_NOTIFICATION_ACTION.lock().unwrap().replace(action);
     }
 
+    // Hidden dev entry: the welcome flow without the single-instance mutex or
+    // the mouse hook, so a running app and its settings window are left alone.
+    // Run it with APPDATA pointed at a scratch folder.
+    // `--hotkey-picker` (screenshots of the action picker) takes the same route.
+    if settings_ui::debug_arg("--welcome-preview=").is_some()
+        || settings_ui::debug_arg("--hotkey-picker").is_some()
+    {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
+        }
+        return settings_ui::run();
+    }
+
     if std::env::args().any(|arg| arg == "--settings") {
-        let settings_mutex = unsafe { CreateMutexW(None, true, w!("SilenceV2SettingsWindow"))? };
+        let settings_mutex = unsafe { CreateMutexW(None, true, SETTINGS_INSTANCE_MUTEX)? };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             focus_settings_window();
             return Ok(());
@@ -374,15 +599,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let main_mutex = unsafe { CreateMutexW(None, true, MAIN_INSTANCE_MUTEX)? };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Some(action) = PENDING_NOTIFICATION_ACTION.lock().unwrap().take() {
-            dispatch_notification_action(action);
-        } else {
-            dispatch_notification_action(NotificationAction::OpenSettings);
-        }
+    let Some(main_mutex) = acquire_background_mutex()? else {
         return Ok(());
-    }
+    };
 
     let result = run_background_app();
     let _main_mutex = main_mutex;
@@ -469,14 +688,11 @@ fn dispatch_notification_action(action: NotificationAction) -> bool {
         NotificationAction::Unmute => WM_UNMUTE,
         NotificationAction::OpenSettings => WM_OPEN_SETTINGS,
         NotificationAction::UpdateNow => WM_UPDATE_NOW,
-        NotificationAction::ViewUpdate => WM_OPEN_SETTINGS,
+        NotificationAction::ViewUpdate => WM_UPDATE_NOW,
         NotificationAction::WhatsNew => WM_WHATS_NEW,
         NotificationAction::ExitAll => WM_EXIT_ALL,
     };
-    unsafe {
-        let _ = SendMessageW(hwnd, message, WPARAM(0), LPARAM(0));
-    }
-    true
+    unsafe { PostMessageW(hwnd, message, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 fn apply_pending_notification_action() {
@@ -492,8 +708,8 @@ fn handle_notification_action(action: NotificationAction) {
         NotificationAction::Mute => set_mute_target(None, true),
         NotificationAction::Unmute => set_mute_target(None, false),
         NotificationAction::OpenSettings => launch_settings_window(Some("--about")),
-        NotificationAction::UpdateNow => launch_settings_window(Some("--about-update")),
-        NotificationAction::ViewUpdate => launch_settings_window(Some("--about")),
+        NotificationAction::UpdateNow => open_update_settings(),
+        NotificationAction::ViewUpdate => open_update_settings(),
         NotificationAction::WhatsNew => open_last_update_release(),
         NotificationAction::ExitAll => exit_all_processes(),
     }
@@ -515,28 +731,45 @@ fn post_audio_window_message(hwnd: HWND, message: u32) {
 
 fn ensure_audio_notification_registration() {
     let hwnd = STATE.lock().unwrap().hwnd;
-    ensure_audio_notification_registration_for(hwnd);
+    let outcome = ensure_audio_notification_registration_for(hwnd);
+    if !hwnd.0.is_null() {
+        publish_render_bind(outcome, false);
+    }
 }
 
-fn ensure_audio_notification_registration_for(hwnd: HWND) {
+fn ensure_audio_notification_registration_for(hwnd: HWND) -> RenderVolumeBind {
     if hwnd.0.is_null() {
-        return;
+        return RenderVolumeBind::Unavailable;
     }
 
-    AUDIO_NOTIFICATION_REGISTRATION.with(|registration| {
+    let ready = AUDIO_NOTIFICATION_REGISTRATION.with(|registration| {
         let mut registration = registration.borrow_mut();
         if let Some(registration) = registration.as_mut() {
             if let Err(err) = registration.rebind_indicator_capture_volume() {
                 eprintln!("failed to rebind indicator capture mute notifications: {err:?}");
             }
-            return;
+            return true;
         }
 
         match AudioNotificationRegistration::new(hwnd) {
-            Ok(value) => *registration = Some(value),
-            Err(err) => eprintln!("failed to initialize audio notifications: {err:?}"),
+            Ok(mut value) => {
+                if let Err(err) = value.rebind_indicator_capture_volume() {
+                    eprintln!("failed to bind indicator capture mute notifications: {err:#}");
+                }
+                *registration = Some(value);
+                true
+            }
+            Err(err) => {
+                eprintln!("failed to initialize audio notifications: {err:?}");
+                false
+            }
         }
     });
+    if ready {
+        rebind_output_volume_callback(false)
+    } else {
+        RenderVolumeBind::Unavailable
+    }
 }
 
 fn shutdown_audio_notification_registration() {
@@ -552,7 +785,7 @@ fn register_notification_integration() {
     if let Err(err) = register_protocol_handler() {
         eprintln!("failed to register notification protocol handler: {err:?}");
     }
-    if let Err(err) = winrt_toast::register(
+    if let Err(err) = toast::register(
         APP_USER_MODEL_ID,
         "silence!",
         notification_icon_path().as_deref(),
@@ -644,18 +877,11 @@ fn find_asset_image(asset_dir: &Path, prefix: &str, suffix: &str) -> Option<Path
         })
 }
 
-fn apply_toast_logo(toast: &mut winrt_toast::Toast) {
+fn apply_toast_logo(toast: &mut toast::Toast) {
     let Some(path) = toast_logo_path() else {
         return;
     };
-    let Ok(image) = winrt_toast::Image::new_local(path).map(|image| {
-        image
-            .with_placement(winrt_toast::content::image::ImagePlacement::AppLogoOverride)
-            .with_alt("silence!")
-    }) else {
-        return;
-    };
-    toast.image(1, image);
+    toast.app_logo(path, "silence!");
 }
 
 fn register_protocol_handler() -> Result<()> {
@@ -700,6 +926,10 @@ fn set_hkcu_string(subkey: &str, value_name: &str, value: &str) -> Result<()> {
 /// it, and every cursor move system-wide waits for it; on the GPUI thread the
 /// cursor stutters whenever a frame or startup work blocks the message loop.
 /// A dedicated thread that only pumps messages keeps the hook instant.
+///
+/// Do not start the tray hook-health timer here and do not set
+/// `TRAY_VOLUME_HOOKS`. Reinstalling from this thread would replace the
+/// recorder's mouse hook and would install a keyboard hook in this process.
 fn spawn_settings_mouse_hook_thread() {
     thread::spawn(|| {
         let instance = match unsafe { GetModuleHandleW(None) } {

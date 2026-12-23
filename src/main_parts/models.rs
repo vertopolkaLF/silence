@@ -134,6 +134,49 @@ impl Shortcut {
 }
 
 #[cfg(test)]
+mod hotkey_action_tests {
+    use super::*;
+
+    #[test]
+    fn all_actions_round_trip_ids_and_keep_invariants() {
+        let mut ids = HashSet::new();
+        for &action in HotkeyAction::ALL {
+            let id = action.id();
+            assert!(ids.insert(id), "duplicate action id {id}");
+            assert_eq!(HotkeyAction::from_id(id), action);
+            if action.needs_second_target() {
+                assert!(action.needs_target());
+            }
+            if action.uses_app_target() {
+                assert!(action.needs_target());
+                assert!(!action.uses_volume_target());
+            }
+            if action.uses_volume_second_target() {
+                assert!(action.uses_app_target());
+                assert!(action.needs_second_target());
+                assert!(!action.needs_second_device_target());
+            }
+            if action.needs_second_device_target() {
+                assert!(action.needs_second_target());
+            }
+            if action.uses_mic_only_target() {
+                assert!(action.needs_target());
+            }
+        }
+        assert_eq!(HotkeyAction::ALL.len(), 36);
+        assert_eq!(
+            HotkeyAction::ALL.iter().filter(|a| a.is_mute()).count(),
+            6,
+            "is_mute must only match the 6 mic mute actions for indicator auto-selection"
+        );
+        assert_eq!(
+            HotkeyAction::ALL.iter().filter(|a| a.is_hold()).count(),
+            6
+        );
+    }
+}
+
+#[cfg(test)]
 mod shortcut_matching_tests {
     use super::*;
 
@@ -435,6 +478,15 @@ impl GamepadShortcut {
     }
 }
 
+/// Which product module a hotkey belongs to. Module switches gate these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyModule {
+    Microphone,
+    Volume,
+    /// Always available. Not tied to the microphone or volume module.
+    System,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum HotkeyAction {
     ToggleMute,
@@ -443,6 +495,11 @@ pub enum HotkeyAction {
     HoldToToggle,
     HoldToMute,
     HoldToUnmute,
+    ToggleDeafen,
+    HoldToDeafen,
+    ToggleMicListen,
+    HoldToMicListen,
+    ToggleOverlayVisibility,
     SetDefaultInputDevice,
     SetDefaultOutputDevice,
     ToggleDefaultInputDevice,
@@ -450,7 +507,24 @@ pub enum HotkeyAction {
     SetVolume,
     IncreaseVolume,
     DecreaseVolume,
+    ToggleOutputMute,
+    ToggleOutputDuck,
+    HoldToDuckOutput,
+    OpenVolumePopup,
+    ToggleAppMute,
+    IncreaseAppVolume,
+    DecreaseAppVolume,
+    SetAppVolume,
+    MuteAllExceptActiveApp,
+    UnmuteAllApps,
+    MediaPlayPause,
+    MediaNextTrack,
+    MediaPreviousTrack,
+    ShowNowPlaying,
+    NextOutputDevice,
+    PreviousOutputDevice,
     OpenSettings,
+    OpenDevices,
 }
 
 impl HotkeyAction {
@@ -461,6 +535,11 @@ impl HotkeyAction {
         Self::HoldToToggle,
         Self::HoldToMute,
         Self::HoldToUnmute,
+        Self::ToggleDeafen,
+        Self::HoldToDeafen,
+        Self::ToggleMicListen,
+        Self::HoldToMicListen,
+        Self::ToggleOverlayVisibility,
         Self::SetDefaultOutputDevice,
         Self::ToggleDefaultOutputDevice,
         Self::SetDefaultInputDevice,
@@ -468,7 +547,24 @@ impl HotkeyAction {
         Self::SetVolume,
         Self::IncreaseVolume,
         Self::DecreaseVolume,
+        Self::ToggleOutputMute,
+        Self::ToggleOutputDuck,
+        Self::HoldToDuckOutput,
+        Self::OpenVolumePopup,
+        Self::ToggleAppMute,
+        Self::IncreaseAppVolume,
+        Self::DecreaseAppVolume,
+        Self::SetAppVolume,
+        Self::MuteAllExceptActiveApp,
+        Self::UnmuteAllApps,
+        Self::MediaPlayPause,
+        Self::MediaNextTrack,
+        Self::MediaPreviousTrack,
+        Self::ShowNowPlaying,
+        Self::NextOutputDevice,
+        Self::PreviousOutputDevice,
         Self::OpenSettings,
+        Self::OpenDevices,
     ];
 
     pub fn label(self) -> &'static str {
@@ -479,6 +575,11 @@ impl HotkeyAction {
             Self::HoldToToggle => "Hold to toggle state",
             Self::HoldToMute => "Hold to mute",
             Self::HoldToUnmute => "Hold to unmute",
+            Self::ToggleDeafen => "Toggle deafen",
+            Self::HoldToDeafen => "Hold to deafen",
+            Self::ToggleMicListen => "Toggle listen to mic",
+            Self::HoldToMicListen => "Hold to listen to mic",
+            Self::ToggleOverlayVisibility => "Toggle mic overlay",
             Self::SetDefaultInputDevice => "Set input device",
             Self::SetDefaultOutputDevice => "Set output device",
             Self::ToggleDefaultInputDevice => "Toggle input device",
@@ -486,7 +587,24 @@ impl HotkeyAction {
             Self::SetVolume => "Set volume",
             Self::IncreaseVolume => "Increase volume",
             Self::DecreaseVolume => "Decrease volume",
+            Self::ToggleOutputMute => "Toggle output mute",
+            Self::ToggleOutputDuck => "Toggle dim output",
+            Self::HoldToDuckOutput => "Hold to dim output",
+            Self::OpenVolumePopup => "Open volume popup",
+            Self::ToggleAppMute => "Toggle app mute",
+            Self::IncreaseAppVolume => "Increase app volume",
+            Self::DecreaseAppVolume => "Decrease app volume",
+            Self::SetAppVolume => "Set app volume",
+            Self::MuteAllExceptActiveApp => "Mute all except active app",
+            Self::UnmuteAllApps => "Unmute all apps",
+            Self::MediaPlayPause => "Play / Pause",
+            Self::MediaNextTrack => "Next track",
+            Self::MediaPreviousTrack => "Previous track",
+            Self::ShowNowPlaying => "Show now playing",
+            Self::NextOutputDevice => "Next output device",
+            Self::PreviousOutputDevice => "Previous output device",
             Self::OpenSettings => "Open settings",
+            Self::OpenDevices => "Open sound devices",
         }
     }
 
@@ -498,6 +616,11 @@ impl HotkeyAction {
             Self::HoldToToggle => "HoldToToggle",
             Self::HoldToMute => "HoldToMute",
             Self::HoldToUnmute => "HoldToUnmute",
+            Self::ToggleDeafen => "ToggleDeafen",
+            Self::HoldToDeafen => "HoldToDeafen",
+            Self::ToggleMicListen => "ToggleMicListen",
+            Self::HoldToMicListen => "HoldToMicListen",
+            Self::ToggleOverlayVisibility => "ToggleOverlayVisibility",
             Self::SetDefaultInputDevice => "SetDefaultInputDevice",
             Self::SetDefaultOutputDevice => "SetDefaultOutputDevice",
             Self::ToggleDefaultInputDevice => "ToggleDefaultInputDevice",
@@ -505,7 +628,24 @@ impl HotkeyAction {
             Self::SetVolume => "SetVolume",
             Self::IncreaseVolume => "IncreaseVolume",
             Self::DecreaseVolume => "DecreaseVolume",
+            Self::ToggleOutputMute => "ToggleOutputMute",
+            Self::ToggleOutputDuck => "ToggleOutputDuck",
+            Self::HoldToDuckOutput => "HoldToDuckOutput",
+            Self::OpenVolumePopup => "OpenVolumePopup",
+            Self::ToggleAppMute => "ToggleAppMute",
+            Self::IncreaseAppVolume => "IncreaseAppVolume",
+            Self::DecreaseAppVolume => "DecreaseAppVolume",
+            Self::SetAppVolume => "SetAppVolume",
+            Self::MuteAllExceptActiveApp => "MuteAllExceptActiveApp",
+            Self::UnmuteAllApps => "UnmuteAllApps",
+            Self::MediaPlayPause => "MediaPlayPause",
+            Self::MediaNextTrack => "MediaNextTrack",
+            Self::MediaPreviousTrack => "MediaPreviousTrack",
+            Self::ShowNowPlaying => "ShowNowPlaying",
+            Self::NextOutputDevice => "NextOutputDevice",
+            Self::PreviousOutputDevice => "PreviousOutputDevice",
             Self::OpenSettings => "OpenSettings",
+            Self::OpenDevices => "OpenDevices",
         }
     }
 
@@ -516,6 +656,11 @@ impl HotkeyAction {
             "HoldToToggle" => Self::HoldToToggle,
             "HoldToMute" => Self::HoldToMute,
             "HoldToUnmute" => Self::HoldToUnmute,
+            "ToggleDeafen" => Self::ToggleDeafen,
+            "HoldToDeafen" => Self::HoldToDeafen,
+            "ToggleMicListen" => Self::ToggleMicListen,
+            "HoldToMicListen" => Self::HoldToMicListen,
+            "ToggleOverlayVisibility" => Self::ToggleOverlayVisibility,
             "SetDefaultInputDevice" => Self::SetDefaultInputDevice,
             "SetDefaultOutputDevice" => Self::SetDefaultOutputDevice,
             "ToggleDefaultInputDevice" => Self::ToggleDefaultInputDevice,
@@ -523,7 +668,24 @@ impl HotkeyAction {
             "SetVolume" => Self::SetVolume,
             "IncreaseVolume" => Self::IncreaseVolume,
             "DecreaseVolume" => Self::DecreaseVolume,
+            "ToggleOutputMute" => Self::ToggleOutputMute,
+            "ToggleOutputDuck" => Self::ToggleOutputDuck,
+            "HoldToDuckOutput" => Self::HoldToDuckOutput,
+            "OpenVolumePopup" => Self::OpenVolumePopup,
+            "ToggleAppMute" => Self::ToggleAppMute,
+            "IncreaseAppVolume" => Self::IncreaseAppVolume,
+            "DecreaseAppVolume" => Self::DecreaseAppVolume,
+            "SetAppVolume" => Self::SetAppVolume,
+            "MuteAllExceptActiveApp" => Self::MuteAllExceptActiveApp,
+            "UnmuteAllApps" => Self::UnmuteAllApps,
+            "MediaPlayPause" => Self::MediaPlayPause,
+            "MediaNextTrack" => Self::MediaNextTrack,
+            "MediaPreviousTrack" => Self::MediaPreviousTrack,
+            "ShowNowPlaying" => Self::ShowNowPlaying,
+            "NextOutputDevice" => Self::NextOutputDevice,
+            "PreviousOutputDevice" => Self::PreviousOutputDevice,
             "OpenSettings" => Self::OpenSettings,
+            "OpenDevices" => Self::OpenDevices,
             _ => Self::ToggleMute,
         }
     }
@@ -537,6 +699,8 @@ impl HotkeyAction {
                 | Self::HoldToToggle
                 | Self::HoldToMute
                 | Self::HoldToUnmute
+                | Self::ToggleMicListen
+                | Self::HoldToMicListen
                 | Self::SetDefaultInputDevice
                 | Self::SetDefaultOutputDevice
                 | Self::ToggleDefaultInputDevice
@@ -544,6 +708,12 @@ impl HotkeyAction {
                 | Self::SetVolume
                 | Self::IncreaseVolume
                 | Self::DecreaseVolume
+                | Self::ToggleOutputDuck
+                | Self::HoldToDuckOutput
+                | Self::ToggleAppMute
+                | Self::IncreaseAppVolume
+                | Self::DecreaseAppVolume
+                | Self::SetAppVolume
         )
     }
 
@@ -560,8 +730,51 @@ impl HotkeyAction {
     pub fn needs_second_target(self) -> bool {
         matches!(
             self,
+            Self::ToggleDefaultInputDevice
+                | Self::ToggleDefaultOutputDevice
+                | Self::IncreaseAppVolume
+                | Self::DecreaseAppVolume
+                | Self::SetAppVolume
+        )
+    }
+
+    pub fn needs_second_device_target(self) -> bool {
+        matches!(
+            self,
             Self::ToggleDefaultInputDevice | Self::ToggleDefaultOutputDevice
         )
+    }
+
+    pub fn uses_app_target(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleAppMute
+                | Self::IncreaseAppVolume
+                | Self::DecreaseAppVolume
+                | Self::SetAppVolume
+        )
+    }
+
+    pub fn uses_volume_target(self) -> bool {
+        matches!(
+            self,
+            Self::SetVolume
+                | Self::IncreaseVolume
+                | Self::DecreaseVolume
+                | Self::ToggleOutputDuck
+                | Self::HoldToDuckOutput
+        )
+    }
+
+    pub fn uses_volume_second_target(self) -> bool {
+        matches!(
+            self,
+            Self::IncreaseAppVolume | Self::DecreaseAppVolume | Self::SetAppVolume
+        )
+    }
+
+    pub fn uses_mic_only_target(self) -> bool {
+        matches!(self, Self::ToggleMicListen | Self::HoldToMicListen)
     }
 
     pub fn is_mute(self) -> bool {
@@ -579,8 +792,54 @@ impl HotkeyAction {
     pub fn is_hold(self) -> bool {
         matches!(
             self,
-            Self::HoldToToggle | Self::HoldToMute | Self::HoldToUnmute
+            Self::HoldToToggle
+                | Self::HoldToMute
+                | Self::HoldToUnmute
+                | Self::HoldToDeafen
+                | Self::HoldToMicListen
+                | Self::HoldToDuckOutput
         )
+    }
+
+    pub fn module(self) -> HotkeyModule {
+        match self {
+            Self::ToggleMute
+            | Self::Mute
+            | Self::Unmute
+            | Self::HoldToToggle
+            | Self::HoldToMute
+            | Self::HoldToUnmute
+            | Self::ToggleMicListen
+            | Self::HoldToMicListen
+            | Self::ToggleOverlayVisibility
+            | Self::SetDefaultInputDevice
+            | Self::ToggleDefaultInputDevice => HotkeyModule::Microphone,
+            Self::SetDefaultOutputDevice
+            | Self::ToggleDefaultOutputDevice
+            | Self::SetVolume
+            | Self::IncreaseVolume
+            | Self::DecreaseVolume
+            | Self::ToggleOutputMute
+            | Self::ToggleOutputDuck
+            | Self::HoldToDuckOutput
+            | Self::OpenVolumePopup
+            | Self::ToggleAppMute
+            | Self::IncreaseAppVolume
+            | Self::DecreaseAppVolume
+            | Self::SetAppVolume
+            | Self::MuteAllExceptActiveApp
+            | Self::UnmuteAllApps
+            | Self::NextOutputDevice
+            | Self::PreviousOutputDevice => HotkeyModule::Volume,
+            Self::OpenSettings
+            | Self::OpenDevices
+            | Self::ToggleDeafen
+            | Self::HoldToDeafen
+            | Self::MediaPlayPause
+            | Self::MediaNextTrack
+            | Self::MediaPreviousTrack
+            | Self::ShowNowPlaying => HotkeyModule::System,
+        }
     }
 }
 
@@ -615,6 +874,16 @@ impl Default for HotkeyAction {
 impl HotkeyBinding {
     fn is_bound(&self) -> bool {
         self.gamepad.is_some() || !self.shortcut.is_empty()
+    }
+
+    fn same_action_and_input(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.action == other.action
+            && self.shortcut == other.shortcut
+            && self.gamepad == other.gamepad
+            && self.ignore_modifiers == other.ignore_modifiers
+            && self.target == other.target
+            && self.target_2 == other.target_2
     }
 }
 
@@ -652,6 +921,10 @@ struct Config {
     hotkeys: Vec<HotkeyBinding>,
     #[serde(default)]
     hotkeys_paused: bool,
+    /// The last welcome screen lets the user try the hotkey before the flow
+    /// is marked complete. Cleared by `complete_welcome`.
+    #[serde(default)]
+    welcome_hotkey_trial: bool,
     #[serde(default)]
     startup: StartupSettings,
     #[serde(default)]
@@ -666,6 +939,10 @@ struct Config {
     tray_icon: TrayIconConfig,
     #[serde(default)]
     advanced: AdvancedSettings,
+    #[serde(default)]
+    modules: ModulesConfig,
+    #[serde(default)]
+    volume: VolumeConfig,
 }
 
 impl Default for Config {
@@ -675,6 +952,7 @@ impl Default for Config {
             shortcut: Shortcut::default(),
             hotkeys: vec![HotkeyBinding::default()],
             hotkeys_paused: false,
+            welcome_hotkey_trial: false,
             startup: StartupSettings::default(),
             sound_settings: SoundSettings::default(),
             hold_to_mute: HoldToMuteSettings::default(),
@@ -682,6 +960,8 @@ impl Default for Config {
             overlay: OverlayConfig::default(),
             tray_icon: TrayIconConfig::default(),
             advanced: AdvancedSettings::default(),
+            modules: ModulesConfig::default(),
+            volume: VolumeConfig::default(),
         }
     }
 }
@@ -690,12 +970,18 @@ impl Default for Config {
 pub struct StartupSettings {
     #[serde(default = "default_launch_on_startup")]
     pub launch_on_startup: bool,
+    /// Start elevated so low-level hooks still run while an administrator
+    /// window is focused. When launch-on-startup is also on, autostart is a
+    /// highest-privileges scheduled task instead of the HKCU Run key.
+    #[serde(default)]
+    pub run_as_administrator: bool,
 }
 
 impl Default for StartupSettings {
     fn default() -> Self {
         Self {
             launch_on_startup: default_launch_on_startup(),
+            run_as_administrator: false,
         }
     }
 }
@@ -713,6 +999,8 @@ pub struct AdvancedSettings {
     #[serde(default)]
     pub set_mic_volume_to_zero_on_mute: bool,
     #[serde(default)]
+    pub block_bluetooth_handsfree: bool,
+    #[serde(default)]
     pub ungroup_tray_devices: bool,
     #[serde(default = "default_audio_device_name_display")]
     pub audio_device_name_display: String,
@@ -720,6 +1008,14 @@ pub struct AdvancedSettings {
     pub enable_mica: bool,
     #[serde(default = "default_indicator_device")]
     pub indicator_device: String,
+    #[serde(default = "default_show_disabled_devices")]
+    pub show_disabled_devices: bool,
+    #[serde(default)]
+    pub show_disconnected_devices: bool,
+    #[serde(default)]
+    pub separate_communication_device: bool,
+    #[serde(default = "default_tray_devices_target")]
+    pub tray_devices_target: String,
 }
 
 impl Default for AdvancedSettings {
@@ -728,12 +1024,28 @@ impl Default for AdvancedSettings {
             disable_tray_double_click_settings: false,
             disable_auto_updates: false,
             set_mic_volume_to_zero_on_mute: false,
+            block_bluetooth_handsfree: false,
             ungroup_tray_devices: false,
             audio_device_name_display: default_audio_device_name_display(),
             enable_mica: default_enable_mica(),
             indicator_device: default_indicator_device(),
+            show_disabled_devices: default_show_disabled_devices(),
+            show_disconnected_devices: false,
+            separate_communication_device: false,
+            tray_devices_target: default_tray_devices_target(),
         }
     }
+}
+
+pub const TRAY_DEVICES_TARGET_APP: &str = "app";
+pub const TRAY_DEVICES_TARGET_WINDOWS: &str = "windows";
+
+fn default_tray_devices_target() -> String {
+    TRAY_DEVICES_TARGET_APP.to_string()
+}
+
+fn default_show_disabled_devices() -> bool {
+    true
 }
 
 fn default_audio_device_name_display() -> String {
@@ -796,30 +1108,54 @@ struct AppState {
     overlay: OverlayConfig,
     tray_icon: TrayIconConfig,
     advanced: AdvancedSettings,
+    modules: ModulesConfig,
+    volume: VolumeConfig,
+    output_volume: OutputVolumeState,
+    /// False until the first render-endpoint read. Device-change events start after that.
+    output_volume_seeded: bool,
     welcome_completed: bool,
+    welcome_hotkey_trial: bool,
     modifiers: ModifierState,
-    muted: bool,
+    muted: Option<bool>,
     mute_failure: Option<MuteFailureNotice>,
+    overlay_visible_until: Option<Instant>,
     shortcut_down: bool,
     hotkeys_down: HashSet<String>,
+    keyboard_holds_released: HashSet<String>,
     mouse_buttons_down: HashSet<u32>,
     gamepad_inputs_down: HashSet<GamepadInput>,
     gamepad_hotkeys_down: HashSet<String>,
-    active_hold_hotkeys: HashMap<String, ActiveHoldHotkey>,
-    last_auto_mute_input_tick: u32,
-    auto_muted_by_inactivity: bool,
-    auto_mute_cursor_position: POINT,
+    active_hold_hotkeys: Vec<ActiveHoldHotkey>,
+    deafen_restore: Option<DeafenRestore>,
+    active_deafen_holds: Vec<ActiveDeafenHold>,
+    ducked_output: Option<DuckedOutput>,
+    active_output_duck_holds: Vec<ActiveOutputDuckHold>,
+    active_mic_listen_holds: Vec<ActiveMicListenHold>,
+    pending_hold_remutes: HashMap<String, MuteRetry>,
+    last_auto_mute_attempt: Option<(String, InputActivity)>,
+    auto_muted_endpoint: Option<String>,
+    voice_live_since_ms: Option<u64>,
+    speech_mute_retry: Option<MuteRetry>,
     config_modified: Option<SystemTime>,
     mic_in_use: bool,
     available_update: Option<updater::UpdateInfo>,
 }
 
 struct AudioNotificationRegistration {
+    hwnd: HWND,
     enumerator: IMMDeviceEnumerator,
     endpoint_callback: IMMNotificationClient,
     volume_callback: IAudioEndpointVolumeCallback,
     volume: Option<IAudioEndpointVolume>,
     device_id: Option<String>,
+    render_volume_callback: Option<IAudioEndpointVolumeCallback>,
+    render_volume: Option<IAudioEndpointVolume>,
+    render_device_id: Option<String>,
+    render_device_name: Option<String>,
+    render_form_factor: audio_devices::EndpointFormFactorKind,
+    render_generation: u64,
+    properties_volume: Option<(String, IAudioEndpointVolume)>,
+    properties_callback: IAudioEndpointVolumeCallback,
 }
 
 impl AudioNotificationRegistration {
@@ -828,34 +1164,55 @@ impl AudioNotificationRegistration {
         let endpoint_callback: IMMNotificationClient =
             windows_core::ComObject::new(AudioDeviceNotificationSink { hwnd }).into_interface();
         let volume_callback: IAudioEndpointVolumeCallback =
-            windows_core::ComObject::new(AudioEndpointVolumeSink { hwnd }).into_interface();
+            windows_core::ComObject::new(AudioEndpointVolumeSink {
+                hwnd,
+                message: WM_AUDIO_MUTE_STATE_CHANGED,
+            })
+            .into_interface();
         unsafe {
             enumerator
                 .RegisterEndpointNotificationCallback(&endpoint_callback)
                 .context("register audio endpoint notification callback")?;
         }
 
-        let mut registration = Self {
+        Ok(Self {
+            hwnd,
             enumerator,
             endpoint_callback,
             volume_callback,
             volume: None,
             device_id: None,
-        };
-
-        if let Err(err) = registration.rebind_indicator_capture_volume() {
-            registration.unregister_endpoint_callback();
-            return Err(err);
-        }
-
-        Ok(registration)
+            render_volume_callback: None,
+            render_volume: None,
+            render_device_id: None,
+            render_device_name: None,
+            render_form_factor: audio_devices::EndpointFormFactorKind::Other,
+            render_generation: 0,
+            properties_volume: None,
+            properties_callback: windows_core::ComObject::new(AudioEndpointVolumeSink {
+                hwnd,
+                message: WM_DEVICE_PROPERTIES_CHANGED,
+            })
+            .into_interface(),
+        })
     }
 
     fn rebind_indicator_capture_volume(&mut self) -> Result<()> {
         let indicator_id = current_indicator_device_id();
-        let device = unsafe { capture_device(&self.enumerator, indicator_id.as_deref())? };
+        let device = match unsafe { capture_device(&self.enumerator, indicator_id.as_deref()) } {
+            Ok(device) => device,
+            Err(err) => {
+                self.unregister_volume_callback();
+                return Err(err);
+            }
+        };
         let device_id = unsafe { endpoint_device_id(&device)? };
-        if self.device_id.as_deref() == Some(device_id.as_str()) {
+        if self.device_id.as_deref() == Some(device_id.as_str())
+            && self
+                .volume
+                .as_ref()
+                .is_some_and(|volume| unsafe { volume.GetMute() }.is_ok())
+        {
             return Ok(());
         }
 
@@ -885,8 +1242,37 @@ impl AudioNotificationRegistration {
     }
 
     fn shutdown(mut self) {
+        self.clear_properties_volume();
+        self.unregister_render_volume_callback();
         self.unregister_volume_callback();
         self.unregister_endpoint_callback();
+    }
+
+    fn clear_properties_volume(&mut self) {
+        if let Some((_, volume)) = self.properties_volume.take() {
+            unsafe {
+                let _ = volume.UnregisterControlChangeNotify(&self.properties_callback);
+            }
+        }
+    }
+
+    fn watch_properties_volume(&mut self, id: Option<&str>) -> Result<()> {
+        if self.properties_volume.as_ref().map(|(id, _)| id.as_str()) == id {
+            return Ok(());
+        }
+        self.clear_properties_volume();
+        if let Some(id) = id {
+            let wide_id = wide(id);
+            let volume: IAudioEndpointVolume = unsafe {
+                let device = self.enumerator.GetDevice(PCWSTR(wide_id.as_ptr()))?;
+                device.Activate(CLSCTX_ALL, None)?
+            };
+            unsafe {
+                volume.RegisterControlChangeNotify(&self.properties_callback)?;
+            }
+            self.properties_volume = Some((id.to_owned(), volume));
+        }
+        Ok(())
     }
 
     fn unregister_volume_callback(&mut self) {
@@ -915,13 +1301,14 @@ impl AudioNotificationRegistration {
 #[windows_core::implement(IAudioEndpointVolumeCallback)]
 struct AudioEndpointVolumeSink {
     hwnd: HWND,
+    message: u32,
 }
 
 impl windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolumeCallback_Impl
     for AudioEndpointVolumeSink_Impl
 {
     fn OnNotify(&self, _pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        post_audio_window_message(self.hwnd, WM_AUDIO_MUTE_STATE_CHANGED);
+        post_audio_window_message(self.hwnd, self.message);
         Ok(())
     }
 }
@@ -960,11 +1347,15 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for AudioDeviceNot
     fn OnDefaultDeviceChanged(
         &self,
         flow: EDataFlow,
-        _role: ERole,
+        role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows::core::Result<()> {
         if flow == eCapture {
             self.post_rebind();
+        } else if flow == eRender && role == eConsole {
+            // One shot per switch: SetDefaultEndpoint updates all three roles,
+            // and only the console role matches the endpoint we watch.
+            post_audio_window_message(self.hwnd, WM_OUTPUT_DEVICE_CHANGED);
         }
         Ok(())
     }
@@ -980,8 +1371,44 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for AudioDeviceNot
 
 #[derive(Clone, Debug)]
 struct ActiveHoldHotkey {
-    target: Option<String>,
-    previous_muted: bool,
+    id: String,
+    endpoints: Vec<(String, bool)>,
+}
+
+#[derive(Clone, Debug)]
+struct DeafenRestore {
+    mic_endpoint: Option<String>,
+    mic_was_muted: bool,
+    output_was_muted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveDeafenHold {
+    id: String,
+    mic_endpoint: Option<(String, bool)>,
+    output_was_muted: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+struct DuckedOutput {
+    device_id: String,
+    previous_level: f32,
+    target_level: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveOutputDuckHold {
+    id: String,
+    device_id: String,
+    previous_level: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveMicListenHold {
+    id: String,
+    endpoint_id: String,
+    previous_enabled: bool,
+    listen_target: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1014,6 +1441,8 @@ struct ModifierState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct OverlayConfig {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_fonts: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_overlay_enabled")]
     pub enabled: bool,
     #[serde(default = "default_overlay_visibility")]
@@ -1036,29 +1465,19 @@ pub struct OverlayConfig {
     pub muted_label: String,
     #[serde(default = "default_overlay_unmuted_label")]
     pub unmuted_label: String,
-    #[serde(default = "default_overlay_text_font")]
-    pub text_font: String,
-    #[serde(default = "default_overlay_text_font_weight")]
-    pub text_font_weight: u16,
     #[serde(default = "default_overlay_variant")]
     pub variant: String,
     #[serde(default = "crate::overlay_icons::default_overlay_icon_pair")]
     pub icon_pair: String,
-    #[serde(default = "default_overlay_icon_style")]
-    pub icon_style: String,
-    #[serde(default = "default_overlay_background_style")]
-    pub background_style: String,
-    #[serde(default = "default_overlay_background_opacity")]
-    pub background_opacity: u8,
-    #[serde(default = "default_overlay_content_opacity")]
-    pub content_opacity: u8,
-    #[serde(default = "default_overlay_border_radius")]
-    pub border_radius: u8,
     /// Per-theme overrides; absent entries retain the theme's original geometry.
     #[serde(default)]
     pub corner_radii: std::collections::BTreeMap<String, u8>,
-    #[serde(default = "default_overlay_show_border")]
-    pub show_border: bool,
+    /// Optional RGB overrides per theme, in normal and muted order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_colors: std::collections::BTreeMap<String, [Option<u32>; 2]>,
+    /// Turns see-through while the pointer is over it (pass-through mode only).
+    #[serde(default = "default_true")]
+    pub fade_on_hover: bool,
     #[serde(default = "default_overlay_behaviour")]
     pub behaviour: String,
     #[serde(default = "default_overlay_single_click")]
@@ -1105,11 +1524,6 @@ pub struct OverlayDisplay {
     pub primary: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SystemFont {
-    pub family: String,
-}
-
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
@@ -1124,17 +1538,12 @@ impl Default for OverlayConfig {
             show_text: false,
             muted_label: default_overlay_muted_label(),
             unmuted_label: default_overlay_unmuted_label(),
-            text_font: default_overlay_text_font(),
-            text_font_weight: default_overlay_text_font_weight(),
             variant: default_overlay_variant(),
             icon_pair: crate::overlay_icons::default_overlay_icon_pair(),
-            icon_style: default_overlay_icon_style(),
-            background_style: default_overlay_background_style(),
-            background_opacity: default_overlay_background_opacity(),
-            content_opacity: default_overlay_content_opacity(),
-            border_radius: default_overlay_border_radius(),
             corner_radii: std::collections::BTreeMap::new(),
-            show_border: default_overlay_show_border(),
+            theme_fonts: Default::default(),
+            theme_colors: Default::default(),
+            fade_on_hover: true,
             behaviour: default_overlay_behaviour(),
             single_click: default_overlay_single_click(),
             double_click: OverlayActionBinding::default(),
@@ -1181,7 +1590,7 @@ fn default_overlay_scale() -> u32 {
 }
 
 fn default_overlay_theme() -> String {
-    crate::gpui_overlay::theme::CUSTOM.to_string()
+    crate::gpui_overlay::theme::DEFAULT_THEME.to_string()
 }
 
 fn default_overlay_muted_label() -> String {
@@ -1192,40 +1601,8 @@ fn default_overlay_unmuted_label() -> String {
     "Microphone on".to_string()
 }
 
-fn default_overlay_text_font() -> String {
-    gpui_overlay::fonts::DEFAULT.to_string()
-}
-
-fn default_overlay_text_font_weight() -> u16 {
-    700
-}
-
 fn default_overlay_variant() -> String {
     "MicIcon".to_string()
-}
-
-fn default_overlay_icon_style() -> String {
-    "Colored".to_string()
-}
-
-fn default_overlay_background_style() -> String {
-    "Dark".to_string()
-}
-
-fn default_overlay_background_opacity() -> u8 {
-    90
-}
-
-fn default_overlay_content_opacity() -> u8 {
-    100
-}
-
-fn default_overlay_border_radius() -> u8 {
-    6
-}
-
-fn default_overlay_show_border() -> bool {
-    true
 }
 
 fn default_overlay_behaviour() -> String {
@@ -1238,75 +1615,6 @@ fn default_overlay_single_click() -> OverlayActionBinding {
         target: None,
         target_2: None,
     }
-}
-
-pub fn system_fonts() -> Vec<SystemFont> {
-    let mut families = Vec::<String>::new();
-    unsafe {
-        let hdc = CreateCompatibleDC(None);
-        if !hdc.0.is_null() {
-            let mut logfont = LOGFONTW {
-                lfCharSet: DEFAULT_CHARSET,
-                ..Default::default()
-            };
-            let _ = EnumFontFamiliesExW(
-                hdc,
-                &mut logfont,
-                Some(collect_system_font),
-                LPARAM(&mut families as *mut _ as isize),
-                0,
-            );
-            let _ = DeleteDC(hdc);
-        }
-    }
-
-    families.extend(
-        gpui_overlay::fonts::FAMILIES
-            .iter()
-            .map(|family| (*family).to_string()),
-    );
-    families.sort_by_key(|family| family.to_ascii_lowercase());
-    families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-
-    if families.is_empty() {
-        families = vec![
-            "Segoe UI".to_string(),
-            "Arial".to_string(),
-            "Calibri".to_string(),
-            "Tahoma".to_string(),
-            "Verdana".to_string(),
-        ];
-    }
-
-    families
-        .into_iter()
-        .map(|family| SystemFont { family })
-        .collect()
-}
-
-unsafe extern "system" fn collect_system_font(
-    logfont: *const LOGFONTW,
-    _text_metric: *const TEXTMETRICW,
-    _font_type: u32,
-    lparam: LPARAM,
-) -> i32 {
-    if logfont.is_null() || lparam.0 == 0 {
-        return 1;
-    }
-
-    let families = unsafe { &mut *(lparam.0 as *mut Vec<String>) };
-    let face = unsafe { wide_buf_to_string(&(*logfont).lfFaceName) };
-    if face.is_empty() || face.starts_with('@') {
-        return 1;
-    }
-
-    families.push(face);
-    1
-}
-
-fn wide_buf_to_string(buf: &[u16]) -> String {
-    let len = buf.iter().position(|ch| *ch == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len]).trim().to_string()
 }
 
 pub fn overlay_displays() -> Vec<OverlayDisplay> {
@@ -1552,6 +1860,417 @@ fn default_sound_theme() -> String {
     "8bit".to_string()
 }
 
+fn default_volume_sound_settings() -> SoundSettings {
+    SoundSettings {
+        enabled: false,
+        mute_theme: "soft".to_string(),
+        unmute_theme: "soft".to_string(),
+        ..SoundSettings::default()
+    }
+}
+
+fn default_module_microphone() -> bool {
+    true
+}
+
+fn default_module_volume() -> bool {
+    false
+}
+
+fn default_volume_wheel_step() -> u8 {
+    2
+}
+
+fn default_volume_click_left() -> VolumeClickAction {
+    VolumeClickAction::Popup
+}
+
+fn default_volume_click_double() -> VolumeClickAction {
+    VolumeClickAction::OpenMixer
+}
+
+fn default_volume_click_middle() -> VolumeClickAction {
+    VolumeClickAction::ToggleMute
+}
+
+fn default_volume_tray_enabled() -> bool {
+    true
+}
+
+fn default_ring_clockwise() -> bool {
+    true
+}
+
+fn default_volume_tray_color() -> String {
+    "#5CA8FF".to_string()
+}
+
+fn default_volume_osd_enabled() -> bool {
+    true
+}
+
+fn default_volume_osd_theme() -> String {
+    default_overlay_theme()
+}
+
+fn default_volume_osd_display() -> String {
+    VOLUME_OSD_DISPLAY_CURSOR.to_string()
+}
+
+fn default_volume_osd_position_x() -> f32 {
+    50.0
+}
+
+fn default_volume_osd_position_y() -> f32 {
+    92.0
+}
+
+fn default_volume_osd_duration_ms() -> u32 {
+    1_500
+}
+
+fn default_volume_osd_show_on_device_change() -> bool {
+    true
+}
+
+/// Existing installs omit this object: microphone stays on, volume stays off.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModulesConfig {
+    #[serde(default = "default_module_microphone")]
+    pub microphone: bool,
+    #[serde(default = "default_module_volume")]
+    pub volume: bool,
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            microphone: default_module_microphone(),
+            volume: default_module_volume(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum WheelZone {
+    Off,
+    #[default]
+    TrayIcon,
+    NotificationArea,
+    Taskbar,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VolumeWheelConfig {
+    #[serde(default)]
+    pub zone: WheelZone,
+    #[serde(default = "default_volume_wheel_step")]
+    pub step_percent: u8,
+    /// The wheel over an app's taskbar button changes that app's volume.
+    #[serde(default = "default_true")]
+    pub app_buttons: bool,
+}
+
+impl Default for VolumeWheelConfig {
+    fn default() -> Self {
+        Self {
+            zone: WheelZone::default(),
+            step_percent: default_volume_wheel_step(),
+            app_buttons: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VolumeClickAction {
+    #[default]
+    None,
+    Popup,
+    ToggleMute,
+    OpenMixer,
+    OpenSoundSettings,
+    NextOutputDevice,
+    OpenSettings,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VolumeClicksConfig {
+    #[serde(default = "default_volume_click_left")]
+    pub left: VolumeClickAction,
+    #[serde(default = "default_volume_click_double")]
+    pub double: VolumeClickAction,
+    #[serde(default = "default_volume_click_middle")]
+    pub middle: VolumeClickAction,
+}
+
+impl Default for VolumeClicksConfig {
+    fn default() -> Self {
+        Self {
+            left: default_volume_click_left(),
+            double: default_volume_click_double(),
+            middle: default_volume_click_middle(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VolumeTraySkin {
+    #[default]
+    Rings,
+    Digits,
+    Bar,
+    Speaker,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+/// Same choices as the microphone icon's color.
+pub enum TrayColorMode {
+    /// Green level, red when muted (like the mic status colors).
+    #[serde(alias = "Custom")]
+    Colored,
+    /// Taskbar ink only.
+    Monochrome,
+    /// Windows accent (WinUI accent fill).
+    #[default]
+    #[serde(alias = "Accent")]
+    SystemColor,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VolumeTrayIconConfig {
+    #[serde(default = "default_volume_tray_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub skin: VolumeTraySkin,
+    #[serde(default)]
+    pub color: TrayColorMode,
+    #[serde(default = "default_volume_tray_color")]
+    pub custom_color: String,
+    /// Rings skin: where the arc starts.
+    #[serde(default)]
+    pub ring_start: RingStart,
+    /// Rings skin: the arc grows clockwise.
+    #[serde(default = "default_ring_clockwise")]
+    pub ring_clockwise: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum RingStart {
+    #[default]
+    Top,
+    Bottom,
+}
+
+impl Default for VolumeTrayIconConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_volume_tray_enabled(),
+            skin: VolumeTraySkin::default(),
+            color: TrayColorMode::default(),
+            custom_color: default_volume_tray_color(),
+            ring_start: RingStart::default(),
+            ring_clockwise: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VolumeOsdVisibility {
+    #[default]
+    OnChange,
+    OnChangeAndWhileMuted,
+}
+
+/// Only overrides are persisted. Each role otherwise keeps the theme's typography.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OverlayFonts {
+    pub main: Option<String>,
+    pub secondary: Option<String>,
+}
+
+/// Popup shown when the output volume changes. `display` uses the same ids as
+/// [`OverlayConfig::display`], plus [`VOLUME_OSD_DISPLAY_CURSOR`].
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VolumeOsdConfig {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_fonts: std::collections::BTreeMap<String, OverlayFonts>,
+    /// Also takes the keyboard volume keys, so the Windows flyout never shows
+    /// next to this OSD.
+    #[serde(default = "default_volume_osd_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_volume_osd_theme")]
+    pub theme: String,
+    #[serde(default = "default_volume_osd_display")]
+    pub display: String,
+    #[serde(default = "default_volume_osd_position_x")]
+    pub position_x: f32,
+    #[serde(default = "default_volume_osd_position_y")]
+    pub position_y: f32,
+    #[serde(default = "default_volume_osd_duration_ms")]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub visibility: VolumeOsdVisibility,
+    #[serde(default = "default_volume_osd_show_on_device_change")]
+    pub show_on_device_change: bool,
+    /// Caps, Num and Scroll Lock toggles show in the OSD.
+    #[serde(default = "default_true")]
+    pub show_on_lock_keys: bool,
+    /// Size scale in percent, like the mic overlay's.
+    #[serde(default = "default_volume_osd_scale")]
+    pub scale: u32,
+    /// Per-theme corner radius overrides, like `OverlayConfig::corner_radii`.
+    #[serde(default)]
+    pub corner_radii: std::collections::BTreeMap<String, u8>,
+    /// Optional RGB overrides per theme, in normal and muted order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub theme_colors: std::collections::BTreeMap<String, [Option<u32>; 2]>,
+    /// Turns see-through while the pointer is over it.
+    #[serde(default = "default_true")]
+    pub fade_on_hover: bool,
+}
+
+fn default_volume_osd_scale() -> u32 {
+    100
+}
+
+impl Default for VolumeOsdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_volume_osd_enabled(),
+            theme: default_volume_osd_theme(),
+            display: default_volume_osd_display(),
+            position_x: default_volume_osd_position_x(),
+            position_y: default_volume_osd_position_y(),
+            duration_ms: default_volume_osd_duration_ms(),
+            visibility: VolumeOsdVisibility::default(),
+            show_on_device_change: default_volume_osd_show_on_device_change(),
+            show_on_lock_keys: true,
+            scale: default_volume_osd_scale(),
+            corner_radii: Default::default(),
+            theme_fonts: Default::default(),
+            theme_colors: Default::default(),
+            fade_on_hover: true,
+        }
+    }
+}
+
+/// The music widget: the playing track in the volume OSD's look.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MusicConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// A play/pause (or stop) media key shows the track and its new state.
+    #[serde(default = "default_true")]
+    pub on_play_pause: bool,
+    /// A next/previous media key shows the track it switched to.
+    #[serde(default = "default_true")]
+    pub on_skip: bool,
+    /// The playlist moving on by itself shows the next song.
+    #[serde(default = "default_true")]
+    pub up_next: bool,
+    /// The volume OSD shows the playing track above its meter.
+    #[serde(default = "default_true")]
+    pub on_volume_change: bool,
+    #[serde(default = "default_music_duration_ms")]
+    pub duration_ms: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_music_duration_ms() -> u32 {
+    3_000
+}
+
+impl Default for MusicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_play_pause: true,
+            on_skip: true,
+            up_next: true,
+            on_volume_change: true,
+            duration_ms: default_music_duration_ms(),
+        }
+    }
+}
+
+/// Output-volume settings. `sound` matches [`SoundSettings`] so the sounds UI
+/// can bind the same controls; `enabled` defaults to false when the object is absent.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VolumeConfig {
+    #[serde(default)]
+    pub wheel: VolumeWheelConfig,
+    #[serde(default)]
+    pub clicks: VolumeClicksConfig,
+    #[serde(default)]
+    pub tray_icon: VolumeTrayIconConfig,
+    #[serde(default)]
+    pub osd: VolumeOsdConfig,
+    #[serde(default)]
+    pub music: MusicConfig,
+    #[serde(default = "default_volume_sound_settings")]
+    pub sound: SoundSettings,
+    #[serde(default)]
+    pub popup: VolumePopupConfig,
+    /// Endpoint ids. Empty means cycle every active render device.
+    #[serde(default)]
+    pub favorite_output_devices: Vec<String>,
+}
+
+impl Default for VolumeConfig {
+    fn default() -> Self {
+        Self {
+            wheel: VolumeWheelConfig::default(),
+            clicks: VolumeClicksConfig::default(),
+            tray_icon: VolumeTrayIconConfig::default(),
+            osd: VolumeOsdConfig::default(),
+            music: MusicConfig::default(),
+            sound: default_volume_sound_settings(),
+            popup: VolumePopupConfig::default(),
+            favorite_output_devices: Vec::new(),
+        }
+    }
+}
+
+/// Row style of the volume slider popup.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VolumePopupLayout {
+    /// Icon, slider and number on one line; app names in tooltips.
+    #[default]
+    Compact,
+    /// App name and number above a full-width slider.
+    Labeled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VolumePopupConfig {
+    #[serde(default)]
+    pub layout: VolumePopupLayout,
+    /// Device name as a small header above the device slider.
+    #[serde(default = "default_volume_popup_device_header")]
+    pub device_header: bool,
+    /// Device slider under the app list instead of above it.
+    #[serde(default)]
+    pub device_at_bottom: bool,
+}
+
+fn default_volume_popup_device_header() -> bool {
+    true
+}
+
+impl Default for VolumePopupConfig {
+    fn default() -> Self {
+        Self {
+            layout: VolumePopupLayout::default(),
+            device_header: default_volume_popup_device_header(),
+            device_at_bottom: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HoldToMuteSettings {
     #[serde(default = "default_hold_to_mute_play_sounds")]
@@ -1595,6 +2314,12 @@ pub struct AutoMuteSettings {
     #[serde(default = "default_auto_mute_after_inactivity_minutes")]
     pub after_inactivity_minutes: u16,
     #[serde(default)]
+    pub after_silence_enabled: bool,
+    #[serde(default = "default_silence_seconds")]
+    pub after_silence_seconds: u16,
+    #[serde(default = "default_true")]
+    pub speech_only_when_in_use: bool,
+    #[serde(default)]
     pub unmute_on_activity: bool,
     #[serde(default = "default_auto_mute_play_sounds")]
     pub play_sounds: bool,
@@ -1606,10 +2331,17 @@ impl Default for AutoMuteSettings {
             mute_on_startup: false,
             after_inactivity_enabled: false,
             after_inactivity_minutes: default_auto_mute_after_inactivity_minutes(),
+            after_silence_enabled: false,
+            after_silence_seconds: default_silence_seconds(),
+            speech_only_when_in_use: true,
             unmute_on_activity: false,
             play_sounds: default_auto_mute_play_sounds(),
         }
     }
+}
+
+fn default_silence_seconds() -> u16 {
+    5
 }
 
 fn default_auto_mute_after_inactivity_minutes() -> u16 {
@@ -1640,6 +2372,7 @@ pub struct AudioDevice {
     pub name: String,
     pub system_name: String,
     pub is_default: bool,
+    pub form_factor: audio_devices::EndpointFormFactorKind,
 }
 
 impl MicDevice {
@@ -1678,6 +2411,16 @@ impl WindowsAccent {
                 .filter(|accent| *accent != (0, 0, 0))
                 .unwrap_or(fallback.accent),
         }
+    }
+
+    /// WinUI `AccentFillColorDefault`: `SystemAccentColorLight2` on dark
+    /// surfaces, `SystemAccentColorDark1` on light ones. Windows precomputes
+    /// these shades in `Explorer\Accent\AccentPalette`; fall back to the base
+    /// accent when the palette is missing.
+    pub fn fill(self, light_surface: bool) -> (u8, u8, u8) {
+        read_accent_palette()
+            .map(|palette| palette[if light_surface { 4 } else { 1 }])
+            .unwrap_or(self.accent)
     }
 
     pub fn css_vars(self) -> String {
@@ -1721,6 +2464,33 @@ fn read_registry_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
     }
 }
 
+/// `AccentPalette`: Light3, Light2, Light1, Accent, Dark1, Dark2, Dark3, then
+/// one unused entry; RGBA bytes each.
+fn read_accent_palette() -> Option<[(u8, u8, u8); 7]> {
+    let mut data = [0u8; 32];
+    let mut data_size = data.len() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"),
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr() as *mut c_void),
+            Some(&mut data_size),
+        )
+    };
+    if status != ERROR_SUCCESS || data_size < 28 {
+        return None;
+    }
+    let mut palette = [(0u8, 0u8, 0u8); 7];
+    for (index, color) in palette.iter_mut().enumerate() {
+        let i = index * 4;
+        *color = (data[i], data[i + 1], data[i + 2]);
+    }
+    Some(palette)
+}
+
 fn windows_accent_to_rgb(value: u32) -> (u8, u8, u8) {
     (
         (value & 0xff) as u8,
@@ -1758,19 +2528,33 @@ impl Default for AppState {
             overlay: config.overlay,
             tray_icon: config.tray_icon,
             advanced: config.advanced,
+            modules: config.modules,
+            volume: config.volume,
+            output_volume: OutputVolumeState::default(),
+            output_volume_seeded: false,
             welcome_completed: config.welcome_completed,
+            welcome_hotkey_trial: config.welcome_hotkey_trial,
             modifiers: ModifierState::default(),
-            muted: false,
+            muted: None,
             mute_failure: None,
+            overlay_visible_until: None,
             shortcut_down: false,
             hotkeys_down: HashSet::new(),
+            keyboard_holds_released: HashSet::new(),
             mouse_buttons_down: HashSet::new(),
             gamepad_inputs_down: HashSet::new(),
             gamepad_hotkeys_down: HashSet::new(),
-            active_hold_hotkeys: HashMap::new(),
-            last_auto_mute_input_tick: 0,
-            auto_muted_by_inactivity: false,
-            auto_mute_cursor_position: POINT::default(),
+            active_hold_hotkeys: Vec::new(),
+            deafen_restore: None,
+            active_deafen_holds: Vec::new(),
+            ducked_output: None,
+            active_output_duck_holds: Vec::new(),
+            active_mic_listen_holds: Vec::new(),
+            pending_hold_remutes: HashMap::new(),
+            last_auto_mute_attempt: None,
+            auto_muted_endpoint: None,
+            voice_live_since_ms: None,
+            speech_mute_retry: None,
             config_modified: config_modified_time(),
             mic_in_use: false,
             available_update: None,
