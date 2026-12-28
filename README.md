@@ -5,7 +5,7 @@
 <h1 align="center">silence!</h1>
 
 <p align="center">
-  <b>Free, open-source microphone mute control for Windows with multi-action hotkeys, gamepad input, hold actions, auto-mute, overlay feedback, sounds, tray controls, and device switching.</b>
+  <b>Free, open-source microphone and volume controls for Windows. Mute your mic across apps, adjust individual apps from the taskbar and control media with global shortcuts.</b>
 </p>
 
 <p align="center">
@@ -27,19 +27,18 @@
 
 ## Overview
 
-`silence!` is a Windows microphone mute utility built for fast, reliable control from anywhere. Mute a specific microphone or every active microphone with keyboard, mouse, or gamepad input, then confirm the state with tray icons, sounds, and an on-screen overlay.
+Choose microphone controls, volume controls, or both. Settings apply immediately and the app runs in the Windows tray.
 
-`silence! v2` is a Rust rebuild focused on more control, cleaner settings, live updates, and much less disk/RAM usage.
+## What's new in v3
 
-## What's new in v2
+- Scroll over an app on the taskbar to change its volume, or use the tray mixer.
+- Use hotkeys for app volume, ducking, media playback and hold-to-listen mic monitoring.
+- Show track titles, artists and cover art alongside volume changes.
+- Customize microphone and volume overlays with live theme and font previews.
+- Mute all microphones after a pause in speech with optional on-device detection.
+- Adjust balance, enhancements and spatial audio on supported devices.
 
-- Rebuilt with Rust and a native GPUI settings UI
-- Tiny footprint: about **20MB for the app plus bundled assets** and **under 10MB RAM** during normal work
-- Device management: Bind hotkey to switch to/between Output/Input devices or use new tray menu
-- More reliable gamepad support, including wheels and PlayStation controllers
-- More options to customize overlay and different icons
-- New tray customize options
-- Import/export for settings with ability to import settings from the v1 app
+[Read the release notes](RELEASE_NOTES.md)
 
 ## Features
 
@@ -72,20 +71,13 @@
 - Start with Windows
 - Mute microphone on app launch
 - Auto-mute after keyboard, mouse, and gamepad inactivity
-- Optional speech-based auto-mute (off by default). After 1?120 seconds without speech, all microphones are muted. Audio is analyzed locally on the Windows default input, by default only while another app uses that input. Turning off the usage restriction keeps analysis running even between calls.
+- Optional speech-based auto-mute (off by default). After 1–120 seconds without speech, all microphones are muted. Audio is analyzed locally on the Windows default input, by default only while another app uses that input. Turning off the usage restriction keeps analysis running even between calls.
 - Optional unmute on activity
 - Optional sounds on auto-mute
 - Double-click tray icon to open Settings, or disable that delay for faster single-click muting
 - Mica background support
 - Settings backup and restore
-- v1 settings import
 - In-app update flow
-
-### Performance and size
-
-- About **20MB total** for the app and bundled assets
-- Uses **under 10MB of RAM** during normal work
-- Built to sit quietly in the background instead of cosplaying as an Electron-powered space heater
 
 ## Screenshots
 
@@ -120,7 +112,7 @@ The app follows the user's Windows accent color, so these screenshots intentiona
    - Installer: `silence-<version>-windows-x64-setup.exe`, `silence-<version>-windows-x86-setup.exe`, or `silence-<version>-windows-arm64-setup.exe`
    - Portable: `silence-<version>-windows-x64-portable.zip`, `silence-<version>-windows-x86-portable.zip`, or `silence-<version>-windows-arm64-portable.zip`
 3. Install it or extract the portable archive.
-4. Launch `silence!.exe`.
+4. Launch `silence.exe`.
 
 No MSIX packaging is required.
 
@@ -157,9 +149,9 @@ The packaging script builds `x64`, `x86`, and `arm64` portable archives and NSIS
 
 ### GitHub Actions
 
-The **Build Windows app and draft release** workflow builds all six packages on pushes to `main` and pull requests targeting `main`. Packages and `SHA256SUMS.txt` are available as a workflow artifact for 14 days.
+The **Build Windows app and draft release** workflow builds all six packages on pushes to `main`, `beta` and version tags. Pull requests run the test suite. Packages and `SHA256SUMS.txt` are available as a workflow artifact for 14 days.
 
-To prepare a release, update the version in `Cargo.toml` and `Cargo.lock`, then push a matching tag (for example, `v2.3.4`). Alternatively, run the workflow from the Actions tab with **Create or update a draft release** enabled; it uses the version from `Cargo.toml` and the selected commit. Disable that option for a manual build without a release.
+To prepare a release, update the version in `Cargo.toml` and `Cargo.lock`, then push a matching tag (for example, `v3.0.0`). Alternatively, run the workflow from the Actions tab with **Create or update a draft release** enabled; it uses the version from `Cargo.toml` and the selected commit. Disable that option for a manual build without a release.
 
 After all packages build successfully, the workflow creates a **draft** GitHub release with generated release notes and attaches the installers, portable archives, and checksums. Publish it manually after reviewing it. Reruns can replace assets in a draft targeting the same commit; published releases and drafts targeting another commit are protected from replacement. The workflow uses the built-in `GITHUB_TOKEN`; no additional release secret is needed.
 

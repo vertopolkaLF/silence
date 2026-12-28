@@ -1,3 +1,38 @@
+# silence! v3.0.0
+
+Ever turned down the entire PC because your browser was too loud? You can now scroll over the browser's taskbar button to turn down just that app. Your call in Discord stays at the same volume.
+
+## Volume and media
+
+- Pick microphone controls, volume controls, or both. Each module has its own tray controls.
+- Scroll the taskbar to adjust system volume, or hover over an app button to change just that app. The mixer also works with apps routed to a different output device.
+- See the track, artist and cover art in the volume overlay. Switch outputs, skip a track or bring up Now Playing with a hotkey.
+- Set shortcuts to mute an app, lower output volume while you hold a key, or mute everything except the active app.
+
+## Microphone
+
+- Hold a key to hear your own mic through your headphones. Release it to stop monitoring.
+- Optionally mute all mics after 1–120 seconds without speech. Detection runs locally on the Windows default input. By default it only runs while another app is using that input.
+- Improved mute handling for slow devices and Bluetooth headsets. You can also keep supported headsets out of hands-free mode.
+
+## Make it yours
+
+- Browse overlay themes and font pairs with live previews. Adjust colors, size and position for mic and volume separately.
+- Find actions in the searchable hotkey picker, combine several actions on one shortcut and undo accidental removals.
+- The device panel now includes balance, enhancements and spatial audio where supported.
+
+## Updating
+
+Use the in-app updater from 2.5.1 or any 3.0 beta or RC. Both paths take you straight to stable. Your current v3 settings stay in place. On a first upgrade from v2, silence! backs up the v2 configuration.
+
+For a new install, pick the **setup.exe** for your Windows architecture (usually **x64**). The **portable.zip** works without installation. Both are available for x64, ARM64 and x86.
+
+Thanks to everyone who tested the betas and release candidates, especially those who helped track down Bluetooth issues and the Windows startup crash.
+
+[Full changelog](https://github.com/vertopolkaLF/silence/compare/v2.5.1...v3.0.0)
+
+--
+
 # silence! v2.3.0 - mic in use, finally visible
 
 ### New stuff
