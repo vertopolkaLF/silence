@@ -1,8 +1,11 @@
 .bottom-cta {
     width: calc(100vw - 40px);
-    min-height: calc(100dvh - 36px);
+    --frame-top: 16px;
+    --frame-bottom: 20px;
+    --frame-height: calc(100dvh - var(--frame-top) - var(--frame-bottom));
+    min-height: var(--frame-height);
     padding: 0;
-    margin: 16px auto 20px auto;
+    margin: var(--frame-top) auto var(--frame-bottom);
     box-sizing: border-box;
     display: flex;
 }
@@ -11,7 +14,8 @@
     background: transparent;
     border: none;
     border-radius: var(--radius-box);
-    padding: 40px;
+    --pad-y: clamp(16px, 5dvh, 40px);
+    padding: var(--pad-y) 40px;
     position: relative;
     overflow: hidden;
     flex: 1;
@@ -22,7 +26,7 @@
 }
 
 .cta-box .cta-main h2 {
-    font-size: clamp(3rem, 8vw, 5rem);
+    font-size: clamp(3rem, min(7vw, 9dvh), 5rem);
     margin-bottom: 24px;
     color: var(--text);
     line-height: 1.1;
@@ -54,10 +58,12 @@
     text-decoration: underline;
 }
 
-/* Equal rows above and below keep the CTA in the exact middle of the block, footer or not */
+/* Center the actions when space permits. On shorter screens only the top spacer shrinks. */
 .cta-content-wrapper.has-footer {
     display: grid;
-    grid-template-rows: 1fr auto 1fr;
+    height: calc(var(--frame-height) - 2 * var(--pad-y));
+    min-height: min-content;
+    grid-template-rows: minmax(0, 1fr) auto 1fr;
 }
 
 .has-footer .cta-main {
@@ -68,18 +74,27 @@
     grid-row: 3;
     align-self: end;
     position: relative;
-    margin-top: 80px;
+    margin-top: 16px;
+    transition: margin-top .3s ease;
     color: var(--text-dim);
     font-size: 0.95rem;
     text-align: left;
+}
+
+.site-footer:has(.replay-section.is-visible) {
+    margin-top: 80px;
 }
 
 .site-footer-top {
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
-    gap: 32px 48px;
+    gap: 32px clamp(20px, 4vw, 48px);
     padding: 0 8px 28px;
+}
+
+.site-footer-brand {
+    flex: 1 1 10rem;
 }
 
 .site-footer-brand .brand {
@@ -97,7 +112,7 @@
 .site-footer-cols {
     display: grid;
     grid-template-columns: repeat(3, auto);
-    gap: 24px 72px;
+    gap: 24px clamp(20px, 10vw - 54px, 72px);
 }
 
 .site-footer-cols h4 {
@@ -147,7 +162,8 @@
 
 @media (max-width: 700px) {
     .cta-box {
-        padding: 28px 20px;
+        --pad-y: clamp(14px, 7dvh - 31px, 20px);
+        padding: var(--pad-y) clamp(14px, 8vw - 12px, 20px);
     }
 
     /* On phones the footer is as tall as the CTA, so the CTA centers in the space left above it */
@@ -157,11 +173,44 @@
 
     .has-footer .cta-main {
         grid-row: 1;
-        padding: 40px 0 8px;
+        padding: 0;
     }
 
     .site-footer {
         grid-row: 2;
+        margin-top: 12px;
+    }
+
+    .site-footer-top {
+        gap: clamp(10px, 6dvh - 30px, 20px);
+        padding: 0 0 12px;
+    }
+
+    .site-footer-brand p {
+        margin-top: 6px;
+        font-size: clamp(.8rem, 3.9vw, .875rem);
+    }
+
+    .site-footer-bottom {
+        padding: 10px 0 0;
+        font-size: 0.8rem;
+    }
+
+    .site-footer-cols h4 {
+        margin-bottom: 8px;
+    }
+
+    .cta-box .cta-main h2 {
+        margin-bottom: clamp(10px, 5dvh - 22px, 20px);
+    }
+
+    .site-footer-cols ul {
+        gap: clamp(4px, 1dvh - 2px, 6px);
+    }
+
+    .cta-box .cta-main p {
+        margin-bottom: clamp(12px, 6dvh - 26px, 24px);
+        font-size: clamp(1rem, 4.8vw, 1.2rem);
     }
 
     .site-footer .replay-section {
@@ -175,8 +224,9 @@
     .site-footer-cols {
         width: 100%;
         grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 24px 12px;
-        font-size: 0.88rem;
+        gap: 24px 8px;
+        font-size: clamp(.75rem, 3.6vw, .88rem);
+        line-height: 1.4;
     }
 }
 
@@ -217,7 +267,7 @@
     position: relative;
     z-index: 2;
     width: 100%;
-    height: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     flex: 1;
@@ -315,14 +365,20 @@
 }
 
 @media (max-width: 500px) {
-    .cta-actions .btn {
+    .cta-actions {
+        gap: 12px;
+        margin-bottom: 12px;
+    }
+
+    .cta-main .cta-actions .btn {
         justify-content: center;
         width: 100%;
-        padding-inline: 12px;
+        padding: clamp(11px, 3dvh - 8px, 16px) 10px;
+        font-size: clamp(.92rem, 4.4vw, 1.1rem);
     }
 
     .cta-box .cta-main h2 {
-        font-size: 2.5rem;
+        font-size: clamp(1.8rem, 9.6vw, 2.5rem);
     }
 }
 
