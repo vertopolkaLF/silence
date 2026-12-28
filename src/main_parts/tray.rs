@@ -1,3 +1,20 @@
+// Shell_NotifyIconW copies the icon synchronously. Only private handles belong here.
+struct OwnedTrayIcon(HICON);
+
+impl Drop for OwnedTrayIcon {
+    fn drop(&mut self) {
+        unsafe { let _ = DestroyIcon(self.0); }
+    }
+}
+
+struct TrayBitmap(HBITMAP);
+
+impl Drop for TrayBitmap {
+    fn drop(&mut self) {
+        unsafe { let _ = DeleteObject(self.0); }
+    }
+}
+
 fn add_tray_icon(hwnd: HWND) -> Result<()> {
     if !microphone_module_enabled() {
         unsafe {
@@ -13,9 +30,11 @@ fn add_tray_icon(hwnd: HWND) -> Result<()> {
         let state = STATE.lock().unwrap();
         (state.tray_icon.clone(), state.muted, state.mic_in_use)
     };
-    let icon = muted
+    let owned = muted
         .and_then(|muted| load_tray_icon(&config, muted, mic_in_use))
-        .or_else(load_app_icon)
+        .or_else(load_app_icon);
+    // LoadIconW returns a shared system icon. Never put it in OwnedTrayIcon.
+    let icon = owned.as_ref().map(|icon| icon.0)
         .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() });
     let icon = icon.context("load tray icon")?;
     let mut nid = NOTIFYICONDATAW {
@@ -37,6 +56,7 @@ fn add_tray_icon(hwnd: HWND) -> Result<()> {
             return Ok(());
         }
     }
+    drop(owned);
     refresh_tray_icon();
     Ok(())
 }
@@ -70,7 +90,7 @@ fn refresh_tray_icon() {
         hWnd: hwnd,
         uID: ID_TRAY,
         uFlags: NIF_ICON,
-        hIcon: icon,
+        hIcon: icon.0,
         ..Default::default()
     };
     unsafe {
@@ -79,7 +99,7 @@ fn refresh_tray_icon() {
     refresh_tray_tip();
 }
 
-fn load_tray_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<HICON> {
+fn load_tray_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<OwnedTrayIcon> {
     match config.variant.as_str() {
         "StatusMic" => create_status_mic_icon(config, muted, mic_in_use),
         "ColorDot" => create_color_dot_icon(config, muted, mic_in_use),
@@ -87,23 +107,23 @@ fn load_tray_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Opt
     }
 }
 
-fn load_app_icon() -> Option<HICON> {
+fn load_app_icon() -> Option<OwnedTrayIcon> {
     let icon_bytes = include_bytes!("../../assets/app.ico");
     let image = best_ico_image(icon_bytes, 16)?;
     unsafe {
-        CreateIconFromResourceEx(image, true, ICON_RESOURCE_VERSION, 0, 0, LR_DEFAULTSIZE).ok()
+        CreateIconFromResourceEx(image, true, ICON_RESOURCE_VERSION, 0, 0, LR_DEFAULTSIZE).ok().map(OwnedTrayIcon)
     }
 }
 
-fn create_badged_app_icon(config: &TrayIconConfig, mic_in_use: bool) -> Option<HICON> {
+fn create_badged_app_icon(config: &TrayIconConfig, mic_in_use: bool) -> Option<OwnedTrayIcon> {
     if !config.show_mic_in_use || !mic_in_use {
         return load_app_icon();
     }
 
     let icon = load_app_icon()?;
-    let mut pixels = icon_pixels(icon, 32, 32)?;
+    let mut pixels = icon_pixels(icon.0, 32, 32)?;
     draw_mic_in_use_badge(&mut pixels, 32, config, mic_in_use);
-    create_argb_icon(32, 32, &pixels)
+    create_argb_icon(32, 32, &pixels).map(OwnedTrayIcon)
 }
 
 fn icon_pixels(icon: HICON, width: i32, height: i32) -> Option<Vec<u8>> {
@@ -123,31 +143,35 @@ fn icon_pixels(icon: HICON, width: i32, height: i32) -> Option<Vec<u8>> {
         ..Default::default()
     };
 
+    let bitmap = TrayBitmap(unsafe {
+        CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?
+    });
+    if bits.is_null() {
+        return None;
+    }
+    draw_tray_bitmap(bitmap.0, icon, width, height)?;
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+        Some(std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize).to_vec())
+    }
+}
+
+fn draw_tray_bitmap(bitmap: HBITMAP, icon: HICON, width: i32, height: i32) -> Option<()> {
     unsafe {
         let hdc = CreateCompatibleDC(None);
         if hdc.is_invalid() {
             return None;
         }
-        let Ok(bitmap) = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(hdc);
-            return None;
-        };
         let previous = SelectObject(hdc, bitmap);
-        let drawn = DrawIconEx(hdc, 0, 0, icon, width, height, 0, None, DI_NORMAL).is_ok();
-        let byte_len = (width * height * 4) as usize;
-        let pixels = if drawn && !bits.is_null() {
-            Some(std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec())
-        } else {
-            None
-        };
-        let _ = SelectObject(hdc, previous);
-        let _ = DeleteObject(bitmap);
+        let drawn = !previous.is_invalid()
+            && DrawIconEx(hdc, 0, 0, icon, width, height, 0, None, DI_NORMAL).is_ok();
+        // The memory DC is private and disposable. Deleting it deselects the DIB.
         let _ = DeleteDC(hdc);
-        pixels
+        drawn.then_some(())
     }
 }
 
-fn create_status_mic_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<HICON> {
+fn create_status_mic_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<OwnedTrayIcon> {
     let color = match config.status_style.as_str() {
         "Monochrome" => {
             if windows_uses_light_system_theme() {
@@ -178,10 +202,10 @@ fn create_status_mic_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool
         pixels[offset + 3] = alpha;
     }
     draw_mic_in_use_badge(&mut pixels, 32, config, mic_in_use);
-    create_argb_icon(32, 32, &pixels)
+    create_argb_icon(32, 32, &pixels).map(OwnedTrayIcon)
 }
 
-fn create_color_dot_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<HICON> {
+fn create_color_dot_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<OwnedTrayIcon> {
     let color = state_accent(muted);
     let size = 32usize;
     let center = (size as f64 - 1.0) / 2.0;
@@ -200,7 +224,7 @@ fn create_color_dot_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool)
         }
     }
     draw_mic_in_use_badge(&mut pixels, size, config, mic_in_use);
-    create_argb_icon(size as i32, size as i32, &pixels)
+    create_argb_icon(size as i32, size as i32, &pixels).map(OwnedTrayIcon)
 }
 
 fn draw_mic_in_use_badge(
@@ -345,7 +369,13 @@ fn fit_alpha_mask(
 }
 
 fn create_argb_icon(width: i32, height: i32, pixels: &[u8]) -> Option<HICON> {
-    let and_mask = vec![0u8; ((width * height) / 8).max(1) as usize];
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    if w == 0 || h == 0 || pixels.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    // CreateIcon requires WORD-aligned monochrome scanlines, including at 20/24 px DPI.
+    let and_mask = vec![0u8; w.div_ceil(16) * 2 * h];
     unsafe {
         CreateIcon(
             None,
@@ -400,7 +430,7 @@ fn create_argb_bitmap(width: i32, height: i32, pixels: &[u8]) -> Option<HBITMAP>
 
 fn create_menu_app_bitmap() -> Option<HBITMAP> {
     let icon = load_app_icon()?;
-    create_menu_icon_bitmap(icon, false)
+    create_menu_icon_bitmap(icon.0)
 }
 
 fn create_menu_process_bitmap(path: &Path) -> Option<HBITMAP> {
@@ -408,17 +438,17 @@ fn create_menu_process_bitmap(path: &Path) -> Option<HBITMAP> {
     let mut small_icon = HICON::default();
     let extracted =
         unsafe { ExtractIconExW(PCWSTR(path_w.as_ptr()), 0, None, Some(&mut small_icon), 1) };
-    if extracted == 0 || small_icon.is_invalid() {
+    if small_icon.is_invalid() {
         return None;
     }
-    let bitmap = create_menu_icon_bitmap(small_icon, false);
-    unsafe {
-        let _ = DestroyIcon(small_icon);
+    let icon = OwnedTrayIcon(small_icon);
+    if extracted != 1 {
+        return None;
     }
-    bitmap
+    create_menu_icon_bitmap(icon.0)
 }
 
-fn create_menu_icon_bitmap(icon: HICON, destroy_icon: bool) -> Option<HBITMAP> {
+fn create_menu_icon_bitmap(icon: HICON) -> Option<HBITMAP> {
     let size = 16;
     let mut bits: *mut c_void = null_mut();
     let mut info = BITMAPINFO::default();
@@ -439,19 +469,10 @@ fn create_menu_icon_bitmap(icon: HICON, destroy_icon: bool) -> Option<HBITMAP> {
             return None;
         }
 
-        let hdc = CreateCompatibleDC(None);
-        if hdc.is_invalid() {
+        std::ptr::write_bytes(bits as *mut u8, 0, (size * size * 4) as usize);
+        if draw_tray_bitmap(bitmap, icon, size, size).is_none() {
             let _ = DeleteObject(bitmap);
             return None;
-        }
-
-        let old_bitmap = SelectObject(hdc, bitmap);
-        std::ptr::write_bytes(bits as *mut u8, 0, (size * size * 4) as usize);
-        let _ = DrawIconEx(hdc, 0, 0, icon, size, size, 0, None, DI_NORMAL);
-        let _ = SelectObject(hdc, old_bitmap);
-        let _ = DeleteDC(hdc);
-        if destroy_icon {
-            let _ = DestroyIcon(icon);
         }
         Some(bitmap)
     }
@@ -1038,7 +1059,7 @@ fn show_tray_menu(hwnd: HWND) {
                 bitmap,
                 bitmap,
             );
-            bitmaps.push(bitmap);
+            bitmaps.push(TrayBitmap(bitmap));
         }
         if update_available {
             if let Some(bitmap) = create_menu_svg_bitmap(
@@ -1052,7 +1073,7 @@ fn show_tray_menu(hwnd: HWND) {
                     bitmap,
                     bitmap,
                 );
-                bitmaps.push(bitmap);
+                bitmaps.push(TrayBitmap(bitmap));
             }
         }
         if let Some(bitmap) = create_menu_svg_bitmap(
@@ -1066,7 +1087,7 @@ fn show_tray_menu(hwnd: HWND) {
                 bitmap,
                 bitmap,
             );
-            bitmaps.push(bitmap);
+            bitmaps.push(TrayBitmap(bitmap));
         }
         if !ungroup_devices {
             if show_output_devices
@@ -1082,7 +1103,7 @@ fn show_tray_menu(hwnd: HWND) {
                     bitmap,
                     bitmap,
                 );
-                bitmaps.push(bitmap);
+                bitmaps.push(TrayBitmap(bitmap));
             }
             if let Some(bitmap) = create_menu_svg_bitmap(
                 include_str!("../../assets/icons/microphone-3-linear.svg"),
@@ -1095,7 +1116,7 @@ fn show_tray_menu(hwnd: HWND) {
                     bitmap,
                     bitmap,
                 );
-                bitmaps.push(bitmap);
+                bitmaps.push(TrayBitmap(bitmap));
             }
         }
         if let Some(bitmap) = create_menu_svg_bitmap(
@@ -1109,7 +1130,7 @@ fn show_tray_menu(hwnd: HWND) {
                 bitmap,
                 bitmap,
             );
-            bitmaps.push(bitmap);
+            bitmaps.push(TrayBitmap(bitmap));
         }
         if let Some(bitmap) = create_menu_svg_bitmap(
             include_str!("../../assets/icons/settings-bold.svg"),
@@ -1122,7 +1143,7 @@ fn show_tray_menu(hwnd: HWND) {
                 bitmap,
                 bitmap,
             );
-            bitmaps.push(bitmap);
+            bitmaps.push(TrayBitmap(bitmap));
         }
         if let Some(bitmap) =
             create_menu_svg_bitmap(include_str!("../../assets/icons/exit-bold.svg"), icon_color)
@@ -1134,7 +1155,7 @@ fn show_tray_menu(hwnd: HWND) {
                 bitmap,
                 bitmap,
             );
-            bitmaps.push(bitmap);
+            bitmaps.push(TrayBitmap(bitmap));
         }
 
         let mut pt = POINT::default();
@@ -1169,9 +1190,7 @@ fn show_tray_menu(hwnd: HWND) {
             let _ = DestroyMenu(mic_apps_menu);
         }
         TRAY_DEVICE_COMMANDS.lock().unwrap().clear();
-        for bitmap in bitmaps {
-            let _ = DeleteObject(bitmap);
-        }
+        drop(bitmaps);
     }
 }
 
@@ -1226,7 +1245,7 @@ fn append_mic_apps_menu(
     apps: &[MicUsingApp],
     ignored_apps: &[String],
     commands: &mut HashMap<usize, TrayDeviceCommand>,
-    bitmaps: &mut Vec<HBITMAP>,
+    bitmaps: &mut Vec<TrayBitmap>,
 ) {
     let mut name_counts = HashMap::<&str, usize>::new();
     for app in apps {
@@ -1259,7 +1278,7 @@ fn append_mic_apps_menu(
                     bitmap,
                 );
             }
-            bitmaps.push(bitmap);
+            bitmaps.push(TrayBitmap(bitmap));
         }
     }
 }
@@ -1479,4 +1498,47 @@ pub fn request_exit_all_processes() {
         return;
     }
     exit_all_processes();
+}
+
+#[cfg(test)]
+mod tray_resource_tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_buffers_are_checked() {
+        assert!(create_argb_icon(20, 20, &[0; 1599]).is_none());
+        assert!(create_argb_icon(-1, 20, &[]).is_none());
+        for size in [16, 20, 24, 32] {
+            let icon = OwnedTrayIcon(create_argb_icon(size, size, &vec![255; (size * size * 4) as usize]).unwrap());
+            assert!(icon_pixels(icon.0, size, size).is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "process-wide USER/GDI counters require an isolated test process"]
+    fn tray_resource_stress() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+        let counts = || unsafe {
+            let process = GetCurrentProcess();
+            (GetGuiResources(process, GR_USEROBJECTS), GetGuiResources(process, GR_GDIOBJECTS))
+        };
+        let config = TrayIconConfig {
+            show_mic_in_use: true,
+            status_style: "SystemColor".into(),
+            ..Default::default()
+        };
+        let cycle = || {
+            let _badge = create_badged_app_icon(&config, true).unwrap();
+            let _bitmap = TrayBitmap(create_menu_app_bitmap().unwrap());
+            assert!(create_menu_icon_bitmap(HICON::default()).is_none());
+        };
+        cycle();
+        let before = counts();
+        for _ in 0..1000 {
+            cycle();
+        }
+        let after = counts();
+        eprintln!("1000 tray cycles (USER, GDI): {before:?} -> {after:?}");
+        assert_eq!(before, after);
+    }
 }

@@ -26,21 +26,20 @@ pub(crate) fn embedded(family: &str) -> Option<Cow<'static, [u8]>> {
     Some(Cow::Borrowed(data))
 }
 
-/// A DirectWrite collection belongs to one GPUI text system. Only keep
-/// bundled names here. Windows resolves installed families directly by name.
+/// The collection lives as long as the GPUI app. A single flyout can be
+/// destroyed and reopened many times while another window keeps it alive.
 #[derive(Default)]
-pub(super) struct Loaded(Vec<gpui::SharedString>);
+struct Loaded(Vec<gpui::SharedString>);
+impl gpui::Global for Loaded {}
 
-impl Loaded {
-    pub fn ensure(&mut self, family: &gpui::SharedString, text: &gpui::TextSystem) {
-        if self.0.contains(family) {
-            return;
-        }
-        let Some(bytes) = embedded(family) else { return };
-        match text.add_fonts(vec![bytes]) {
-            Ok(()) => self.0.push(family.clone()),
-            Err(error) => eprintln!("overlay font {family}: {error:#}"),
-        }
+pub(super) fn ensure(family: &gpui::SharedString, cx: &mut gpui::App) {
+    let Some(bytes) = embedded(family) else { return };
+    if cx.try_global::<Loaded>().is_some_and(|loaded| loaded.0.contains(family)) {
+        return;
+    }
+    match cx.text_system().add_fonts(vec![bytes]) {
+        Ok(()) => cx.default_global::<Loaded>().0.push(family.clone()),
+        Err(error) => eprintln!("overlay font {family}: {error:#}"),
     }
 }
 

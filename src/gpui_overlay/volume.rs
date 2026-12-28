@@ -1,4 +1,4 @@
-//! Volume flyout renderer. Runs on `silence-gpui-volume-osd`, not the mic thread.
+//! Volume flyout renderer. Shares the overlay UI thread with the mic and the mixer.
 //!
 //! Solar Bold only ships three speaker glyphs (no waves, one wave, two waves)
 //! plus a crossed speaker. Level 0 uses the bare speaker, 1–33 the single wave,
@@ -15,6 +15,7 @@
 //! take every color, font and corner from the theme's chrome, so no theme
 //! needs a separate media renderer. Sprint and Mixtape use the widget row for levels too.
 
+use super::images::Images;
 use super::{
     backdrop::{glass_luminosity, glass_tint},
     details, fonts,
@@ -24,16 +25,13 @@ use super::{
 use crate::volume_osd::{Command, DeviceKind, MediaAction, VolumeOsdContent, VolumeOsdStyle};
 use anyhow::Result;
 use gpui::{
-    App, AssetSource, Bounds, BoxShadow, Context, Div, FontWeight, Image, IntoElement, Render, Rgba,
+    App, Bounds, BoxShadow, Context, Div, FontWeight, Image, IntoElement, Render, Rgba,
     SharedString, Task, TextRun, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, WindowingRequest, div, font, linear_color_stop, linear_gradient, point,
-    ObjectFit, Transformation, img, prelude::*, px, radians, rgb, size, svg,
+    WindowHandle, WindowOptions, div, font, linear_color_stop, linear_gradient, point,
+    ObjectFit, Transformation, prelude::*, px, radians, rgb, size, svg,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    borrow::Cow,
-    cell::RefCell,
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -88,143 +86,48 @@ const UP_NEXT_TOTAL_MS: f32 = UP_NEXT_HOLD_MS + UP_NEXT_CONTENT_DELAY_MS + UP_NE
 const UP_NEXT_RISE: f32 = 0.35;
 /// Action badge appearing or leaving.
 const BADGE_MS: u64 = 220;
-/// Ambient themes tick at ~30 fps, same as the mic overlay.
-const AMBIENT_FRAME: Duration = Duration::from_millis(33);
 
-struct VolumeAssets;
-
-impl AssetSource for VolumeAssets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(icon_svg(path).map(|svg| Cow::Borrowed(svg.as_bytes())))
+pub(super) fn open(cx: &mut App) -> Result<WindowHandle<VolumeView>> {
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(80.), px(80.)),
+                // Allow long device names and the now-playing strip at 400%.
+                // The native surface is sized to the card on each layout.
+                size(px(2000.), px(900.)),
+            ))),
+            titlebar: None,
+            inactive_frame_interval: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        |_, cx| cx.new(|cx: &mut Context<VolumeView>| {
+            cx.on_release(|view, cx| view.images.clear(cx)).detach();
+            VolumeView::new()
+        }),
+    )?;
+    let attached = handle.update(cx, |view, window, cx| -> Result<()> {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)?.as_raw() else {
+            anyhow::bail!("volume OSD requires a Windows window");
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        crate::volume_osd::attach(hwnd)?;
+        view.backdrop_hwnd = Some(hwnd);
+        window.on_window_should_close(cx, |_, _| false);
+        Ok(())
+    })?;
+    if let Err(error) = attached {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        crate::volume_osd::detach();
+        return Err(error);
     }
-
-    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-        Ok(Vec::new())
-    }
-}
-
-pub(crate) fn run(receiver: flume::Receiver<Command>) -> Result<()> {
-    let startup_error = Rc::new(RefCell::new(None));
-    let app_error = startup_error.clone();
-    let commands: Rc<RefCell<Option<Task<()>>>> = Rc::new(RefCell::new(None));
-    let app_commands = commands.clone();
-    let platform = Rc::new(gpui_windows::WindowsPlatform::new(false)?);
-    gpui::Application::with_platform(platform)
-        .with_quit_mode(gpui::QuitMode::Explicit)
-        .with_assets(VolumeAssets)
-        .run(move |cx: &mut App| {
-            let opened = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(80.), px(80.)),
-                        // GPUI never grows a non-resizable window past its
-                        // initial size: leave room for long device names and
-                        // the now-playing strip at the 400% size scale. The
-                        // native surface is resized to the card every layout.
-                        size(px(2000.), px(900.)),
-                    ))),
-                    titlebar: None,
-                    inactive_frame_interval: None,
-                    focus: false,
-                    show: false,
-                    kind: WindowKind::PopUp,
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                |_window, cx| cx.new(|_| VolumeView::new()),
-            );
-            let result = opened.and_then(|handle| {
-                // Attach on the App. Spawn stays outside this closure: `cx` in
-                // here would be Context, whose spawn takes a weak entity.
-                handle.update(cx, |view, window, _| -> Result<()> {
-                    let RawWindowHandle::Win32(raw) =
-                        HasWindowHandle::window_handle(window)?.as_raw()
-                    else {
-                        anyhow::bail!("volume OSD requires a Windows window");
-                    };
-                    let hwnd = HWND(raw.hwnd.get() as *mut _);
-                    crate::volume_osd::attach(hwnd)?;
-                    view.backdrop = match super::backdrop::Backdrop::new(
-                        hwnd,
-                        glass_luminosity(view.system.light),
-                        super::backdrop::Material::Acrylic,
-                    ) {
-                        Ok(backdrop) => Some(backdrop),
-                        Err(error) => {
-                            // The blurred-wallpaper fallback stays in use.
-                            eprintln!("volume OSD: no acrylic backdrop: {error:#}");
-                            None
-                        }
-                    };
-                    Ok(())
-                })??;
-                // The slider popup's window too, so the first click is instant.
-                super::volume_popup::handle(crate::volume_popup::PopupCommand::Prewarm, cx);
-                *app_commands.borrow_mut() = Some(cx.spawn(async move |cx| {
-                        while let Ok(command) = receiver.recv_async().await {
-                            let mut batch = vec![command];
-                            while let Ok(command) = receiver.try_recv() {
-                                batch.push(command);
-                            }
-                            let quit = batch.iter().any(|command| {
-                                matches!(command, Command::Shutdown)
-                            });
-                            let (popup, batch): (Vec<_>, Vec<_>) = batch
-                                .into_iter()
-                                .partition(|command| matches!(command, Command::Popup(_)));
-                            for command in popup {
-                                if let Command::Popup(command) = command {
-                                    let _ = cx.update(|cx| super::volume_popup::handle(command, cx));
-                                }
-                            }
-                            let applied = handle.update(cx, |view, window, cx| {
-                                for command in batch {
-                                    if !matches!(command, Command::Shutdown) {
-                                        view.on_command(command, cx);
-                                    }
-                                }
-                                if quit {
-                                    view.hide_wait = None;
-                                    window.remove_window();
-                                    cx.defer(|cx| {
-                                        cx.spawn(async move |cx| {
-                                            cx.background_executor()
-                                                .timer(Duration::from_millis(120))
-                                                .await;
-                                            let _ = cx.update(|cx| {
-                                                cx.request_windowing(WindowingRequest::Headless)
-                                                    .detach();
-                                                cx.quit();
-                                            });
-                                        })
-                                        .detach();
-                                    });
-                                }
-                            });
-                            if quit || applied.is_err() {
-                                if applied.is_err() {
-                                    let _ = cx.update(|cx| cx.quit());
-                                }
-                                break;
-                            }
-                        }
-                }));
-                Ok(())
-            });
-            if let Err(error) = result {
-                *app_error.borrow_mut() = Some(error);
-                cx.quit();
-            }
-        });
-    commands.borrow_mut().take();
-    let error = startup_error.borrow_mut().take();
-    match error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    Ok(handle)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -398,7 +301,8 @@ impl MediaLayer {
     }
 }
 
-struct VolumeView {
+pub(super) struct VolumeView {
+    images: Images,
     system: System,
     content: VolumeOsdContent,
     style: VolumeOsdStyle,
@@ -420,7 +324,6 @@ struct VolumeView {
     badge: Motion,
     /// The card is appearing from nothing: take the new size without growing.
     snap_layout: bool,
-    loaded_fonts: fonts::Loaded,
     needs_measure: bool,
     measured: bool,
     level_ready: bool,
@@ -436,6 +339,8 @@ struct VolumeView {
     surface_ready: bool,
     fallback_armed: bool,
     background_set: bool,
+    /// Consumed once, the first time a theme actually needs acrylic.
+    backdrop_hwnd: Option<HWND>,
     /// Real acrylic under the window; `None` where it is unavailable.
     backdrop: Option<super::backdrop::Backdrop>,
     /// A fullscreen app owns the OSD's monitor. Windows scans such an app out
@@ -461,6 +366,7 @@ impl VolumeView {
         let chrome = chrome_for(&style.theme, system, false, &style);
         let theme = style.theme.clone();
         Self {
+            images: Images::default(),
             system,
             content: VolumeOsdContent::Level {
                 percent: 0,
@@ -483,7 +389,6 @@ impl VolumeView {
             media_height: Motion::new(0.0, SIZE_MS),
             badge: Motion::new(1.0, BADGE_MS),
             snap_layout: false,
-            loaded_fonts: Default::default(),
             needs_measure: true,
             measured: false,
             level_ready: false,
@@ -498,6 +403,7 @@ impl VolumeView {
             surface_ready: false,
             fallback_armed: false,
             background_set: false,
+            backdrop_hwnd: None,
             backdrop: None,
             over_fullscreen: false,
             held: (0.0, 0.0),
@@ -510,19 +416,25 @@ impl VolumeView {
         }
     }
 
-    fn on_command(&mut self, command: Command, cx: &mut Context<Self>) {
+    pub(super) fn on_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
             Command::Show { content, style } => self.show(content, style, cx),
             Command::Style(style) => self.apply_style(style, cx),
             Command::Hide => self.hide(cx),
             Command::SurfaceReady => self.on_surface_ready(cx),
             Command::Positioning(active) => self.set_positioning(active, cx),
-            Command::Media => {
+            Command::Media if self.want_visible => {
                 self.media_dirty = true;
                 cx.notify();
             }
-            Command::Popup(_) | Command::Shutdown => {}
+            Command::Popup(_) | Command::Media | Command::Prepare => {}
         }
+    }
+
+    pub(super) fn remove(&mut self, window: &mut Window) {
+        self.hide_wait = None;
+        self.backdrop = None;
+        window.remove_window();
     }
 
     fn show(&mut self, content: VolumeOsdContent, style: VolumeOsdStyle, cx: &mut Context<Self>) {
@@ -612,6 +524,7 @@ impl VolumeView {
         if active {
             self.hide_wait = None;
             self.begin_enter(now);
+            self.arm_surface_fallback(cx);
         } else {
             self.arm_hide(cx, now);
         }
@@ -657,6 +570,7 @@ impl VolumeView {
         self.want_visible = false;
         crate::volume_osd::set_card_shown(false);
         if !self.surface_ready {
+            crate::volume_osd::present(false);
             return;
         }
         self.visibility.retarget(0.0, now);
@@ -728,6 +642,7 @@ impl VolumeView {
                 .timer(Duration::from_millis(400))
                 .await;
             let _ = view.update(cx, |view, cx| {
+                view.fallback_armed = false;
                 if !view.surface_ready && view.want_visible {
                     view.on_surface_ready(cx);
                 }
@@ -964,7 +879,7 @@ impl Render for VolumeView {
         self.captions
             .retain(|caption| caption.opacity.to > 0.0 || caption.opacity.active(now));
         for layer in &self.layers {
-            self.loaded_fonts.ensure(&layer.chrome.font, cx.text_system());
+            fonts::ensure(&layer.chrome.font, cx);
         }
 
         self.media
@@ -989,7 +904,7 @@ impl Render for VolumeView {
                 || self.media.iter().any(|layer| !layer.artist.is_empty())
             {
                 for layer in &self.layers {
-                    self.loaded_fonts.ensure(&layer.chrome.artist_font, cx.text_system());
+                    fonts::ensure(&layer.chrome.artist_font, cx);
                 }
             }
             let measure_window = &*window;
@@ -1244,8 +1159,9 @@ impl Render for VolumeView {
         if should_present && moving {
             window.request_animation_frame();
         } else if ambient && self.ambient_frame.is_none() {
+            let interval = super::ambient_interval(chrome.halo_pulse);
             self.ambient_frame = Some(cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(AMBIENT_FRAME).await;
+                cx.background_executor().timer(interval).await;
                 let _ = view.update(cx, |view, cx| {
                     view.ambient_frame = None;
                     cx.notify();
@@ -1363,6 +1279,17 @@ impl Render for VolumeView {
 
         // Real acrylic: the glass follows the card's bounds, fade and theme
         // crossfade; GPUI only lays a thin tint over it.
+        if glass_share > 0.0 && let Some(hwnd) = self.backdrop_hwnd.take() {
+            match super::backdrop::Backdrop::new(
+                hwnd,
+                glass_luminosity(self.system.light),
+                super::backdrop::Material::Acrylic,
+                cx,
+            ) {
+                Ok(brush) => self.backdrop = Some(brush),
+                Err(error) => eprintln!("volume OSD: no acrylic backdrop: {error:#}"),
+            }
+        }
         let glass = match &mut self.backdrop {
             Some(backdrop) if backdrop.usable() && self.over_fullscreen => {
                 backdrop.set_opacity(0.0);
@@ -1381,6 +1308,11 @@ impl Render for VolumeView {
         };
         if glass {
             surface.a -= glass_share * (1.0 - glass_tint(self.system.light));
+        }
+        let mut images = Images::default();
+        if !should_present {
+            self.images.update(images, Some(window), cx);
+            return div().size_full();
         }
         // Fallback: sample the wallpaper where the card settles, not mid-slide.
         // Over a fullscreen app the wallpaper is not what is behind the card.
@@ -1409,7 +1341,7 @@ impl Render for VolumeView {
                 let mut tint = surface;
                 tint.a = if self.system.light { 0.62 } else { 0.72 };
                 card.child(
-                    img(wallpaper.clone())
+                    images.img(wallpaper)
                         .absolute()
                         .left_0()
                         .top_0()
@@ -1653,7 +1585,7 @@ impl Render for VolumeView {
                             let size = chrome.icon_size * scale;
                             let muted = path.starts_with("app-muted:");
                             match app_glyph_key(path).and_then(|key| self.app_icons.get(key)) {
-                                Some(image) => img(image.clone())
+                                Some(image) => images.img(image)
                                     .size(px(size))
                                     .object_fit(ObjectFit::Contain)
                                     // Muted: the app's icon stays, faded.
@@ -1692,6 +1624,7 @@ impl Render for VolumeView {
         }
         if strip_h > 0.5 && !media.is_empty() {
             contents = contents.child(media_strip(
+                &mut images,
                 &media,
                 &chrome,
                 MediaFrame {
@@ -1736,7 +1669,7 @@ impl Render for VolumeView {
                             .relative()
                             .flex_shrink_0()
                             .size(px(widget_cover))
-                            .child(media_art(&media, &chrome, &frame, height, now))
+                            .child(media_art(&mut images, &media, &chrome, &frame, height, now))
                             .when(!inline_level && self.badge.value(now) > 0.01, |cover| {
                                 cover.child(media_badge(
                                     &glyphs,
@@ -1905,6 +1838,7 @@ impl Render for VolumeView {
                 .border_color(color),
             );
         }
+        self.images.update(images, Some(window), cx);
         div()
             .relative()
             .size_full()
@@ -2124,6 +2058,7 @@ fn intro_type(chrome: &VolumeChrome, scale: f32) -> (u16, f32) {
 
 /// Cover, title and artist above the meter row, in the theme's own colors.
 fn media_strip(
+    images: &mut Images,
     layers: &[(MediaLayer, f32)],
     chrome: &VolumeChrome,
     frame: MediaFrame,
@@ -2142,7 +2077,7 @@ fn media_strip(
                 .absolute()
                 .left(px(frame.inset))
                 .top(px(frame.inset))
-                .child(media_art(layers, chrome, &frame, frame.cover, Instant::now())),
+                .child(media_art(images, layers, chrome, &frame, frame.cover, Instant::now())),
         )
         .child(
             media_lines(layers, chrome, &frame, frame.cover, Instant::now())
@@ -2182,6 +2117,7 @@ fn tilted_art(image: &Image) -> Option<Arc<Image>> {
 
 /// The covers of every visible track, stacked for the crossfade.
 fn media_art(
+    images: &mut Images,
     layers: &[(MediaLayer, f32)],
     chrome: &VolumeChrome,
     frame: &MediaFrame,
@@ -2221,7 +2157,7 @@ fn media_art(
         let edge_len = cover * zoom;
         let corner = cover_radius * zoom;
         let art = match &layer.cover {
-            Some(image) => img(image.clone())
+            Some(image) => images.img(image)
                 .absolute()
                 .left_0()
                 .top_0()

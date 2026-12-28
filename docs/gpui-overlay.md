@@ -1,8 +1,8 @@
 # GPUI overlay
 
-The desktop overlay uses GPUI's Windows renderer. The settings window remains
-Dioxus; audio, hotkeys, the tray, config persistence, and visibility rules retain
-their existing message loop.
+The microphone indicator, volume OSD and mixer share one GPUI Windows renderer
+in the tray process. Settings run in a separate process. Audio, hotkeys, the tray,
+config persistence and visibility rules keep their Win32 message loop.
 
 ## Dependency choice
 
@@ -11,14 +11,9 @@ their existing message loop.
 vendored in `vendor/gpui_windows` from that same revision, with the
 `small-overlay` feature enabled. It defers unused render/font resources and
 reduces driver-thread overhead. GPUI core is not vendored.
-See [the memory investigation](research/gpui-memory.md) for measurements and
-[the backend notes](../vendor/gpui_windows/README.md) for the exact changes.
-The published `gpui 0.2.2` requires `cocoa =0.26.0`, while Dioxus requires
-`cocoa ^0.26.1`. Cargo resolves those constraints even for Windows targets.
-Using the upstream core with its Windows backend avoids the conflict without
-patching Dioxus. Do not replace `gpui_windows`
-with the all-platform `gpui_platform` loader: that reintroduces `gpui_macos`
-and its conflicting dependency.
+See [the background memory measurements](research/background-memory.md),
+[the earlier memory investigation](research/gpui-memory.md) and
+[the backend notes](../vendor/gpui_windows/README.md).
 
 Keep GPUI's `windows-manifest` feature enabled. Its resource selects Common
 Controls v6, required by GPUI's statically imported `TaskDialogIndirect`.
@@ -27,24 +22,34 @@ the legacy `comctl32.dll` and aborts before `main` with `0xC0000139`.
 
 ## Ownership
 
-- `src/gpui_overlay/mod.rs` owns the GPUI application, embedded SVG assets,
-  DirectWrite text measurement, appearance, and frame-driven transitions.
+- `src/gpui_overlay/runtime.rs` owns the command queue, GPUI application,
+  graphics connection and per-window shutdown deadlines.
+- `src/gpui_overlay/mod.rs` owns the microphone view, embedded SVG assets,
+  DirectWrite text measurement, appearance and frame-driven transitions.
 - `src/gpui_overlay/motion.rs` retargets from the current interpolated value.
   Repeated state updates do not restart an animation.
-- `src/native_overlay.rs` owns Windows placement, DPI/monitor selection,
-  non-activating/topmost behavior, click-through policy, and drag/click handling.
+- `src/native_overlay.rs` and `src/volume_osd.rs` own native placement, window
+  policy and input handling. They share the monitor snapshot in
+  `src/gpui_overlay/displays.rs`.
+- `src/gpui_overlay/images.rs` tracks image usage across mixer and OSD frames.
+  After the last visible layer releases a cover or icon, the view removes its
+  decoder entry and drops the corresponding GPU atlas tile.
 
-A controller keeps the latest overlay state; a dedicated Windows UI thread runs
-GPUI only while a surface is needed, with OLE initialization provided by its
-Windows platform. After hiding or changing themes/fonts, the old surface is
-removed, its event loop drains destruction work, and the platform/thread retire.
-Only plain settings and animation state transfer to the next surface. Settings/state updates wake an async channel receiver;
-there is no renderer polling loop. Updates in a burst are coalesced to the latest
-snapshot. The inactive frame throttle is disabled because an overlay should
-animate smoothly without taking focus.
+The tray keeps the latest microphone state. The first visible request starts
+GPUI on a dedicated thread. Settings updates, media changes and hides do not
+create a window. A hidden window remains available for 15 seconds after its
+last hide. A new show cancels that window's deadline. A permanently visible
+indicator can stay up while the other windows retire independently.
 
-The GPU surface follows the animated card size and keeps its percentage anchor
-stable. There is no extra window backdrop or shadow gutter.
+After the last window retires, GPUI switches to headless mode. This releases
+the DirectX devices and stops the vsync worker. One message pump and DirectWrite
+collection survive so GPUI can reuse its pooled text wrappers. The command
+queue remains connected through teardown, reconnect and startup retries.
+The app waits for a display request without polling. Popup requests carry
+generation numbers so a delayed close cannot hide a newly opened mixer.
+
+The GPU surface follows the animated card and its theme's shadow gutter while
+keeping the percentage anchor stable.
 Native surface/show operations are posted to the GPUI thread so they do not
 re-enter its renderer during a frame.
 
@@ -71,8 +76,8 @@ path and embedded Solar warning icon.
 
 TTF bytes remain embedded in the EXE with `include_bytes!`, but GPUI registers
 only the font required by a live text layer. Icon-only themes register no bundled
-fonts. Crossfades briefly retain the fonts of their live layers; retiring the
-platform frees the old collection. Cute Sticker's outlining font database is
+fonts. Each embedded family registers at most once per GPUI application.
+Cute Sticker's outlining font database is
 transient, its artwork cache holds at most two variants, and it is cleared when
 no sticker layer remains. Preset themes no longer inspect installed font families:
 
@@ -86,8 +91,8 @@ no sticker layer remains. Preset themes no longer inspect installed font familie
 | Brutalism | Archivo Black |
 
 The Custom picker includes these families and loads their local font assets in
-the settings WebView for previews. User-selected system fonts remain supported;
-they depend on the user's machine and are not redistributed. Existing saved
+settings for previews. User-selected system fonts depend on the user's machine
+and are not redistributed. Existing saved
 custom font selections are preserved.
 
 Font files and their upstream OFL notices are in `assets/fonts/overlay`.
@@ -141,8 +146,9 @@ Legacy Custom radius settings remain the fallback when no override is saved.
 Porcelain's inner rim follows its outer radius.
 
 Neon's halo breathes over a four-second cycle, from 65% to 100% of its original
-alpha, with its color, blur and gutter unchanged. Animation uses the same stable
-clock as the other ambient details and requests frames only while visible or fading.
+alpha, with its color, blur and gutter unchanged. Only this slow pulse uses a
+125 ms timer. Moving details such as the radar use 33 ms. Entrance and exit
+animations still request a frame on every vsync.
 
 ## Cute Sticker
 

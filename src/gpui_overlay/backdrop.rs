@@ -49,6 +49,7 @@ use windows::{
 /// Owns the thread's dispatcher queue only if we had to create it. GPUI
 /// initialized OLE on this thread; the queue must not change its apartment.
 struct QueueOwner(Option<DispatcherQueueController>);
+impl gpui::Global for QueueOwner {}
 
 impl QueueOwner {
     fn new() -> Result<Self> {
@@ -69,6 +70,25 @@ impl Drop for QueueOwner {
         if let Some(controller) = &self.0 {
             let _ = controller.ShutdownQueueAsync();
         }
+    }
+}
+
+/// A queue on the current STA needs its message pump until shutdown finishes.
+/// Quitting first would leave all of its composition resources behind.
+pub(super) async fn shutdown(cx: &mut gpui::AsyncApp) {
+    use std::time::{Duration, Instant};
+    use windows::Foundation::AsyncStatus;
+
+    let owner = cx.update(|cx| {
+        cx.has_global::<QueueOwner>().then(|| cx.remove_global::<QueueOwner>())
+    });
+    let Some(controller) = owner.and_then(|mut owner| owner.0.take()) else {
+        return;
+    };
+    let Ok(action) = controller.ShutdownQueueAsync() else { return };
+    let limit = Instant::now() + Duration::from_millis(500);
+    while matches!(action.Status(), Ok(AsyncStatus::Started)) && Instant::now() < limit {
+        cx.background_executor().timer(Duration::from_millis(5)).await;
     }
 }
 
@@ -99,7 +119,6 @@ pub(crate) struct Backdrop {
     visual: SpriteVisual,
     geometry: CompositionRoundedRectangleGeometry,
     luminosity: CompositionColorBrush,
-    _queue: QueueOwner,
     opacity: f32,
     level: u8,
     failed: bool,
@@ -108,7 +127,7 @@ pub(crate) struct Backdrop {
 
 impl Backdrop {
     /// Fails where the system has no such brush (Mica on Windows 10).
-    pub(crate) fn new(hwnd: HWND, luminosity: u8, material: Material) -> Result<Self> {
+    pub(crate) fn new(hwnd: HWND, luminosity: u8, material: Material, cx: &mut gpui::App) -> Result<Self> {
         let level = luminosity;
         // Lets brushes reach the desktop; not a window-wide material.
         let enabled = 1i32;
@@ -122,7 +141,11 @@ impl Backdrop {
         }
         .context("enabling desktop access for the backdrop brush")?;
 
-        let queue = QueueOwner::new().context("creating backdrop dispatcher queue")?;
+        // All three windows use one UI thread. The first one to request glass
+        // may retire while the other two are still using this dispatcher.
+        if !cx.has_global::<QueueOwner>() {
+            cx.set_global(QueueOwner::new().context("creating backdrop dispatcher queue")?);
+        }
         let compositor = Compositor::new().context("creating backdrop compositor")?;
         let interop: ICompositorDesktopInterop = compositor.cast()?;
         // false = the lower slot; GPUI holds the topmost one.
@@ -170,7 +193,6 @@ impl Backdrop {
             visual,
             geometry,
             luminosity,
-            _queue: queue,
             opacity: 0.0,
             level,
             failed: false,

@@ -9,8 +9,37 @@ fn refresh_runtime_state() {
     // "Microphone in use" is polled by the audio worker (`background.rs`).
 }
 
+fn mic_usage_needed(microphone: bool, tray: &TrayIconConfig, overlay: &OverlayConfig) -> bool {
+    microphone && (tray.show_mic_in_use || (overlay.enabled && overlay.visibility == "WhenMicInUse"))
+}
+
+#[test]
+fn background_cost_poll_only_for_visible_consumers() {
+    let mut tray = TrayIconConfig::default();
+    let mut overlay = OverlayConfig::default();
+    tray.show_mic_in_use = false;
+    overlay.enabled = true;
+    overlay.visibility = "WhenMuted".into();
+    assert!(!mic_usage_needed(true, &tray, &overlay));
+    overlay.visibility = "WhenMicInUse".into();
+    assert!(mic_usage_needed(true, &tray, &overlay));
+    overlay.enabled = false;
+    assert!(!mic_usage_needed(true, &tray, &overlay));
+    tray.show_mic_in_use = true;
+    assert!(mic_usage_needed(true, &tray, &overlay));
+    assert!(!mic_usage_needed(false, &tray, &overlay));
+}
+
+fn mic_usage_polling_enabled() -> bool {
+    let state = STATE.lock().unwrap();
+    mic_usage_needed(state.modules.microphone, &state.tray_icon, &state.overlay)
+}
+
 /// Read "microphone in use" on this thread. Fallback without the worker.
 fn refresh_mic_in_use_state_now() {
+    if !mic_usage_polling_enabled() {
+        return;
+    }
     match current_mic_in_use() {
         Ok(mic_in_use) => apply_mic_in_use(mic_in_use),
         Err(err) => eprintln!("failed to refresh microphone use state: {err:?}"),
@@ -19,7 +48,7 @@ fn refresh_mic_in_use_state_now() {
 
 /// Main thread: a new "microphone in use" reading.
 fn apply_mic_in_use(mic_in_use: bool) {
-    if !microphone_module_enabled() {
+    if !mic_usage_polling_enabled() {
         return;
     }
     let changed = {
@@ -732,6 +761,13 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
         indicator_device_id(&state.advanced.indicator_device, &state.hotkeys)
             != indicator_device_id(&config.advanced.indicator_device, &config.hotkeys);
     let microphone_was_enabled = state.modules.microphone;
+    let usage_was_needed = mic_usage_needed(microphone_was_enabled, &state.tray_icon, &state.overlay);
+    let usage_needed = mic_usage_needed(config.modules.microphone, &config.tray_icon, &config.overlay);
+    let usage_changed = usage_needed != usage_was_needed
+        || (usage_needed && state.tray_icon.mic_in_use_ignored_apps != config.tray_icon.mic_in_use_ignored_apps);
+    if !usage_needed {
+        state.mic_in_use = false;
+    }
     let osd_was_pinned = state.modules.volume && state.volume.osd.enabled
         && state.volume.osd.visibility == VolumeOsdVisibility::OnChangeAndWhileMuted;
     let mut holds_to_release = Vec::new();
@@ -832,6 +868,9 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     if !hwnd.0.is_null() && gamepad_monitoring_needed(true) {
         ensure_gamepad_monitors(true);
     }
+    if !hwnd.0.is_null() && usage_changed {
+        refresh_mic_in_use_state();
+    }
     sync_microphone_module(microphone_was_enabled);
     if !hwnd.0.is_null() {
         // Tray process only; the settings process has no OSD.
@@ -885,7 +924,6 @@ fn sync_microphone_module(was_enabled: bool) {
             refresh_tray_icon();
             if !was_enabled {
                 refresh_mute_state();
-                refresh_mic_in_use_state();
             }
         } else {
             remove_tray_icon();

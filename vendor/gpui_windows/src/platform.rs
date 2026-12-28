@@ -52,13 +52,97 @@ impl TrackedWindow {
     }
 }
 
+struct VSyncSession {
+    stop: AtomicBool,
+    invalidate_devices: Arc<AtomicBool>,
+    frame_demand: Arc<FrameDemand>,
+}
+
+// Keep a fast first paint for short flyouts. A prolonged sequence of changes
+// (e.g. scrolling an app's volume) is cheaper to animate on hardware. Prepare
+// it off the UI and vsync threads, at most once per windowed session.
+#[derive(Default)]
+struct OverlayAcceleration {
+    first_frame: Option<std::time::Instant>,
+    last_frame: Option<std::time::Instant>,
+    frames: u32,
+    device: Option<std::thread::JoinHandle<Result<DirectXDevices>>>,
+    attempted: bool,
+}
+
+impl OverlayAcceleration {
+    fn sustained(&mut self, demanded: bool, now: std::time::Instant) -> bool {
+        // A slow halo between short animations still wakes the provider more
+        // often than its device-loss poll. Do not join those separate bursts.
+        let interrupted = self.last_frame.is_some_and(|last| {
+            now.duration_since(last) > std::time::Duration::from_millis(80)
+        });
+        self.last_frame = demanded.then_some(now);
+        if interrupted || !demanded {
+            self.first_frame = None;
+            self.frames = 0;
+        }
+        if !demanded {
+            return false;
+        }
+        let first = self.first_frame.get_or_insert(now);
+        self.frames += 1;
+        if now.duration_since(*first) < std::time::Duration::from_secs(2) {
+            return false;
+        }
+        // Ignore slow ambient pulses. A single transition also ends well
+        // before this threshold, even on high refresh rate displays.
+        let busy = self.frames >= 48;
+        self.frames = 0;
+        self.first_frame = None;
+        busy
+    }
+
+    fn poll(&mut self, demanded: bool) -> Option<DirectXDevices> {
+        if !self.attempted && self.sustained(demanded, std::time::Instant::now()) {
+            self.attempted = true;
+            self.device = std::thread::Builder::new()
+                .name("overlay-gpu".into())
+                .spawn(DirectXDevices::new)
+                .log_err();
+        }
+        if self.device.as_ref()?.is_finished() {
+            let device = self.device.take()?.join().ok()?.log_err()?;
+            return (demanded && !device.is_software()).then_some(device);
+        }
+        None
+    }
+}
+
+impl VSyncSession {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            invalidate_devices: Arc::new(AtomicBool::new(false)),
+            frame_demand: Arc::new(FrameDemand::new()),
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        // A retiring worker must never consume the next session's first frame.
+        self.frame_demand.request();
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
-    vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    vsync_session: RefCell<Option<Arc<VSyncSession>>>,
+    /// The next windowed session may use the software adapter for small flyouts.
+    prefer_warp: Cell<bool>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -68,11 +152,6 @@ pub struct WindowsPlatform {
     text_system: Arc<dyn PlatformTextSystem>,
     direct_write_text_system: Option<Arc<DirectWriteTextSystem>>,
     drop_target_helper: Option<IDropTargetHelper>,
-    /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
-    /// as resizing them has failed, causing us to have lost at least the render target.
-    invalidate_devices: Arc<AtomicBool>,
-    /// Shared with every window and the `VSyncProvider` thread.
-    frame_demand: Arc<FrameDemand>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
@@ -270,8 +349,9 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             initial_windowing: RefCell::new(None),
-            vsync_stop: RefCell::new(None),
+            vsync_session: RefCell::new(None),
             headless,
+            prefer_warp: Cell::new(false),
             icon,
             background_executor,
             foreground_executor,
@@ -281,8 +361,6 @@ impl WindowsPlatform {
             disable_direct_composition,
             has_package_identity: has_package_identity(),
             drop_target_helper,
-            invalidate_devices: Arc::new(AtomicBool::new(false)),
-            frame_demand: Arc::new(FrameDemand::new()),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
         })
@@ -307,6 +385,8 @@ impl WindowsPlatform {
     }
 
     fn generate_creation_info(&self) -> WindowCreationInfo {
+        let session = self.vsync_session.borrow();
+        let session = session.as_ref().expect("windowed platform");
         WindowCreationInfo {
             icon: self.icon,
             executor: self.foreground_executor.clone(),
@@ -318,8 +398,8 @@ impl WindowsPlatform {
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
-            invalidate_devices: self.invalidate_devices.clone(),
-            frame_demand: self.frame_demand.clone(),
+            invalidate_devices: session.invalidate_devices.clone(),
+            frame_demand: session.frame_demand.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         }
     }
@@ -412,9 +492,17 @@ impl WindowsPlatform {
             .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
     }
 
+    /// Applies to the next connection, including recovery of that device.
+    /// Normal applications retain the hardware-first adapter selection.
+    #[cfg(feature = "small-overlay")]
+    pub fn set_overlay_warp_preference(&self, prefer_warp: bool) {
+        self.prefer_warp.set(prefer_warp);
+    }
+
     /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let devices = DirectXDevices::with_warp_preference(self.prefer_warp.get())
+            .context("Creating DirectX devices")?;
         if let Some(text_system) = &self.direct_write_text_system {
             text_system.handle_gpu_lost(&devices)?;
         }
@@ -425,11 +513,10 @@ impl WindowsPlatform {
 
     /// Stops vsync and releases the DirectX devices. No window may be open.
     fn detach_gpu(&self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
+        if let Some(session) = self.vsync_session.borrow_mut().take() {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
-            stop.store(true, Ordering::Release);
-            self.frame_demand.request();
+            session.stop();
         }
         if let Some(text_system) = &self.direct_write_text_system {
             text_system.release_gpu();
@@ -444,44 +531,77 @@ impl WindowsPlatform {
         let Some(direct_write_text_system) = &self.direct_write_text_system else {
             return;
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        *self.vsync_stop.borrow_mut() = Some(stop.clone());
+        let session = Arc::new(VSyncSession::new());
+        *self.vsync_session.borrow_mut() = Some(session.clone());
         let mut directx_device = directx_devices;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(direct_write_text_system);
-        let invalidate_devices = self.invalidate_devices.clone();
-        let frame_demand = self.frame_demand.clone();
+        let mut prefer_warp = self.prefer_warp.get() && directx_device.is_software();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let mut acceleration = OverlayAcceleration::default();
                 loop {
                     // Silence: sleep until a window asks for a frame. The timeout keeps
                     // device-loss detection and `stop` responsive while idle.
-                    let demanded = frame_demand.take(IDLE_DEVICE_POLL_INTERVAL);
+                    let demanded = session.frame_demand.take(IDLE_DEVICE_POLL_INTERVAL);
+                    if session.stopped() {
+                        break;
+                    }
                     let (signal_source, signal_at) = if demanded {
                         let source = vsync_provider.wait_for_vsync();
                         (source, PlatformFrameSignal::capture(scheduler::Instant::now))
                     } else {
                         (FrameRequestSource::LocalSchedule, None)
                     };
-                    if stop.load(Ordering::Acquire) {
+                    if session.stopped() {
                         break;
                     }
-                    if check_device_lost(&directx_device.device)
-                        || invalidate_devices.fetch_and(false, Ordering::Acquire)
+                    if prefer_warp && let Some(gpu) = acceleration.poll(demanded) {
+                        // Keep the known-good adapter until every live window
+                        // and the text system have accepted the replacement.
+                        publish_device(
+                            &gpu, platform_window.as_raw(), validation_number,
+                            &session, &text_system, false,
+                        );
+                        if session.stopped() {
+                            break;
+                        }
+                        if session.invalidate_devices.swap(false, Ordering::AcqRel) {
+                            log::warn!("Could not migrate all overlay windows, restoring WARP");
+                            publish_device(
+                                &directx_device, platform_window.as_raw(), validation_number,
+                                &session, &text_system, false,
+                            );
+                        } else {
+                            directx_device = gpu;
+                            prefer_warp = false;
+                        }
+                    }
+                    if session.invalidate_devices.swap(false, Ordering::AcqRel)
+                        || check_device_lost(&directx_device.device)
                     {
                         if let Err(err) = handle_gpu_device_lost(
                             &mut directx_device,
                             platform_window.as_raw(),
                             validation_number,
-                            &all_windows,
+                            &session,
                             &text_system,
+                            prefer_warp,
                         ) {
-                            panic!("Device lost: {err}");
+                            if session.stopped() {
+                                break;
+                            }
+                            log::error!("Device recovery failed: {err:#}");
+                            session.invalidate_devices.store(true, Ordering::Release);
+                            continue;
+                        }
+                        if session.stopped() {
+                            break;
                         }
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
@@ -775,12 +895,16 @@ impl Platform for WindowsPlatform {
         if !self.is_windowed() {
             return Err(anyhow!("cannot open windows while headless"));
         }
+        // Creating a native window pumps messages. Keep the device borrowed
+        // until the HWND participates in the platform's recovery broadcast.
+        let devices = self.inner.state.directx_devices.borrow();
         let window = WindowsWindow::new(handle, options, self.generate_creation_info())?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
         });
+        drop(devices);
 
         Ok(Box::new(window))
     }
@@ -1369,23 +1493,62 @@ impl WindowsPlatformInner {
     }
 
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let directx_devices = lparam.0 as *const DirectXDevices;
-        let directx_devices = unsafe { &*directx_devices };
-        let mut current = self.state.directx_devices.borrow_mut();
-        // The platform may have switched to headless while the device was being recovered.
-        if current.is_some() {
-            *current = Some(directx_devices.clone());
+        // Detach and publication run on the UI thread. A stopped session is never reused.
+        let recovery = unsafe { &*(lparam.0 as *const DeviceRecovery<'_>) };
+        if recovery.session.stopped() {
+            return Some(0);
         }
+        let replacement = if let Some(devices) = recovery.devices {
+            if self.state.directx_devices.try_borrow_mut().is_err() {
+                // Nested inside open_window. The provider retries once this
+                // callback returns and the new window has finished registering.
+                recovery.session.invalidate_devices.store(true, Ordering::Release);
+                return Some(0);
+            }
+            if let Some(text_system) = recovery.text_system.upgrade()
+                && let Err(error) = text_system.handle_gpu_lost(devices)
+            {
+                // A Win32 callback must not unwind. Leave the old device in
+                // place and let the provider retry before publishing any windows.
+                log::error!("DirectWrite recovery failed: {error:#}");
+                recovery.session.invalidate_devices.store(true, Ordering::Release);
+                return Some(0);
+            }
+            *self.state.directx_devices.borrow_mut() = Some(devices.clone());
+            Some(LPARAM(devices as *const _ as _))
+        } else {
+            None
+        };
 
+        if let Some(windows) = self.raw_window_handles.upgrade() {
+            // A synchronous callback can close a window or even detach the session.
+            let handles: SmallVec<[HWND; 4]> =
+                windows.read().iter().map(TrackedWindow::as_raw).collect();
+            for handle in handles {
+                if recovery.session.stopped() {
+                    break;
+                }
+                let validation = WPARAM(self.validation_number);
+                unsafe {
+                    if let Some(devices) = replacement {
+                        // The stack pointer is only valid for a synchronous call.
+                        SendMessageW(handle, WM_GPUI_GPU_DEVICE_LOST, Some(validation), Some(devices));
+                    } else {
+                        // Repaint after a nested creation/layout callback returns.
+                        PostMessageW(Some(handle), WM_GPUI_FORCE_UPDATE_WINDOW, validation, LPARAM(0))
+                            .log_err();
+                    }
+                }
+            }
+        }
         Some(0)
     }
 }
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            stop.store(true, Ordering::Release);
-            self.frame_demand.request();
+        if let Some(session) = self.vsync_session.borrow_mut().take() {
+            session.stop();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1688,59 +1851,67 @@ fn is_window_station_visible() -> bool {
     result.is_ok() && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
+struct DeviceRecovery<'a> {
+    session: &'a VSyncSession,
+    text_system: &'a std::sync::Weak<DirectWriteTextSystem>,
+    // None requests the delayed repaint after device installation.
+    devices: Option<&'a DirectXDevices>,
+}
+
 fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
     validation_number: usize,
-    all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    session: &VSyncSession,
     text_system: &std::sync::Weak<DirectWriteTextSystem>,
+    prefer_warp: bool,
 ) -> Result<()> {
-    // Here we wait a bit to ensure the system has time to recover from the device lost state.
-    // If we don't wait, the final drawing result will be blank.
+    // Without this delay the final drawing result can be blank.
     std::thread::sleep(std::time::Duration::from_millis(350));
-
+    if session.stopped() {
+        return Ok(());
+    }
     *directx_devices = try_to_recover_from_device_lost(|| {
-        DirectXDevices::new().context("Failed to recreate new DirectX devices after device lost")
+        DirectXDevices::with_warp_preference(prefer_warp)
+            .context("Failed to recreate new DirectX devices after device lost")
     })?;
-    log::info!("DirectX devices successfully recreated.");
-
-    let lparam = LPARAM(directx_devices as *const _ as _);
-    unsafe {
-        SendMessageW(
-            platform_window,
-            WM_GPUI_GPU_DEVICE_LOST,
-            Some(WPARAM(validation_number)),
-            Some(lparam),
-        );
-    }
-
-    if let Some(text_system) = text_system.upgrade() {
-        text_system.handle_gpu_lost(&directx_devices)?;
-    }
-    if let Some(all_windows) = all_windows.upgrade() {
-        for window in all_windows.read().iter() {
-            unsafe {
-                SendMessageW(
-                    window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(WPARAM(validation_number)),
-                    Some(lparam),
-                );
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        for window in all_windows.read().iter() {
-            unsafe {
-                SendMessageW(
-                    window.as_raw(),
-                    WM_GPUI_FORCE_UPDATE_WINDOW,
-                    Some(WPARAM(validation_number)),
-                    None,
-                );
-            }
-        }
-    }
+    publish_device(directx_devices, platform_window, validation_number, session, text_system, true);
     Ok(())
+}
+
+fn publish_device(
+    directx_devices: &DirectXDevices,
+    platform_window: HWND,
+    validation_number: usize,
+    session: &VSyncSession,
+    text_system: &std::sync::Weak<DirectWriteTextSystem>,
+    recovering: bool,
+) {
+    let notify = |devices: Option<&DirectXDevices>| {
+        let recovery = DeviceRecovery {
+            session,
+            text_system,
+            devices,
+        };
+        // Both the envelope and devices are borrowed only for this synchronous call.
+        unsafe {
+            SendMessageW(
+                platform_window,
+                WM_GPUI_GPU_DEVICE_LOST,
+                Some(WPARAM(validation_number)),
+                Some(LPARAM(&recovery as *const _ as _)),
+            );
+        }
+    };
+    if !session.stopped() {
+        notify(Some(directx_devices));
+        if recovering {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if !session.stopped() && !session.invalidate_devices.load(Ordering::Acquire) {
+            notify(None);
+        }
+    }
 }
 
 const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");
@@ -1861,6 +2032,62 @@ mod tests {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{encode_restart_arguments, username_and_password};
+
+    #[test]
+    fn short_bursts_and_slow_pulses_stay_on_the_fast_start_adapter() {
+        use super::OverlayAcceleration;
+        use std::time::{Duration, Instant};
+
+        let mut load = OverlayAcceleration::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for frame in 0..120 {
+            assert!(!load.sustained(true, at(frame * 5)));
+        }
+        assert!(!load.sustained(false, at(900)));
+        for frame in 0..35 {
+            assert!(!load.sustained(true, at(1000 + frame * 125)));
+        }
+        assert!(!load.sustained(false, at(6000)));
+        for frame in 0..100 {
+            assert!(!load.sustained(true, at(7000 + frame * 20)));
+        }
+        assert!(load.sustained(true, at(9000)));
+    }
+
+    #[test]
+    fn an_ambient_pulse_separates_short_animations() {
+        use super::OverlayAcceleration;
+        use std::time::{Duration, Instant};
+
+        let mut load = OverlayAcceleration::default();
+        let now = Instant::now();
+        for burst in 0..4 {
+            for frame in 0..80 {
+                let at = now + Duration::from_millis(burst * 1000 + frame * 10);
+                assert!(!load.sustained(true, at));
+            }
+        }
+    }
+
+    #[test]
+    fn detached_vsync_cannot_consume_new_session_invalidation() {
+        use super::{Ordering, VSyncSession};
+
+        let old = VSyncSession::new();
+        old.stop();
+        let new = VSyncSession::new();
+        new.frame_demand.request();
+        new.invalidate_devices.store(true, Ordering::Release);
+        assert!(old.stopped());
+        assert!(!new.stopped());
+        assert!(!old.invalidate_devices.swap(false, Ordering::Acquire));
+        assert!(new.invalidate_devices.load(Ordering::Acquire));
+        let now = std::time::Duration::ZERO;
+        assert!(old.frame_demand.take(now));
+        assert!(!old.frame_demand.take(now));
+        assert!(new.frame_demand.take(now));
+    }
 
     #[test]
     fn test_read_credential_with_username() {

@@ -354,6 +354,20 @@ fn poll_pending_mute_verifications(jobs: &mut Vec<PendingMuteVerification>, now:
     }
 }
 
+fn audio_deadline(poll: Option<Instant>, verify: Option<Instant>) -> Option<Instant> {
+    poll.into_iter().chain(verify).min()
+}
+
+#[test]
+fn background_cost_mute_verification_wakes_without_usage_poll() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    assert_eq!(audio_deadline(None, None), None);
+    assert_eq!(audio_deadline(None, Some(now)), Some(now));
+    assert_eq!(audio_deadline(Some(later), Some(now)), Some(now));
+    assert_eq!(audio_deadline(Some(now), Some(later)), Some(now));
+}
+
 fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
     // Core Audio is free-threaded; this thread needs COM, not an STA.
     if let Err(err) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
@@ -362,19 +376,23 @@ fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
     }
     let interval = Duration::from_millis(MIC_IN_USE_REFRESH_MS);
     let verify_interval = Duration::from_millis(MUTE_VERIFY_POLL_MS);
-    let mut next_poll = Instant::now();
+    let mut next_poll = mic_usage_polling_enabled().then(Instant::now);
     let mut next_verify = Instant::now();
     // Unknown until the first reading, so that one is always posted.
     let mut last_in_use: Option<bool> = None;
     let mut pending_verifications: Vec<PendingMuteVerification> = Vec::new();
     loop {
-        let now = Instant::now();
-        let mut wait = next_poll.saturating_duration_since(now);
-        if !pending_verifications.is_empty() {
-            wait = wait.min(next_verify.saturating_duration_since(now));
-        }
+        // Without a usage indicator or pending readback, only events can require work.
+        let deadline = audio_deadline(
+            next_poll,
+            (!pending_verifications.is_empty()).then_some(next_verify),
+        );
+        let received = match deadline {
+            Some(at) => jobs.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => jobs.recv().map_err(|_| flume::RecvTimeoutError::Disconnected),
+        };
         let mut poll_now = false;
-        match jobs.recv_timeout(wait) {
+        match received {
             Ok(job) => {
                 for job in std::iter::once(job).chain(jobs.try_iter()) {
                     match job {
@@ -399,7 +417,7 @@ fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
                 }
             }
             Err(flume::RecvTimeoutError::Timeout) => {
-                poll_now = Instant::now() >= next_poll;
+                poll_now = next_poll.is_some_and(|at| Instant::now() >= at);
             }
             Err(flume::RecvTimeoutError::Disconnected) => break,
         }
@@ -413,11 +431,12 @@ fn run_audio_worker(jobs: flume::Receiver<AudioJob>) {
         if !poll_now {
             continue;
         }
-        next_poll = Instant::now() + interval;
-        if !microphone_module_enabled() {
+        if !mic_usage_polling_enabled() {
+            next_poll = None;
             last_in_use = None;
             continue;
         }
+        next_poll = Some(Instant::now() + interval);
         let in_use = match current_mic_in_use() {
             Ok(in_use) => in_use,
             Err(err) => {

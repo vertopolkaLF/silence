@@ -1,26 +1,21 @@
 //! Windows overlay behavior. All pixels and frame timing belong to GPUI.
-use crate::gpui_overlay::{Command, Snapshot};
+use crate::gpui_overlay::{Command, Snapshot, displays::{MonitorRect, forget_monitors, selected_monitor}};
 use anyhow::{Context as _, Result};
 use once_cell::sync::Lazy;
 use std::{
-    mem::size_of,
     sync::{
         Mutex,
         atomic::{AtomicIsize, Ordering},
     },
 };
 use windows::Win32::{
-    Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     System::Threading::GetCurrentProcessId,
     Graphics::{
         Dwm::{DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute},
-        Gdi::{
-            BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-            PAINTSTRUCT,
-        },
+        Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT},
     },
     UI::{
-        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, VK_LBUTTON},
         WindowsAndMessaging::*,
     },
@@ -76,15 +71,10 @@ pub fn init(_instance: HINSTANCE, muted: bool, settings: &crate::OverlayConfig) 
     if OVERLAY.lock().unwrap().is_some() {
         return Ok(());
     }
-    crate::gpui_overlay::start(muted, settings.clone())
+    prepare(muted, settings.clone(), crate::gpui_overlay::runtime::sender()?)
 }
 
-pub(super) fn attach(
-    hwnd: HWND,
-    _muted: bool,
-    _settings: crate::OverlayConfig,
-    sender: flume::Sender<Command>,
-) -> Result<()> {
+pub(super) fn attach(hwnd: HWND) -> Result<()> {
     unsafe {
         // GPUI's popup starts with a zero style. Explicitly make this a borderless
         // popup so Windows cannot supply the default overlapped-window frame.
@@ -129,7 +119,6 @@ pub(super) fn attach(
     let mut guard = OVERLAY.lock().unwrap();
     let native = guard.as_mut().context("overlay control state missing")?;
     native.hwnd = hwnd;
-    native.sender = sender;
     // Keep the latest audio/settings/positioning state received during recreation.
     native.last_surface = None;
     native.presented = false;
@@ -191,7 +180,9 @@ pub fn update(muted: bool, settings: &crate::OverlayConfig) {
         if overlay.settings.behaviour != "Button" || overlay.positioning {
             overlay.pending_single_click = false;
             unsafe {
-                let _ = KillTimer(overlay.hwnd, ID_SINGLE_CLICK_TIMER);
+                if !overlay.hwnd.0.is_null() {
+                    let _ = KillTimer(overlay.hwnd, ID_SINGLE_CLICK_TIMER);
+                }
             }
         }
         unsafe {
@@ -220,6 +211,7 @@ pub fn hide() {
     }
 }
 pub fn reposition() {
+    forget_monitors();
     if let Some(overlay) = OVERLAY.lock().unwrap().as_ref() {
         overlay.notify();
     }
@@ -227,11 +219,11 @@ pub fn reposition() {
 pub fn set_positioning(active: bool) -> Option<(f64, f64)> {
     let mut guard = OVERLAY.lock().unwrap();
     let overlay = guard.as_mut()?;
-    let position = if active {
-        None
-    } else {
-        Some(overlay.current_percent_position())
-    };
+    // A quick click on Done may arrive before the first native layout. Never
+    // save the placeholder coordinates from prepare() over a user's position.
+    let position = (!active && overlay.positioning && !overlay.hwnd.0.is_null()
+        && !overlay.awaiting_first_paint)
+        .then(|| overlay.current_percent_position());
     overlay.positioning = active;
     overlay.dragging = false;
     overlay.drag_moved = false;
@@ -272,6 +264,10 @@ pub(super) fn suspend_surface() {
         overlay.pending_single_click = false;
         overlay.dragging = false;
     }
+}
+
+pub(super) fn wants_window() -> bool {
+    OVERLAY.lock().unwrap().as_ref().is_some_and(|overlay| overlay.visible)
 }
 
 pub(super) fn detach() {
@@ -434,8 +430,9 @@ impl NativeOverlay {
     }
     fn apply_layout(&mut self) {
         if !self.dragging {
-            self.x = self.saved_x();
-            self.y = self.saved_y();
+            let rect = self.selected_monitor().rect;
+            self.x = rect.left + percent_to_axis(self.settings.position_x, rect.right - rect.left, self.width);
+            self.y = rect.top + percent_to_axis(self.settings.position_y, rect.bottom - rect.top, self.height);
         }
         self.place_surface();
     }
@@ -446,7 +443,7 @@ impl NativeOverlay {
             self.surface_width,
             self.surface_height,
         );
-        if self.last_surface != Some(bounds) {
+        if !self.hwnd.0.is_null() && self.last_surface != Some(bounds) {
             self.last_surface = Some(bounds);
             // Apply after GPUI releases its frame borrows, never re-enter the renderer.
             unsafe {
@@ -469,20 +466,6 @@ impl NativeOverlay {
             rect.bottom - surface_top
         };
         (distance as f32 * self.slide).round() as i32
-    }
-
-    fn saved_x(&self) -> i32 {
-        let monitor = self.selected_monitor();
-        let rect = monitor.rect;
-        let screen = (rect.right - rect.left).max(self.width);
-        rect.left + percent_to_axis(self.settings.position_x, screen, self.width)
-    }
-
-    fn saved_y(&self) -> i32 {
-        let monitor = self.selected_monitor();
-        let rect = monitor.rect;
-        let screen = (rect.bottom - rect.top).max(self.height);
-        rect.top + percent_to_axis(self.settings.position_y, screen, self.height)
     }
 
     fn process_drag(&mut self) -> Option<(f64, f64)> {
@@ -596,9 +579,7 @@ impl NativeOverlay {
 
     fn native_scale(&self) -> f64 {
         let user_scale = self.settings.scale.clamp(10, 400) as f64 / 100.0;
-        user_scale
-            * monitor_dpi_scale(self.selected_monitor().handle)
-                .unwrap_or_else(|| dpi_scale(self.hwnd))
+        user_scale * self.selected_monitor().scale(self.hwnd)
     }
 
     fn set_click_through(&self, click_through: bool) {
@@ -637,6 +618,10 @@ unsafe extern "system" fn overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            forget_monitors();
+            unsafe { forward_window_message(hwnd, msg, wparam, lparam) }
+        }
         // Every pixel, including the shadow gutter, belongs to GPUI.
         WM_NCCALCSIZE => LRESULT(0),
         WM_PAINT => {
@@ -694,6 +679,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             unsafe {
                 let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 if visible {
+                    // A newly placed, fully off-screen surface may have no
+                    // update region. Its first WM_PAINT starts the entrance.
+                    let _ = InvalidateRect(hwnd, None, false);
                     restore_topmost(hwnd);
                     if SetTimer(hwnd, ID_TOPMOST_TIMER, TOPMOST_INTERVAL_MS, None) == 0 {
                         eprintln!("overlay: failed to start topmost maintenance timer");
@@ -903,83 +891,6 @@ fn axis_to_percent(position: i32, screen: i32, size: i32) -> f64 {
     (position as f64 * 100.0 / available).clamp(0.0, 100.0)
 }
 
-fn selected_monitor(display: &str) -> MonitorRect {
-    let monitors = monitor_rects();
-    let primary = monitors
-        .iter()
-        .find(|monitor| monitor.primary)
-        .or_else(|| monitors.first());
-
-    if display == crate::OVERLAY_DISPLAY_PRIMARY || display.is_empty() {
-        return primary.cloned().unwrap_or_default();
-    }
-
-    monitors
-        .iter()
-        .find(|monitor| monitor.id == display)
-        .or(primary)
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn monitor_rects() -> Vec<MonitorRect> {
-    let mut monitors = Vec::<MonitorRect>::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            HDC::default(),
-            None,
-            Some(collect_monitor_rect),
-            LPARAM(&mut monitors as *mut _ as isize),
-        );
-    }
-    monitors
-}
-
-#[derive(Clone, Default)]
-struct MonitorRect {
-    handle: HMONITOR,
-    id: String,
-    rect: RECT,
-    primary: bool,
-}
-
-unsafe extern "system" fn collect_monitor_rect(
-    monitor: HMONITOR,
-    _hdc: HDC,
-    _rect: *mut RECT,
-    data: LPARAM,
-) -> BOOL {
-    let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorRect>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        monitors.push(MonitorRect {
-            handle: monitor,
-            id: format!("Monitor{}", monitors.len() + 1),
-            rect: info.rcMonitor,
-            primary: (info.dwFlags & 1) != 0,
-        });
-    }
-    true.into()
-}
-
-fn dpi_scale(hwnd: HWND) -> f64 {
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    dpi as f64 / 96.0
-}
-
-fn monitor_dpi_scale(monitor: HMONITOR) -> Option<f64> {
-    if monitor.0.is_null() {
-        return None;
-    }
-
-    let mut dpi_x = 96;
-    let mut dpi_y = 96;
-    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.ok()?;
-    Some(dpi_x.max(dpi_y).max(96) as f64 / 96.0)
-}
 
 fn mouse_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }

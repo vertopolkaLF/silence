@@ -7,16 +7,17 @@
 //! read and written here directly through [`crate::volume_sessions`], polled
 //! while the popup is open.
 
+use super::images::Images;
 use super::{motion::Motion, theme::System};
 use crate::settings_ui::anim::{self, Easing, Transition};
-use crate::volume_popup::{CARD_W, GUTTER, PopupCommand, VolumePopupState};
+use crate::volume_popup::{self as popup, CARD_W, GUTTER, PopupCommand, VolumePopupState};
 use crate::volume_sessions::{self, AppVolume};
 use gpui::{
     App, Bounds, BoxShadow, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     ObjectFit, ParentElement, Render, Rgba, ScrollDelta, ScrollWheelEvent,
     StatefulInteractiveElement, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, rgba, size,
+    WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -78,7 +79,7 @@ const PRESS: Transition = Transition::new(80, Easing::EaseOut);
 /// Closes on its own if Windows never let it take focus.
 const UNFOCUSED_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Row style from Settings → Volume → Tray icon → Slider popup.
+/// Row style from Settings Ã¢â€ â€™ Volume Ã¢â€ â€™ Tray icon Ã¢â€ â€™ Slider popup.
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     /// Names above full-width sliders instead of one line per row.
@@ -180,56 +181,85 @@ thread_local! {
 
 pub(crate) fn handle(command: PopupCommand, cx: &mut App) {
     match command {
-        PopupCommand::Show { anchor, state } => show(anchor, state, cx),
-        PopupCommand::Update(state) => with_view(cx, |view, cx| view.set_state(state, cx)),
-        PopupCommand::Close => with_view(cx, |view, cx| view.close(cx)),
-        PopupCommand::Prewarm => {
-            if POPUP.with(|popup| popup.borrow().is_none()) {
-                create(cx);
+        PopupCommand::Show { request, anchor, state } => {
+            if let Some(id) = request.claim() {
+                show(id, anchor, state, cx);
             }
-            with_view(cx, |view, cx| view.refresh_apps(cx));
         }
+        PopupCommand::Update(id, state) if popup::current(id) => {
+            with_view(id, cx, |view, cx| view.set_state(state, cx));
+        }
+        PopupCommand::Update(..) => {}
+        PopupCommand::Close(id) => with_view(id, cx, |view, cx| view.close(cx)),
     }
 }
 
-fn with_view(cx: &mut App, f: impl FnOnce(&mut PopupView, &mut Context<PopupView>)) {
-    let Some((handle, _)) = POPUP.with(|popup| popup.borrow().clone()) else {
-        return;
-    };
-    let _ = handle.update(cx, |view, _, cx| f(view, cx));
+/// Release the popup on its owning GPUI thread, before detaching the GPU.
+pub(super) fn remove(cx: &mut App) {
+    if let Some((handle, _)) = POPUP.take() {
+        let _ = handle.update(cx, |view, window, _| {
+            view.backdrop = None;
+            window.remove_window();
+        });
+    }
 }
 
-fn popup_hwnd() -> Option<HWND> {
+fn with_view(id: u64, cx: &mut App, f: impl FnOnce(&mut PopupView, &mut Context<PopupView>)) {
+    let Some((handle, _)) = POPUP.with(|popup| *popup.borrow()) else {
+        return;
+    };
+    if handle
+        .update(cx, |view, _, cx| {
+            if view.generation == id {
+                f(view, cx);
+            }
+        })
+        .is_err()
+    {
+        POPUP.take();
+        popup::finish(id, false);
+    }
+}
+
+pub(super) fn popup_hwnd() -> Option<HWND> {
     POPUP.with(|popup| popup.borrow().as_ref().map(|(_, hwnd)| *hwnd))
 }
 
-fn show(anchor: RECT, state: VolumePopupState, cx: &mut App) {
-    let existing = POPUP.with(|popup| popup.borrow().clone());
-    let Some((handle, hwnd)) = existing.or_else(|| create(cx)) else {
-        return;
-    };
-    let region_h = handle
-        .update(cx, |view, window, cx| {
-            view.set_state(state, cx);
-            view.reopen(window, cx);
-            view.resize(cx);
-            view.region_card_h
-                .min(crate::volume_popup::max_card_height(anchor))
-        })
-        .ok();
-    match region_h {
-        Some(region_h) => {
-            region_later(cx, hwnd, anchor, region_h);
-            place_later(cx, hwnd, anchor, true);
-        }
-        None => {
-            POPUP.with(|popup| popup.borrow_mut().take());
-        }
-    }
+fn valid(hwnd: HWND) -> bool {
+    popup_hwnd() == Some(hwnd) && popup::owns_window(hwnd)
 }
 
-/// The popup window lives for the whole session, hidden between uses, so a
-/// click only has to move and show it.
+fn show(id: u64, anchor: RECT, state: VolumePopupState, cx: &mut App) {
+    let mut existing = POPUP.with(|popup| *popup.borrow());
+    while popup::current(id) {
+        let reused = existing.is_some();
+        let Some((handle, hwnd)) = existing.take().or_else(|| create(cx)) else {
+            break;
+        };
+        if !popup::current(id) {
+            return;
+        }
+        if valid(hwnd)
+            && let Ok(height) = handle.update(cx, |view, window, cx| {
+                view.generation = id;
+                view.set_state(state.clone(), cx);
+                view.reopen(window, cx);
+                view.resize(cx);
+                view.region_card_h.min(popup::max_card_height(anchor))
+            })
+        {
+            place_later(cx, hwnd, anchor, id, height);
+            return;
+        }
+        remove(cx);
+        if !reused {
+            break;
+        }
+    }
+    popup::finish(id, false);
+}
+
+/// Reuse the window for repeated clicks until the idle timeout.
 fn create(cx: &mut App) -> Option<(WindowHandle<PopupView>, HWND)> {
     let state = VolumePopupState {
         device_id: String::new(),
@@ -277,14 +307,16 @@ fn create(cx: &mut App) -> Option<(WindowHandle<PopupView>, HWND)> {
         .flatten();
     let Some(hwnd) = hwnd else {
         eprintln!("volume popup: no Win32 handle");
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
         return None;
     };
     crate::volume_popup::attach(hwnd);
-    let _ = handle.update(cx, |view, _, _| {
+    let _ = handle.update(cx, |view, _, cx| {
         view.backdrop = match super::backdrop::Backdrop::new(
             hwnd,
             luminosity(view.system.light),
             super::backdrop::Material::Mica,
+            cx,
         ) {
             Ok(backdrop) => Some(backdrop),
             Err(error) => {
@@ -298,34 +330,38 @@ fn create(cx: &mut App) -> Option<(WindowHandle<PopupView>, HWND)> {
     Some((handle, hwnd))
 }
 
-/// [`place`] once GPUI has released the app. `SetWindowPos` delivers
+/// Place once GPUI has released the app. `SetWindowPos` delivers
 /// `WM_SIZE` synchronously; inside an update GPUI cannot apply it, keeps the
 /// old viewport and draws the card offset and cropped.
-fn place_later(cx: &App, hwnd: HWND, anchor: RECT, activate: bool) {
-    cx.spawn(async move |_| place(hwnd, anchor, activate)).detach();
-}
-
-/// Moves (and with `activate`, shows and focuses) the window above
-/// `anchor`. The window is always sized for the tallest card; only the
-/// card inside it and the window region change. Never call it inside a
-/// GPUI update.
-fn place(hwnd: HWND, anchor: RECT, activate: bool) {
-    let (x, y, width, height) =
-        crate::volume_popup::placement(anchor, crate::volume_popup::max_card_height(anchor));
-    unsafe {
-        if activate {
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
-            let _ = SetForegroundWindow(hwnd);
-        } else {
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+fn place_later(cx: &App, hwnd: HWND, anchor: RECT, id: u64, card_h: f32) {
+    cx.spawn(async move |_| {
+        if !popup::current(id) || !valid(hwnd) {
+            return;
         }
-    }
+        set_region(hwnd, anchor, card_h);
+        let (x, y, width, height) = popup::placement(anchor, popup::max_card_height(anchor));
+        if !popup::current(id) || !valid(hwnd) {
+            return;
+        }
+        unsafe {
+            let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE;
+            if SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags).is_err() {
+                popup::request_close(id);
+            } else if popup::current(id) && valid(hwnd) {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    })
+    .detach();
 }
 
-/// Lightness the Mica wallpaper is blended to (candle-tray's tuning).
-/// [`set_region`] outside the current update, like [`place_later`].
-fn region_later(cx: &App, hwnd: HWND, anchor: RECT, card_h: f32) {
-    cx.spawn(async move |_| set_region(hwnd, anchor, card_h)).detach();
+fn region_later(cx: &App, hwnd: HWND, anchor: RECT, card_h: f32, id: u64) {
+    cx.spawn(async move |_| {
+        if popup::current(id) && valid(hwnd) {
+            set_region(hwnd, anchor, card_h);
+        }
+    })
+    .detach();
 }
 
 /// Clips the window to a card `card_h` tall (plus its shadow gutter).
@@ -440,10 +476,12 @@ struct AppRow {
 }
 
 struct PopupView {
+    images: Images,
     state: VolumePopupState,
     /// Device level while dragging, ahead of the tray's confirmation.
     local_percent: Option<u8>,
     apps: Vec<AppRow>,
+    refreshing: bool,
     next_apps_refresh: u64,
     applied_apps_refresh: u64,
     output_epoch: u64,
@@ -469,6 +507,7 @@ struct PopupView {
     swapping: bool,
     /// App list opacity during a swap.
     list_fade: Motion,
+    generation: u64,
     closing: bool,
     was_active: bool,
     focus: FocusHandle,
@@ -482,20 +521,24 @@ struct PopupView {
 
 impl PopupView {
     fn new(state: VolumePopupState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|view, cx| view.images.clear(cx)).detach();
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.was_active = true;
                 view.timeout = None;
             } else if view.was_active {
+                popup::finish(view.generation, true);
                 view.close(cx);
             }
         });
         let layout = Layout::load();
         let height = layout.card_height(0, 0.0);
         Self {
+            images: Images::default(),
             state,
             local_percent: None,
             apps: Vec::new(),
+            refreshing: false,
             next_apps_refresh: 0,
             applied_apps_refresh: 0,
             output_epoch: 0,
@@ -509,12 +552,13 @@ impl PopupView {
             switcher: Motion::new(0.0, RESIZE_MS),
             wheel: 0.0,
             system: System::load(),
-            // Created hidden (prewarmed); `reopen` shows it.
+            // Created hidden until the first call to reopen.
             appear: Motion::decelerate(0.0, APPEAR_MS),
             card_h: Motion::new(height, RESIZE_MS),
             region_card_h: height,
             swapping: false,
             list_fade: Motion::new(1.0, SWAP_FADE_MS),
+            generation: 0,
             closing: true,
             was_active: false,
             focus: cx.focus_handle(),
@@ -555,7 +599,6 @@ impl PopupView {
         self.was_active = false;
         self.arm_timeout(cx);
         self.start_polling(cx);
-        crate::volume_popup::mark_open(true);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -586,6 +629,10 @@ impl PopupView {
 
     /// Reads the app sessions (and new icons) off the UI thread.
     fn refresh_apps(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.refreshing || !popup::current(self.generation) {
+            return;
+        }
+        self.refreshing = true;
         self.apply_layout(cx);
         self.next_apps_refresh += 1;
         let refresh = self.next_apps_refresh;
@@ -614,7 +661,11 @@ impl PopupView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                if view.output_epoch == output_epoch && refresh >= view.applied_apps_refresh {
+                view.refreshing = false;
+                if view.output_epoch == output_epoch
+                    && refresh >= view.applied_apps_refresh
+                    && popup::current(view.generation)
+                {
                     view.set_outputs(outputs, cx);
                     view.set_apps(apps, icons, output_epoch, refresh, cx);
                 }
@@ -788,21 +839,25 @@ impl PopupView {
         let Some(hwnd) = popup_hwnd() else {
             return;
         };
+        let id = self.generation;
         if target >= self.region_card_h || self.closing {
             self.shrink = None;
             self.region_card_h = target;
-            region_later(cx, hwnd, crate::volume_popup::last_anchor(), target);
+            region_later(cx, hwnd, crate::volume_popup::last_anchor(), target, id);
         } else {
             self.shrink = Some(cx.spawn(async move |view, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(RESIZE_MS + 20))
                     .await;
+                if !popup::current(id) || !valid(hwnd) {
+                    return;
+                }
                 let open = view.update(cx, |view, _| {
                     view.region_card_h = target;
                     !view.closing
                 });
                 // Outside the update; see `place_later`.
-                if open.unwrap_or(false) {
+                if open.unwrap_or(false) && popup::current(id) && valid(hwnd) {
                     set_region(hwnd, crate::volume_popup::last_anchor(), target);
                 }
             }));
@@ -837,21 +892,27 @@ impl PopupView {
             return;
         }
         self.closing = true;
+        self.output_epoch += 1;
         self.dragging = None;
         self.poll = None;
         // Don't replay collapses on the next open.
         self.apps.retain(|row| !row.leaving);
-        crate::volume_popup::mark_open(false);
+        popup::finish(self.generation, false);
+        self.timeout = None;
+        self.shrink = None;
+        let id = self.generation;
         self.appear.retarget(0.0, Instant::now());
         cx.notify();
         cx.spawn(async move |view, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(CLOSE_MS + 20))
                 .await;
-            let _ = view.update(cx, |view, _| {
-                if view.closing
+            let _ = view.update(cx, |view, cx| {
+                if view.closing && view.generation == id
                     && let Some(hwnd) = popup_hwnd()
+                    && valid(hwnd)
                 {
+                    view.images.clear(cx);
                     // Hide, don't destroy: the next click reuses the window.
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
@@ -1128,7 +1189,7 @@ impl PopupView {
     }
 
     /// One row in either layout: compact is `[button] slider number` on one
-    /// line; labeled puts `name … number` above a full-width slider.
+    /// line; labeled puts `name Ã¢â‚¬Â¦ number` above a full-width slider.
     #[allow(clippy::too_many_arguments)]
     fn row(
         id: ElementId,
@@ -1396,6 +1457,7 @@ impl PopupView {
 
     fn app_row(
         &self,
+        images: &mut Images,
         row: &AppRow,
         colors: &Colors,
         window: &mut Window,
@@ -1407,7 +1469,7 @@ impl PopupView {
         let muted = row.app.muted;
         let mute = anim::tween(window, cx, target.key("mute"), muted as u8 as f32, HOVER);
         let icon: gpui::AnyElement = match &row.icon {
-            Some(image) => img(image.clone())
+            Some(image) => images.img(image)
                 .size(px(APP_ICON))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
@@ -1584,6 +1646,8 @@ impl Render for PopupView {
         }
 
         // Real Mica: the glass follows the card's bounds and fade.
+        // GPUI renders once during open_window, before the native Mica brush
+        // can be attached. Don't start decoding a wallpaper behind a hidden card.
         let glass = match &mut self.backdrop {
             Some(backdrop) if backdrop.usable() => {
                 let scale = window.scale_factor();
@@ -1597,6 +1661,11 @@ impl Render for PopupView {
             }
             _ => false,
         };
+        let mut images = Images::default();
+        if self.closing && t == 0.0 {
+            self.images.update(images, Some(window), cx);
+            return div().id("popup-root").size_full();
+        }
         // Fallback: the blurred wallpaper under where the card settles.
         let mica = if glass {
             None
@@ -1631,7 +1700,7 @@ impl Render for PopupView {
         for index in 0..self.apps.len() {
             let row = &self.apps[index];
             let presence = row.presence.value(now).clamp(0.0, 1.0);
-            let element = self.app_row(row, &colors, window, cx);
+            let element = self.app_row(&mut images, row, &colors, window, cx);
             list = list.child(
                 // Grows/collapses so the rows below slide along with the card.
                 div()
@@ -1663,7 +1732,7 @@ impl Render for PopupView {
         card = match &mica {
             Some(wallpaper) => card
                 .child(
-                    img(wallpaper.clone())
+                    images.img(wallpaper)
                         .absolute()
                         .left_0()
                         .top_0()
@@ -1720,6 +1789,7 @@ impl Render for PopupView {
                 .border_color(colors.border),
         );
 
+        self.images.update(images, Some(window), cx);
         div()
             .id("popup-root")
             .track_focus(&self.focus)
