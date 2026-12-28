@@ -128,6 +128,26 @@ impl Config {
         !id.is_empty() && self.speakers.iter().any(|s| s.id.eq_ignore_ascii_case(id))
     }
 
+    /// Name the pair in speaker order, including while headphones are selected.
+    /// Keep the real endpoint names intact for driver detection and setup.
+    pub(crate) fn pair_label(&self, devices: &[crate::AudioDevice], mode: &str) -> Option<String> {
+        let find = |id: &str| devices.iter().find(|d| d.id.eq_ignore_ascii_case(id));
+        if !self.enabled || !self.managed || !self.valid() || !is_bridge(find(&self.source)?) {
+            return None;
+        }
+        let [a, b] = &self.speakers;
+        let speakers = [find(&a.id)?, find(&b.id)?];
+        if !speakers.iter().all(|d| is_speaker(d)) {
+            return None;
+        }
+        let mut labels = speakers.map(|d| d.display_name(mode));
+        if labels[0].eq_ignore_ascii_case(&labels[1]) || labels.iter().any(|s| s.trim().is_empty())
+        {
+            labels = speakers.map(|d| d.display_name(crate::AUDIO_DEVICE_NAME_BOTH));
+        }
+        Some(format!("{} + {}", labels[0], labels[1]))
+    }
+
     pub fn for_output(&self, id: &str) -> Option<Self> {
         (self.enabled
             && self.managed
@@ -185,6 +205,21 @@ impl Config {
             self.bind_source(default);
         }
         self.enabled = enabled;
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, devices: &[crate::AudioDevice]) {
+        let current = devices.iter().find(|d| d.is_default);
+        if enabled && current.is_some_and(is_bridge) {
+            self.enabled = true;
+        } else {
+            self.enable(enabled, current.map(|d| d.id.clone()).unwrap_or_default());
+        }
+        self.prepare_pair(devices);
+    }
+
+    // Only for the tray process, which owns both the worker and the popup.
+    pub(crate) fn playing_locally(&self) -> bool {
+        self.enabled && self.managed && PLAYING.load(Ordering::Acquire) == self.key()
     }
 
     // Ignore stale status replies and never play probes on a different route.
@@ -530,6 +565,31 @@ mod tests {
             assert_eq!(next.for_output("vaio").unwrap(), next);
             assert!(next.for_output("aux").is_none());
         }
+        let pretty = crate::AUDIO_DEVICE_NAME_PRETTY;
+        assert_eq!(
+            pair.pair_label(&devices, pretty).as_deref(),
+            Some("Speakers + Big Sound")
+        );
+        assert_eq!(
+            pair.pair_label(&devices, crate::AUDIO_DEVICE_NAME_SYSTEM)
+                .as_deref(),
+            Some("GS517 USB Speaker + Realtek(R) Audio")
+        );
+        assert!(pair.pair_label(&devices[..4], pretty).is_none());
+        pair.select_speaker(0, "realtek".into());
+        assert_eq!(
+            pair.pair_label(&devices, pretty).as_deref(),
+            Some("Big Sound + Speakers")
+        );
+        let mut renamed = devices.clone();
+        renamed[1].name = "Speakers".into();
+        assert_eq!(
+            pair.pair_label(&renamed, pretty).as_deref(),
+            Some("Speakers (Realtek(R) Audio) + Speakers (GS517 USB Speaker)")
+        );
+        pair.source = "fake".into();
+        assert!(pair.pair_label(&devices, pretty).is_none());
+        assert!(is_bridge(&devices[4]));
     }
 
     #[test]
@@ -569,11 +629,154 @@ mod tests {
             assert_eq!(live.offset_ms, -80);
         }
         assert!(c.for_output("headphones").is_none());
-        c.enable(false, "pair".into());
+        let original = c.clone();
+        c.set_enabled(false, &[]);
         assert!(c.for_output("pair").is_none());
-        c.enable(true, "usb".into());
-        c.prepare_pair(&devices);
-        assert_eq!(c.offset_ms, -80);
+        c.set_enabled(true, &devices);
+        assert_eq!(c, original);
+    }
+
+    #[test]
+    fn visibility_pref_survives_reload_without_changing_the_audio_key() {
+        let mut volume: crate::VolumeConfig = serde_json::from_str(r#"{"dual":{}}"#).unwrap();
+        assert!(volume.hide_dual_speakers);
+        let key = volume.dual.key();
+        volume.hide_dual_speakers = false;
+        let saved = serde_json::to_string(&volume).unwrap();
+        let loaded: crate::VolumeConfig = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.hide_dual_speakers);
+        assert_eq!(loaded.dual.key(), key);
+    }
+
+    #[test]
+    fn quick_switchers_keep_the_pair_available_from_headphones() {
+        let mut state = crate::AppState::default();
+        state.modules.volume = true;
+        let pair = &mut state.volume.dual;
+        pair.enabled = true;
+        pair.managed = true;
+        pair.source = "bus".into();
+        pair.select_speaker(0, "usb".into());
+        pair.select_speaker(1, "realtek".into());
+        let visible = |state: &crate::AppState, ids: &[&str]| {
+            let mut devices = ids
+                .iter()
+                .map(|id| crate::RenderDeviceChoice {
+                    id: id.to_string(),
+                    friendly_name: id.to_string(),
+                    is_default: *id == "headphones",
+                })
+                .collect();
+            crate::filter_cycle_choices(&mut devices, state);
+            devices.into_iter().map(|d| d.id).collect::<Vec<_>>()
+        };
+        let all = ["USB", "bus", "headphones", "realtek", "other"];
+        assert_eq!(visible(&state, &all), ["bus", "headphones", "other"]);
+        assert_eq!(visible(&state, &all[..3]), all[..3]);
+        let no_bus = ["USB", "headphones", "realtek"];
+        assert_eq!(visible(&state, &no_bus), no_bus);
+        state.volume.favorite_output_devices = vec!["USB".into(), "headphones".into()];
+        assert_eq!(visible(&state, &all), ["bus", "headphones"]);
+        state.volume.hide_dual_speakers = false;
+        assert_eq!(visible(&state, &all), ["USB", "headphones"]);
+        state.volume.favorite_output_devices.clear();
+        assert_eq!(visible(&state, &all), all);
+        state.volume.hide_dual_speakers = true;
+        state.volume.dual.enabled = false;
+        assert_eq!(visible(&state, &all), all);
+    }
+
+    #[test]
+    #[ignore = "isolated process with both configured speakers attached; no audio or settings writes"]
+    fn live_output_switchers_and_tray_toggle() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreatePopupMenu, DestroyMenu, GetMenuState, MF_BYCOMMAND, MF_CHECKED,
+        };
+        let _com = crate::ComApartment::join_mta()?;
+        let pair = crate::load_config()?.volume.dual;
+        let all = crate::render_devices()?;
+        assert!(pair.enabled && pair.managed && pair.valid());
+        let mode = crate::AUDIO_DEVICE_NAME_PRETTY;
+        let alias = pair
+            .pair_label(&all, mode)
+            .expect("both speakers and bus connected");
+        let bus = all.iter().find(|d| d.id == pair.source).unwrap();
+        let output = crate::OutputVolumeState {
+            device_id: pair.source.clone(),
+            device_name: bus.name.clone(),
+            ..Default::default()
+        };
+        // Exercise both states even if the listener is using headphones.
+        // Only the copy gets a new default, never the Windows endpoints.
+        for (enabled, playing, hide) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (false, false, true),
+        ] {
+            {
+                let mut state = crate::STATE.lock().unwrap();
+                state.modules.volume = true;
+                state.volume.dual = pair.clone();
+                state.volume.dual.enabled = enabled;
+                state.volume.hide_dual_speakers = hide;
+                state.advanced.audio_device_name_display = mode.into();
+                crate::OUTPUT_NAME_CACHE.lock().unwrap().take();
+            }
+            PLAYING.store(if playing { pair.key() } else { 0 }, Ordering::Release);
+            let expected = all.len() - if enabled && hide { 2 } else { 0 };
+            let mut paired = all.clone();
+            for d in &mut paired {
+                d.is_default = d.id == pair.source;
+            }
+            let state = crate::STATE.lock().unwrap();
+            crate::hide_paired_outputs(&mut paired, &state.volume, |d| &d.id);
+            drop(state);
+            assert_eq!(paired.len(), expected);
+            let tray = crate::switchable_outputs();
+            assert_eq!(tray.len(), expected);
+            let label = if enabled { &alias } else { &bus.name };
+            assert_eq!(
+                &tray.iter().find(|d| d.id == pair.source).unwrap().name,
+                label
+            );
+            assert_eq!(&crate::popup_state(&output).device_name, label);
+            assert_eq!(&crate::output_display_name(&output), label);
+            if enabled && hide {
+                assert!(!tray.iter().any(|d| pair.contains(&d.id)));
+                assert!(tray.iter().any(|d| d.id == pair.source));
+                eprintln!(
+                    "Output options: {:?}",
+                    tray.iter().map(|d| &d.name).collect::<Vec<_>>()
+                );
+            }
+            let popup = crate::popup_output_devices();
+            assert_eq!(popup.len(), expected);
+            assert_eq!(
+                &popup.iter().find(|d| d.id == pair.source).unwrap().name,
+                label
+            );
+            assert!(
+                crate::render_devices()?
+                    .iter()
+                    .any(|d| d.id == pair.source && is_bridge(d))
+            );
+            let mut cycle = crate::list_render_devices()?;
+            crate::filter_cycle_choices(&mut cycle, &crate::STATE.lock().unwrap());
+            assert_eq!(cycle.len(), expected);
+            let menu = unsafe { CreatePopupMenu()? };
+            crate::append_dual_output_toggle(menu);
+            let id = crate::ID_MENU_DUAL_OUTPUT;
+            let flags = unsafe { GetMenuState(menu, id as u32, MF_BYCOMMAND) };
+            unsafe { DestroyMenu(menu)? };
+            assert_ne!(flags, u32::MAX);
+            assert_eq!(flags & MF_CHECKED.0 != 0, enabled);
+            assert!(matches!(
+                crate::TRAY_DEVICE_COMMANDS.lock().unwrap().remove(&id),
+                Some(crate::TrayDeviceCommand::DualOutput(next)) if next != enabled
+            ));
+        }
+        Ok(())
     }
 
     #[test]

@@ -110,6 +110,7 @@ const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af
 enum TrayDeviceCommand {
     Input(String),
     Output(String),
+    DualOutput(bool),
     MicApp(u32),
 }
 

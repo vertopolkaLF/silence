@@ -788,6 +788,11 @@ unsafe extern "system" fn main_wnd_proc(
             ensure_audio_notification_registration();
             refresh_mute_state();
             audio_endpoints_changed_in_background();
+            refresh_output_names();
+            LRESULT(0)
+        }
+        WM_OUTPUT_NAMES_CHANGED => {
+            refresh_output_names();
             LRESULT(0)
         }
         WM_OUTPUT_VOLUME_CHANGED => {
@@ -916,7 +921,7 @@ fn show_tray_menu(hwnd: HWND) {
         let exit_w = wide("Exit");
         let input_devices = capture_devices().unwrap_or_default();
         let output_devices = if show_output_devices {
-            render_devices().unwrap_or_default()
+            switchable_outputs()
         } else {
             Vec::new()
         };
@@ -1020,6 +1025,9 @@ fn show_tray_menu(hwnd: HWND) {
             ID_MENU_TOGGLE,
             PCWSTR(status_w.as_ptr()),
         );
+        if show_output_devices {
+            append_dual_output_toggle(menu);
+        }
         let devices_w = wide("Sound devices...");
         let _ = AppendMenuW(
             menu,
@@ -1312,6 +1320,43 @@ fn append_disabled_menu_item_with_id(menu: HMENU, command_id: usize, label: &str
     }
 }
 
+fn append_dual_output_toggle(menu: HMENU) {
+    let (enabled, playing) = {
+        let state = STATE.lock().unwrap();
+        let pair = &state.volume.dual;
+        if !state.modules.volume || !(pair.enabled || pair.valid()) {
+            return;
+        }
+        (pair.enabled, pair.playing_locally())
+    };
+    let label = if enabled && !playing {
+        "Dual output (paused)"
+    } else {
+        "Dual output"
+    };
+    // Keep the action tied to the checkmark the user actually saw.
+    TRAY_DEVICE_COMMANDS.lock().unwrap().insert(
+        ID_MENU_DUAL_OUTPUT,
+        TrayDeviceCommand::DualOutput(!enabled),
+    );
+    append_device_menu_item(menu, ID_MENU_DUAL_OUTPUT, label, enabled);
+}
+
+fn set_tray_dual_output(enabled: bool) -> Result<()> {
+    let devices = if enabled { render_devices()? } else { Vec::new() };
+    let (config, modified) = config_transaction(|config| {
+        let pair = &mut config.volume.dual;
+        anyhow::ensure!(
+            config.modules.volume && (!enabled || pair.valid()),
+            "Dual output is not configured"
+        );
+        pair.set_enabled(enabled, &devices);
+        Ok(())
+    })?;
+    apply_live_config(&config, modified);
+    Ok(())
+}
+
 fn handle_tray_device_command(command_id: usize) {
     let command = TRAY_DEVICE_COMMANDS
         .lock()
@@ -1319,6 +1364,11 @@ fn handle_tray_device_command(command_id: usize) {
         .get(&command_id)
         .cloned();
     match command {
+        Some(TrayDeviceCommand::DualOutput(enabled)) => {
+            if let Err(err) = set_tray_dual_output(enabled) {
+                eprintln!("failed to toggle dual output: {err:#}");
+            }
+        }
         Some(TrayDeviceCommand::Input(device_id)) => {
             if let Err(err) = set_default_capture_device(&device_id) {
                 eprintln!("failed to set default input device: {err:?}");

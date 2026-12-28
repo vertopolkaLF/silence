@@ -291,29 +291,72 @@ pub fn toggle_output_mute() -> Result<()> {
     })
 }
 
+// Keep enumeration for setup, device management and explicit hotkey targets
+// complete. Only filter the quick switchers.
+fn switchable_outputs() -> Vec<AudioDevice> {
+    let mut devices = render_devices().unwrap_or_default();
+    let state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.modules.volume {
+        let pair = &state.volume.dual;
+        if let Some(label) = pair.pair_label(&devices, &state.advanced.audio_device_name_display)
+            && let Some(bus) = devices.iter_mut().find(|d| d.id.eq_ignore_ascii_case(&pair.source))
+        {
+            // Both fields are used by the Pretty / System / Both formatters.
+            // Change only this switcher snapshot, never the Windows endpoint.
+            bus.name.clone_from(&label);
+            bus.system_name = label;
+            bus.form_factor = audio_devices::EndpointFormFactorKind::Speakers;
+        }
+        hide_paired_outputs(&mut devices, &state.volume, |d| &d.id);
+    }
+    devices
+}
+
+fn hide_paired_outputs<T>(
+    devices: &mut Vec<T>,
+    volume: &VolumeConfig,
+    endpoint: impl Fn(&T) -> &str,
+) -> bool {
+    // Headphones pause the worker, but the pair is still one selectable output.
+    // Leave the surviving speaker accessible if the pair can't be selected.
+    let pair = &volume.dual;
+    let present = |id: &str| devices.iter().any(|d| id.eq_ignore_ascii_case(endpoint(d)));
+    if !volume.hide_dual_speakers
+        || !pair.enabled
+        || !pair.managed
+        || !pair.valid()
+        || pair.contains(&pair.source)
+        || !present(&pair.source)
+        || !pair.speakers.iter().all(|s| present(&s.id))
+    {
+        return false;
+    }
+    devices.retain(|d| !pair.contains(endpoint(d)));
+    true
+}
+
+fn filter_cycle_choices(devices: &mut Vec<RenderDeviceChoice>, state: &AppState) {
+    let volume = &state.volume;
+    let paired = state.modules.volume && hide_paired_outputs(devices, volume, |d| &d.id);
+    let favorites = &volume.favorite_output_devices;
+    let pair_favorite = paired && favorites.iter().any(|id| volume.dual.contains(id));
+    let favorite = |d: &RenderDeviceChoice| {
+        (pair_favorite && volume.dual.source.eq_ignore_ascii_case(&d.id))
+            || favorites.contains(&d.id)
+    };
+    if !favorites.is_empty() && devices.iter().any(favorite) {
+        devices.retain(favorite);
+    }
+}
+
 /// Cycle the console, multimedia and communications defaults together.
 /// Favorites are used when at least one of them is currently active; otherwise
 /// every active render device is used. The list is ordered by friendly name.
 pub fn cycle_output_device(forward: bool) -> Result<()> {
-    let favorites = STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .volume
-        .favorite_output_devices
-        .clone();
     let mut devices = list_render_devices()?;
+    filter_cycle_choices(&mut devices, &STATE.lock().unwrap_or_else(|p| p.into_inner()));
     if devices.is_empty() {
         return Ok(());
-    }
-    if !favorites.is_empty() {
-        let favorite: Vec<_> = devices
-            .iter()
-            .filter(|device| favorites.iter().any(|id| id == &device.id))
-            .cloned()
-            .collect();
-        if !favorite.is_empty() {
-            devices = favorite;
-        }
     }
     devices.sort_by(|left, right| {
         left.friendly_name
@@ -390,7 +433,7 @@ pub(crate) fn popup_output_devices() -> Vec<PopupOutputDevice> {
         .advanced
         .audio_device_name_display
         .clone();
-    let raw_devices = render_devices().unwrap_or_default();
+    let raw_devices = switchable_outputs();
     let pairs: Vec<(&str, &str)> = raw_devices
         .iter()
         .map(|device| (device.name.as_str(), device.system_name.as_str()))
@@ -593,31 +636,39 @@ pub(crate) fn on_capture_endpoints_changed() {
     }
 }
 
-/// Device name as the user chose to see names (Pretty / System / Both).
-/// Output device name as the "Displayed audio device name" setting wants it.
-/// Cached per device and setting: the tray tip asks on every volume step.
+// The tray tip asks on every volume step. The same bus ID can represent a
+// different pair after a settings change or a physical speaker rename.
+static OUTPUT_NAME_CACHE: Mutex<Option<(String, String, String, String)>> = Mutex::new(None);
+
+fn refresh_output_names() {
+    OUTPUT_NAME_CACHE.lock().unwrap().take();
+    refresh_volume_tray();
+    if volume_popup::volume_popup_open() {
+        volume_popup::volume_popup_update(popup_state(&output_volume_state()));
+    }
+}
+
 fn output_display_name(state: &OutputVolumeState) -> String {
-    static CACHE: Mutex<Option<(String, String, String, String)>> = Mutex::new(None);
     let mode = STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .advanced
         .audio_device_name_display
         .clone();
-    if let Some((id, cached_mode, raw, name)) = CACHE.lock().unwrap().as_ref()
+    if let Some((id, cached_mode, raw, name)) = OUTPUT_NAME_CACHE.lock().unwrap().as_ref()
         && *id == state.device_id
         && *cached_mode == mode
         && *raw == state.device_name
     {
         return name.clone();
     }
-    let name = render_devices()
-        .ok()
-        .and_then(|devices| devices.into_iter().find(|device| device.id == state.device_id))
+    let name = switchable_outputs()
+        .into_iter()
+        .find(|device| device.id == state.device_id)
         .map(|device| device.display_name(&mode))
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| state.device_name.clone());
-    *CACHE.lock().unwrap() = Some((
+    *OUTPUT_NAME_CACHE.lock().unwrap() = Some((
         state.device_id.clone(),
         mode,
         state.device_name.clone(),

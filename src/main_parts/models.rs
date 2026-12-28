@@ -1363,8 +1363,13 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for AudioDeviceNot
     fn OnPropertyValueChanged(
         &self,
         _pwstrdeviceid: &PCWSTR,
-        _key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+        key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
     ) -> windows::core::Result<()> {
+        if *key == PKEY_Device_DeviceDesc || *key == PKEY_Device_FriendlyName
+            || *key == PKEY_DEVICE_INTERFACE_FRIENDLY_NAME
+        {
+            post_audio_window_message(self.hwnd, WM_OUTPUT_NAMES_CHANGED);
+        }
         Ok(())
     }
 }
@@ -2203,6 +2208,9 @@ impl Default for MusicConfig {
 pub struct VolumeConfig {
     #[serde(default)]
     pub dual: dual_output::Config,
+    // A switcher preference, independent of the audio route and calibration key.
+    #[serde(default = "default_true")]
+    pub hide_dual_speakers: bool,
     #[serde(default)]
     pub wheel: VolumeWheelConfig,
     #[serde(default)]
@@ -2226,6 +2234,7 @@ impl Default for VolumeConfig {
     fn default() -> Self {
         Self {
             dual: Default::default(),
+            hide_dual_speakers: true,
             wheel: VolumeWheelConfig::default(),
             clicks: VolumeClicksConfig::default(),
             tray_icon: VolumeTrayIconConfig::default(),

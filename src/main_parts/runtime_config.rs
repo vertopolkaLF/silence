@@ -753,6 +753,13 @@ pub fn open_external(target: &str) -> Result<()> {
 
 pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     let mut state = STATE.lock().unwrap();
+    if state.modules.volume != config.modules.volume
+        || state.volume.dual.enabled != config.volume.dual.enabled
+        || state.volume.dual.managed != config.volume.dual.managed
+        || !state.volume.dual.same_devices(&config.volume.dual)
+    {
+        OUTPUT_NAME_CACHE.lock().unwrap().take();
+    }
     let volume_zero_mute_changed =
         state.advanced.set_mic_volume_to_zero_on_mute != config.advanced.set_mic_volume_to_zero_on_mute;
     let handsfree_block_changed =
