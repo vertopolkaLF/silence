@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EarTrumpet vs Volume² and 5 more Windows volume control apps</title>
+    <meta name="description" content="EarTrumpet, Volume², Volumey, Windhawk, SoundSwitch, Voicemeeter Banana and silence! compared for per-app volume, hotkeys, device switching and streaming.">
+    <meta name="robots" content="index, follow">
+    <meta name="author" content="vertopolkaLF">
+    <link rel="canonical" href="https://silencemute.fun/volume-control/">
+
+    <meta property="og:type" content="article">
+    <meta property="og:locale" content="en_US">
+    <meta property="og:site_name" content="silence!">
+    <meta property="og:title" content="7 Windows volume control apps compared">
+    <meta property="og:description" content="EarTrumpet, Volume², Volumey, Windhawk, SoundSwitch, Voicemeeter Banana and silence! compared for per-app volume, hotkeys, device switching and streaming.">
+    <meta property="og:url" content="https://silencemute.fun/volume-control/">
+    <meta property="og:image" content="https://silencemute.fun/ogimage.png">
+    <meta property="og:image:width" content="2160">
+    <meta property="og:image:height" content="1214">
+    <meta property="og:image:alt" content="silence! 3.0 microphone, volume and media hotkeys">
+
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="7 Windows volume control apps compared">
+    <meta name="twitter:description" content="EarTrumpet, Volume², Volumey, Windhawk, SoundSwitch, Voicemeeter Banana and silence! compared for per-app volume, hotkeys, device switching and streaming.">
+    <meta name="twitter:image" content="https://silencemute.fun/ogimage.png">
+    <meta name="twitter:image:alt" content="silence! 3.0 microphone, volume and media hotkeys">
+
+    <link rel="icon" href="../favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16x16.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png">
+
+    <script type="application/ld+json">
+        {
+            "@context": "https://schema.org",
+            "@type": "BlogPosting",
+            "headline": "7 Windows volume control apps compared",
+            "description": "EarTrumpet, Volume², Volumey, Windhawk, SoundSwitch, Voicemeeter Banana and silence! compared for per-app volume, hotkeys, device switching and streaming.",
+            "inLanguage": "en",
+            "datePublished": "2026-12-28",
+            "dateModified": "2026-12-28",
+            "author": {
+                "@type": "Person",
+                "name": "vertopolkaLF",
+                "url": "https://vertopolkalf.ru"
+            },
+            "publisher": {
+                "@type": "Organization",
+                "name": "silence!",
+                "url": "https://silencemute.fun/"
+            },
+            "mainEntityOfPage": "https://silencemute.fun/volume-control/",
+            "image": "https://silencemute.fun/screenshots/volumewheel.png"
+        }
+    </script>
+    <script type="application/ld+json">
+        {
+            "@context": "https://schema.org",
+            "@type": "BreadcrumbList",
+            "itemListElement": [
+                {
+                    "@type": "ListItem",
+                    "position": 1,
+                    "name": "silence!",
+                    "item": "https://silencemute.fun/"
+                },
+                {
+                    "@type": "ListItem",
+                    "position": 2,
+                    "name": "7 Windows volume control apps compared",
+                    "item": "https://silencemute.fun/volume-control/"
+                }
+            ]
+        }
+    </script>
+    <!-- Yandex.Metrika counter -->
+    <script type="text/javascript">
+        (function (m, e, t, r, i, k, a) {
+            m[i] = m[i] || function () { (m[i].a = m[i].a || []).push(arguments) };
+            m[i].l = 1 * new Date();
+            for (var j = 0; j < document.scripts.length; j++) { if (document.scripts[j].src === r) { return; } }
+            k = e.createElement(t), a = e.getElementsByTagName(t)[0], k.async = 1, k.src = r, a.parentNode.insertBefore(k, a)
+        })(window, document, 'script', 'https://mc.yandex.ru/metrika/tag.js?id=108655656', 'ym');
+        ym(108655656, 'init', { ssr: true, webvisor: true, clickmap: true, ecommerce: "dataLayer", referrer: document.referrer, url: location.href, accurateTrackBounce: true, trackLinks: true });
+    </script>
+    <noscript>
+        <div><img src="https://mc.yandex.ru/watch/108655656" style="position:absolute; left:-9999px;" alt="" /></div>
+    </noscript>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+    <script src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
+    <link rel="stylesheet" href="../footer-cta.css?v=7">
+    <link rel="stylesheet" href="../navigation.css">
+    <link rel="stylesheet" href="../article.css">
+    <link rel="stylesheet" href="guide.css">
+</head>
+
+<body>
+    <div class="container">
+        <nav>
+            <a href="../index.html" class="brand">silence<span>!</span></a>
+            <div class="nav-actions">
+                <a href="../mic-mute/index.html" class="nav-link">How to mute</a>
+                <a href="../compare/index.html" class="nav-link">Compare mics</a>
+                <a href="../index.html#faq" class="nav-link">FAQ</a>
+                <a href="https://github.com/vertopolkaLF/silence" target="_blank" rel="noopener noreferrer" class="nav-link" style="display:flex;align-items:center;gap:6px;">
+                    <iconify-icon icon="mdi:github" style="font-size:1.25rem;"></iconify-icon>
+                    <span id="github-stars">GitHub</span>
+                </a>
+                <a href="https://vertopolkalf.ru/donate" target="_blank" rel="noopener noreferrer" class="nav-link donate-link">
+                    <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M2 9.1371C2 14 6.01943 16.5914 8.96173 18.9109C10 19.7294 11 20.5 12 20.5C13 20.5 14 19.7294 15.0383 18.9109C17.9806 16.5914 22 14 22 9.1371C22 4.27416 16.4998 0.825464 12 5.50063C7.50016 0.825464 2 4.27416 2 9.1371Z"/></svg>
+                    Donate
+                </a>
+                <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" style="padding:12px 24px;font-size:1rem;" data-download-link>Download</a>
+            </div>
+        </nav>
+    </div>
+
+    <main class="guide">
+        <article>
+            <nav class="crumbs" aria-label="Breadcrumb">
+                <a href="../index.html">silence!</a>
+                <iconify-icon icon="solar:alt-arrow-right-linear" aria-hidden="true"></iconify-icon>
+                <span aria-current="page">Volume control</span>
+            </nav>
+            <header>
+                <p class="byline">By <a href="https://vertopolkalf.ru">vertopolkaLF</a> · <time datetime="2026-12-28">28 December 2026</time></p>
+                <h1>7 Windows <span class="highlight">volume control</span> apps compared</h1>
+                <p class="lead">My game is drowning out my friends on Discord. I reach for the volume knob, turn it down, and now I can barely hear <em>anyone</em>. Excellent work, knob.</p>
+                <p>If you’re choosing between <a href="#eartrumpet">EarTrumpet</a> and <a href="#volume2">Volume²</a>, here’s my rule of thumb. When I need to <strong>find</strong> the noisy app, I want EarTrumpet’s meters. When I already know which app it is, I’d rather point at it and scroll. That’s where Volume² shines.</p>
+                <p class="disclosure">I make silence! and used Volume² for years. I checked the features below against each project’s documentation. I haven’t run a controlled speed or memory test across all seven.</p>
+            </header>
+
+            <aside class="windows-tip" aria-labelledby="windows-title">
+                <h2 id="windows-title">Before you install anything</h2>
+                <p>On Windows 11, press <span class="keys"><kbd>Win</kbd> + <kbd>Ctrl</kbd> + <kbd>V</kbd></span>. In the <a href="https://support.microsoft.com/en-us/servicing/os/configuration-updates/2023/08/september-26-2023-windows-configuration-update">Quick Settings mixer</a>, lower the game’s slider and leave Discord alone. If you do this twice a month, that shortcut might be the only thing you need from this article.</p>
+            </aside>
+
+            <h2 id="picks">What do you keep reaching for?</h2>
+            <div class="choice-table">
+                <table aria-labelledby="picks">
+                    <thead><tr><th scope="col">I want to…</th><th scope="col">Try first</th></tr></thead>
+                    <tbody>
+                        <tr><td>Find the noisy app and move it to another output</td><th scope="row"><a href="#eartrumpet">EarTrumpet</a></th></tr>
+                        <tr><td>Choose where the mouse wheel works and schedule volume changes</td><th scope="row"><a href="#volume2">Volume²</a></th></tr>
+                        <tr><td>Turn down a background app without leaving a game</td><th scope="row"><a href="#volumey">Volumey</a></th></tr>
+                        <tr><td>Scroll over taskbar buttons on Windows 11</td><th scope="row"><a href="#windhawk">Windhawk mod</a></th></tr>
+                        <tr><td>Switch the mic and headphones when a game opens</td><th scope="row"><a href="#soundswitch">SoundSwitch</a></th></tr>
+                        <tr><td>Hear a different mix from the one my stream gets</td><th scope="row"><a href="#voicemeeter">Voicemeeter Banana</a></th></tr>
+                        <tr><td>Control the mic, volume and music from a gamepad</td><th scope="row"><a href="#silence">silence! 3.0</a></th></tr>
+                    </tbody>
+                </table>
+            </div>
+            <p class="cost">Six are free and Voicemeeter Banana is donationware. The Windhawk option needs both the host app and the mod.</p>
+
+            <section id="eartrumpet">
+                <h2>EarTrumpet for the mystery noise</h2>
+                <p>Something is playing through the speakers. You’ve got two browsers, a game, a chat client and a very plausible theory about which one is responsible. Open <a href="https://eartrumpet.app/">EarTrumpet</a> from the tray and watch the level meters. The moving one gives you a much better lead.</p>
+                <p>You can lower that app, mute it or <a href="https://github.com/File-New-Project/EarTrumpet#features">move it to a different playback device</a>. That last option is the reason I’d pick it for a desk with speakers and headphones. Put music on the speakers and keep the call in your headphones.</p>
+                <p>There’s a limit to what the meter tells you. If it points to your browser, you still get to play “which of my 47 tabs is this?”</p>
+            </section>
+
+            <section id="volume2">
+                <h2>Volume² for the way you use your mouse</h2>
+                <p>I didn’t realize how much I used Volume² (Volume2) until I uninstalled it. My hand still went straight to the taskbar whenever something got loud.</p>
+                <p><a href="https://irzyxa.blogspot.com/">Volume²</a> lets you put volume control on the tray icon, the taskbar or a screen edge. On Windows 11 you can scroll over an app’s taskbar button to change that app alone. It also has a skinnable overlay that can show the current track.</p>
+                <p>The standout for me is the scheduler. If your speakers are fine at 60% during the day and a terrible idea at midnight, set a time to lower them. You can also trigger changes when the PC locks or goes idle.</p>
+                <p>If you’ve already dialed in those rules and gestures, I’d keep them. <a href="https://irzyxa.blogspot.com/p/about.html">Volume² is free</a>. Its <a href="https://github.com/irzyxa/Volume2">public repository</a> covers parts such as skins and translations. The main program is closed source.</p>
+            </section>
+
+            <section id="volumey">
+                <h2>Volumey when the taskbar is out of reach</h2>
+                <p>Scrolling works beautifully until a full-screen game takes over the display. With <a href="https://github.com/G-Stas/Volumey#hotkeys">Volumey</a>, you can bind one shortcut to your music player and another to whichever app has focus. Now you can turn the music down during dialogue without leaving the game.</p>
+                <p>If the same app starts at full blast every time, try its volume lock. You can hold a level for the current session or keep it across launches. I’d try that before writing a script to reset the volume every time the app opens. There’s a <a href="https://github.com/G-Stas/Volumey/releases">standalone download</a> if you want to try it.</p>
+            </section>
+
+            <section id="windhawk">
+                <h2>Windhawk for one very specific trick</h2>
+                <p>Already use <a href="https://github.com/ramensoftware/windhawk">Windhawk</a> on Windows 11? Install the <a href="https://windhawk.net/mods/taskbar-volume-control-per-app">Taskbar Volume Control Per-App</a> mod. Hover over a running app’s button, scroll to change its level, or middle-click to mute it. The tooltip tells you when the app has no active audio session.</p>
+                <p>The similarly named <a href="https://windhawk.net/mods/taskbar-volume-control">Taskbar Volume Control</a> mod handles system volume. If you use both, give the system control its own territory, like the tray area. Otherwise the system-wide action can take precedence and you’re back to turning down your friends.</p>
+            </section>
+
+            <section id="soundswitch">
+                <h2>SoundSwitch when the sound goes to the wrong place</h2>
+                <p>My headphones are on. The game is coming out of the monitor. No amount of precision slider work is going to fix that.</p>
+                <p><a href="https://soundswitch.aaflalo.me/">SoundSwitch</a> lets you switch playback and recording devices with a shortcut. Its <a href="https://github.com/Belphemur/SoundSwitch#profiles">profiles</a> can also react to an app gaining focus or Steam Big Picture starting. Set up a gaming profile with your headset and desk mic, then a desk profile with speakers.</p>
+                <p>Pick SoundSwitch when you want the switch to happen automatically. If you need two apps playing through different devices at the same time, I’d start with EarTrumpet.</p>
+            </section>
+
+            <section id="voicemeeter">
+                <h2>Voicemeeter Banana for two different mixes</h2>
+                <p>Say you want to hear your game, a voice call and music in your headphones, while the recording gets just the game and your mic. Turning down the music in a normal mixer also turns it down for you.</p>
+                <p><a href="https://vb-audio.com/Voicemeeter/banana.htm">Voicemeeter Banana</a> gives you three hardware inputs, two virtual inputs and five output buses. A bus is a destination where you combine sounds. You can send the game to both your headphones and a recording bus, then send the call and music only to your headphones.</p>
+                <p>The catch is setup. You have to route sounds you want to separate to different inputs in the first place. If you send everything into the same input, you’ve already mixed it. The developer offers Banana as donationware. After 30 days, a reminder lets you buy a license or continue evaluating it.</p>
+            </section>
+
+            <section id="silence">
+                <h2>silence! for the moment you’ve already sat down</h2>
+                <p>I built <a href="../index.html">silence!</a> as a global mic mute button. Then I added volume controls. My favorite use for the combination is sitting on the couch with a controller, putting on headphones and realizing the speakers are still on. I can switch outputs, mute my mic and skip a track without putting the controller down.</p>
+                <p>At the desk, I scroll over the game’s taskbar icon to turn it down. That works even when it’s using a <a href="https://github.com/vertopolkaLF/silence/issues/81">different output from the Windows default</a>. You can also set separate looks for the mic and volume overlays, with cover art and track information on the volume side.</p>
+                <figure>
+                    <a href="../screenshots/volumewheel.png"><img src="../screenshots/volumewheel.png" width="1084" height="892" loading="lazy" alt="silence! 3.0 volume settings with per-app taskbar control enabled and a four percent wheel step"></a>
+                    <figcaption>In silence! 3.0, set the scroll zone to Whole taskbar and enable per-app volume. Scroll over an app to adjust it, or over empty space to adjust the whole PC.</figcaption>
+                </figure>
+                <p>Both modules are optional. You can <a href="../index.html#overlays">try the overlay themes</a> here or read the <a href="https://github.com/vertopolkaLF/silence">source on GitHub</a>. If the only feature you want is scrolling over taskbar buttons and you already use Windhawk, I’d just install the mod.</p>
+            </section>
+
+            <h2>Which one would I keep?</h2>
+            <p>For a better version of the familiar Windows mixer, I’d pick <a href="#eartrumpet">EarTrumpet</a>. For a mouse setup I could spend a Sunday tweaking, <a href="#volume2">Volume²</a>. I use <a href="#silence">silence!</a> because I want the same shortcuts to handle my mic, headphones and music.</p>
+            <p>If you’re trying several of these, give each mouse gesture or hotkey to one utility at a time. If a single wheel notch suddenly feels like two, check what’s still running in the tray before you start adjusting step sizes.</p>
+        </article>
+    </main>
+
+    <section class="bottom-cta">
+        <div class="cta-box">
+            <div class="cta-background">
+                <canvas id="stars-canvas" style="position: absolute; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; border-radius: inherit;"></canvas>
+            </div>
+            <div class="cta-content-wrapper has-footer">
+                <div class="cta-main">
+                    <h2 class="cta-animate cta-delay-1">Try silence! for Windows.</h2>
+                    <p class="cta-animate cta-delay-2">Use mic controls, volume controls or both.</p>
+                    <div class="cta-actions cta-animate cta-delay-3">
+                        <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" data-download-link>
+                            Download silence!
+                        </a>
+                        <a href="https://vertopolkalf.ru/donate" target="_blank" rel="noopener noreferrer" class="btn btn-secondary donate-link">
+                            <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M2 9.1371C2 14 6.01943 16.5914 8.96173 18.9109C10 19.7294 11 20.5 12 20.5C13 20.5 14 19.7294 15.0383 18.9109C17.9806 16.5914 22 14 22 9.1371C22 4.27416 16.4998 0.825464 12 5.50063C7.50016 0.825464 2 4.27416 2 9.1371Z"/></svg>
+                            Support development
+                        </a>
+                    </div>
+                </div>
+                <footer class="site-footer cta-animate cta-delay-4">
+                    <div class="site-footer-top">
+                        <div class="site-footer-brand">
+                            <a href="../index.html" class="brand">silence<span>!</span></a>
+                            <p>Mute your mic in every app. A free mic mute app for Windows 10 and 11.</p>
+                        </div>
+                        <div class="site-footer-cols">
+                            <div>
+                                <h4>App</h4>
+                                <ul>
+                                    <li><a href="https://github.com/vertopolkaLF/silence/releases/latest" data-download-link>Download</a></li>
+                                    <li><a href="../index.html#screenshots">Screenshots</a></li>
+                                    <li><a href="https://github.com/vertopolkaLF/silence/releases" target="_blank" rel="noopener noreferrer">Release notes</a></li>
+                                </ul>
+                            </div>
+                            <div>
+                                <h4>Learn</h4>
+                                <ul>
+                                    <li><a href="../mic-mute/index.html">How to mute</a></li>
+                                    <li><a href="../compare/index.html">Mic mute apps</a></li>
+                                    <li><a href="#picks">Volume apps</a></li>
+                                    <li><a href="../index.html#faq">FAQ</a></li>
+                                </ul>
+                            </div>
+                            <div>
+                                <h4>Project</h4>
+                                <ul>
+                                    <li><a href="https://github.com/vertopolkaLF/silence" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+                                    <li><a href="https://vertopolkalf.ru/donate" target="_blank" rel="noopener noreferrer">Donate on Boosty</a></li>
+                                    <li><a href="https://github.com/vertopolkaLF/silence/issues" target="_blank" rel="noopener noreferrer">Report a bug</a></li>
+                                    <li><a href="https://github.com/vertopolkaLF/silence/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a></li>
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="site-footer-bottom">
+                        <span>Open source and free forever. Apache 2.0.</span>
+                        <span>Made by <a href="https://vertopolkalf.ru" target="_blank" rel="noopener noreferrer">vertopolkaLF</a></span>
+                    </div>
+
+                    <div id="replay-section" class="replay-section">
+                        <h3>Liked the animation?</h3>
+                        <p class="replay-text">Here is the button to enjoy it again.</p>
+                        <button id="replay-btn" class="btn btn-secondary replay-btn">
+                            <iconify-icon icon="solar:play-bold-duotone"></iconify-icon>
+                            Replay Animation
+                        </button>
+                    </div>
+                </footer>
+            </div>
+        </div>
+    </section>
+
+    <script src="../release.js"></script>
+    <script src="../footer-cta.js"></script>
+</body>
+</html>

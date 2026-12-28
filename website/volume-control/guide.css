@@ -1,0 +1,89 @@
+﻿.guide {
+    --inset: clamp(16px, 3vw, 28px);
+    padding-inline: clamp(16px, 4vw, 24px);
+    overflow-wrap: anywhere;
+}
+
+.guide h1, .guide h2 { text-wrap: balance; }
+.guide p { line-height: 1.72; color: #cdc7c2; }
+.guide .byline, .guide .cost, .guide figcaption, .guide .disclosure {
+    color: var(--text-dim);
+    font-size: .92rem;
+}
+
+.guide .lead {
+    font-size: clamp(1.18rem, 3vw, 1.45rem);
+    line-height: 1.5;
+    color: var(--text);
+    margin: 24px 0 18px;
+}
+
+.guide a {
+    text-underline-offset: .18em;
+    text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.guide a:hover, .guide a:focus-visible { text-decoration-color: currentColor; }
+.guide :is(section, h2) { scroll-margin-top: 32px; }
+.guide section:target h2 { color: var(--pop-orange); }
+.guide .windows-tip {
+    margin-top: 32px;
+    padding: var(--inset);
+    background: linear-gradient(120deg, #20362a, #16241b);
+    border-radius: 24px;
+}
+
+.guide .windows-tip h2 {
+    color: var(--pop-green);
+    margin: 0 0 12px;
+    font-size: clamp(1.4rem, 3vw, 1.8rem);
+}
+.windows-tip p { margin: 0; }
+.windows-tip a { color: #91e9b1; }
+.keys { display: inline-block; white-space: nowrap; font-size: .88em; }
+kbd {
+    display: inline-block;
+    padding: 0 7px;
+    margin: 2px 0 5px;
+    border-radius: 6px;
+    background: #f3fff6;
+    color: #14301e;
+    box-shadow: 0 3px #8fada0;
+    font-family: inherit;
+    font-weight: 700;
+}
+
+.choice-table {
+    margin: 22px 0 12px;
+    background: var(--surface);
+    border-radius: 22px;
+    overflow: hidden;
+}
+.choice-table table {
+    border-collapse: collapse;
+    width: 100%;
+    text-align: left;
+    font-size: clamp(.87rem, 2.2vw, 1rem);
+    line-height: 1.5;
+}
+.choice-table th, .choice-table td {
+    padding: 15px clamp(10px, 2.6vw, 22px);
+}
+.choice-table thead { background: #39291e; }
+.choice-table thead th { color: #ffd9b5; font-size: .9rem; }
+.choice-table tbody tr + tr { border-top: 1px solid #ffffff13; }
+.choice-table tbody tr:is(:hover, :focus-within) { background: #ffffff07; }
+.choice-table tbody th { width: 31%; min-width: 8.3em; }
+.choice-table tbody td { color: #ded9d5; }
+
+.guide figure {
+    margin: 28px auto;
+    max-width: 610px;
+}
+.guide figure img {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 13px;
+}
+.guide figcaption { margin-top: 12px; }

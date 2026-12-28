@@ -1508,6 +1508,11 @@
             transition: transform 0.3s ease, box-shadow 0.3s ease;
         }
 
+        .compare-card.volume-guide {
+            --tone: var(--pop-green);
+            background: var(--faq-green-dim);
+        }
+
         .compare-card:hover,
         .compare-card:focus-visible {
             transform: translateY(-3px);
@@ -2277,6 +2282,14 @@
                 <span class="guide-cta">Read the guide <iconify-icon icon="fluent:arrow-right-20-filled"></iconify-icon></span>
             </div>
         </a>
+        <a class="compare-card volume-guide" href="volume-control/index.html">
+            <div>
+                <p class="showcase-kicker">Volume control</p>
+                <h3>Which Windows mixer should you use?</h3>
+                <p>EarTrumpet, Volume² and five more ways to turn down the game without losing the call.</p>
+            </div>
+            <span class="guide-cta">Compare 7 apps <iconify-icon icon="fluent:arrow-right-20-filled" aria-hidden="true"></iconify-icon></span>
+        </a>
         <a class="compare-card" href="compare/">
             <div>
                 <p class="showcase-kicker">The comparison</p>
@@ -2333,7 +2346,8 @@
                                 <h4>Learn</h4>
                                 <ul>
                                     <li><a href="mic-mute/">How to mute</a></li>
-                                    <li><a href="compare/">Compare apps</a></li>
+                                    <li><a href="compare/">Mic mute apps</a></li>
+                                    <li><a href="volume-control/index.html">Volume apps</a></li>
                                     <li><a href="#faq">FAQ</a></li>
                                 </ul>
                             </div>
