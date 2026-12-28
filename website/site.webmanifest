@@ -1,7 +1,7 @@
 {
     "name": "silence!",
     "short_name": "silence!",
-    "description": "Free, open-source microphone mute utility for Windows.",
+    "description": "Free, open-source microphone hotkeys, per-app volume and media controls for Windows 10 and 11.",
     "icons": [
         {
             "src": "android-chrome-192x192.png",
@@ -14,8 +14,8 @@
             "type": "image/png"
         }
     ],
-    "theme_color": "#fb923c",
-    "background_color": "#0c0a09",
+    "theme_color": "#ff9c67",
+    "background_color": "#100f14",
     "display": "standalone",
     "start_url": "/",
     "scope": "/"

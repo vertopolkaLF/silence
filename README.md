@@ -81,27 +81,17 @@ Choose microphone controls, volume controls, or both. Settings apply immediately
 
 ## Screenshots
 
-The app follows the user's Windows accent color, so these screenshots intentionally show different colors instead of pretending everyone lives in the same theme box.
-
-| Hotkeys | Devices |
+| Volume | Hotkeys |
 | --- | --- |
-| ![Hotkeys page with blue accent](website/screenshots/1.png) | ![Devices page with green accent](website/screenshots/2.png) |
+| ![Taskbar volume controls and tray click actions](website/screenshots/volumewheel.png) | ![Global shortcuts for mute, mic monitoring, volume and playback](website/screenshots/hotkeys.png) |
 
-| Sounds | Overlay |
+| Overlay | Microphone |
 | --- | --- |
-| ![Sounds page with blue accent](website/screenshots/3.png) | ![Overlay page with red accent](website/screenshots/4.png) |
+| ![Microphone overlay preview with the Opal theme](website/screenshots/overlay.png) | ![Automatic mute after eight seconds without speech](website/screenshots/micmuting.png) |
 
-| Hold to Mute | Tray Icon |
+| Action picker | Sounds |
 | --- | --- |
-| ![Hold to Mute page with purple accent](website/screenshots/5.png) | ![Tray Icon page with red accent](website/screenshots/6.png) |
-
-| Auto-Mute | General |
-| --- | --- |
-| ![Auto-Mute page with blue accent](website/screenshots/7.png) | ![General and Import/Export page with green accent](website/screenshots/8.png) |
-
-| About | Tray menu |
-| --- | --- |
-| ![About and Updates page with blue accent](website/screenshots/9.png) | ![Tray menu](website/screenshots/10.png) |
+| ![Searchable hotkey actions grouped by category](website/screenshots/picker.png) | ![Mute, unmute and hold sound effects](website/screenshots/sounds.png) |
 
 ## Installation
 

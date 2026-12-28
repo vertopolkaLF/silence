@@ -36,16 +36,16 @@
             ]
         },
         {
-            question: "Can silence! mute only one app instead of muting me everywhere?",
+            question: "Can I mute the sound of one app without muting my mic?",
             paragraphs: [
-                "No. silence! is designed as a system-level mic mute, so if you mute with silence!, your microphone is muted for every app using that device."
+                "Yes. Use the volume mixer or assign an app mute hotkey. Microphone mute is separate and affects every app using the selected input."
             ]
         },
         {
             question: "Does it warn me if I start talking while muted?",
             paragraphs: [
-                "No, and probably never will. The goal with silence! is to make mic control reliable first, and everything else comes after that.",
-                "If the app had to keep access to the microphone while other apps did not, that could make mute behavior less trustworthy. When the mic is muted, silence! also does not have microphone access."
+                "No. The optional speech timer is for muting an open microphone after a pause.",
+                "If you often forget you’re muted, set the microphone overlay to stay visible while muted."
             ]
         },
         {
@@ -56,24 +56,29 @@
             ]
         },
         {
-            question: "Why this app is so good?",
+            question: "Can I use just the volume controls?",
             paragraphs: [
-                "Short answer: because I use it myself.",
-                "Long answer: I care about control, reliability, and polish, so the app is built around the workflows I actually need every day: fast mute control, clear feedback, and settings that apply immediately."
+                "Yes. Enable Volume and leave Microphone off, or do the opposite. You can change your selection later in Settings."
             ]
         },
         {
-            question: "Why this app was made in the first place?",
+            question: "How do I adjust an app’s volume on the taskbar?",
+            paragraphs: [
+                "In Volume settings, turn on Per-app volume on the taskbar. Hover over a running app’s taskbar button and scroll. To adjust system volume over the empty part of the taskbar, set Scroll zone to Whole taskbar."
+            ]
+        },
+        {
+            question: "Why did you build silence!?",
             paragraphs: [
                 "I'm a bit addicted to control and efficiency while using my PC, and I wanted a shortcut to mute my mic. Reaching for a Stream Deck during gaming was awkward.",
                 "I tried a lot of alternatives. Some relied on AHK and got blocked in games, and some were just bad. I got tired of that and decided to build my own app for something as simple as muting the mic."
             ]
         },
         {
-            question: "What changed in silence! v2?",
+            question: "What changed in silence! v3?",
             paragraphs: [
-                "v2 is a rebuild focused on more control and cleaner settings: multiple hotkey actions, gamepad support, default input and output device switching, hold actions, auto-mute, custom overlay and tray icon styles, import/export, v1 settings import, and an in-app updater.",
-                "Settings apply immediately, because Save buttons for this kind of utility are ceremonial nonsense."
+                "You can now control app volume from the taskbar, see the current track with cover art, monitor your mic while holding a key and set a timer to mute after a pause in speech.",
+                "Keep the microphone module, the volume module or both. You can update directly from 2.5.1 or a 3.0 beta or release candidate."
             ]
         }
     ];
@@ -193,7 +198,7 @@
         }
     });
 
-    if (guide) {
+    if (guide || panelList) {
         const schema = {
             '@context': 'https://schema.org',
             '@type': 'FAQPage',
