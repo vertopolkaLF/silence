@@ -131,7 +131,7 @@
                 ctaObserver.unobserve(entry.target);
             }
         });
-    }, { rootMargin: "120px" });
+    }, { threshold: 0.5 });
 
     const ctaBox = document.querySelector('.cta-box');
     if (ctaBox) {
