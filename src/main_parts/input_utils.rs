@@ -21,6 +21,7 @@ impl Drop for ComApartment {
 }
 
 fn cleanup() {
+    dual_output::shutdown();
     release_all_hold_hotkeys();
     let _ = restore_all_premute_capture_volumes();
     let hwnd = STATE.lock().unwrap().hwnd;

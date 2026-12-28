@@ -1,0 +1,765 @@
+diff --git a/audio/simpleaudiosample/Source/Filters/minipairs.h b/audio/simpleaudiosample/Source/Filters/minipairs.h
+index b7d8950..6a6aa9d 100644
+--- a/audio/simpleaudiosample/Source/Filters/minipairs.h
++++ b/audio/simpleaudiosample/Source/Filters/minipairs.h
+@@ -19,7 +19,4 @@ Abstract:
+ #include "speakerwavtable.h"
+ 
+-#include "micarraytopo.h"
+-#include "micarray1toptable.h"
+-#include "micarraywavtable.h"
+ 
+ 
+@@ -76,10 +73,10 @@ ENDPOINT_MINIPAIR SpeakerMiniports =
+ {
+     eSpeakerDevice,
+-    L"TopologySpeaker",                                     // make sure this or the template name matches with KSNAME_TopologySpeaker in the inf's [Strings] section 
++    L"SilenceTopology",                                     // make sure this or the template name matches with KSNAME_TopologySpeaker in the inf's [Strings] section
+     NULL,                                                   // optional template name
+     CreateMiniportTopologySimpleAudioSample,
+     &SpeakerTopoMiniportFilterDescriptor,
+     0, NULL,                                                // Interface properties
+-    L"WaveSpeaker",                                         // make sure this or the template name matches with KSNAME_WaveSpeaker in the inf's [Strings] section
++    L"SilenceWave",                                         // make sure this or the template name matches with KSNAME_WaveSpeaker in the inf's [Strings] section
+     NULL,                                                   // optional template name
+     CreateMiniportWaveRTSimpleAudioSample,
+@@ -95,57 +92,4 @@ ENDPOINT_MINIPAIR SpeakerMiniports =
+ };
+ 
+-//
+-// Capture miniports.
+-//
+-
+-/*********************************************************************
+-* Topology/Wave bridge connection for mic array  1 (front)           *
+-*                                                                    *
+-*              +------+    +------+                                  *
+-*              | Topo |    | Wave |                                  *
+-*              |      |    |      |                                  *
+-*  Mic in  --->|0    1|===>|0    1|---> Capture Host Pin             *
+-*              |      |    |      |                                  *
+-*              +------+    +------+                                  *
+-*********************************************************************/
+-static
+-PHYSICALCONNECTIONTABLE MicArray1TopologyPhysicalConnections[] =
+-{
+-    {
+-        KSPIN_TOPO_BRIDGE,          // TopologyOut
+-        KSPIN_WAVE_BRIDGE,          // WaveIn
+-        CONNECTIONTYPE_TOPOLOGY_OUTPUT
+-    }
+-};
+-
+-static
+-ENDPOINT_MINIPAIR MicArray1Miniports =
+-{
+-    eMicArrayDevice1,
+-    L"TopologyMicArray1",                   // make sure this or the template name matches with KSNAME_TopologyMicArray1 in the inf's [Strings] section 
+-    NULL,                                   // optional template name
+-    CreateMicArrayMiniportTopology,
+-    &MicArray1TopoMiniportFilterDescriptor,
+-    0, NULL,                                // Interface properties
+-    L"WaveMicArray1",                       // make sure this or the tempalte name matches with KSNAME_WaveMicArray1 in the inf's [Strings] section
+-    NULL,                                   // optional template name
+-    CreateMiniportWaveRTSimpleAudioSample,
+-    &MicArrayWaveMiniportFilterDescriptor,
+-    0,                                      // Interface properties
+-    NULL,
+-    MICARRAY_DEVICE_MAX_CHANNELS,
+-    MicArrayPinDeviceFormatsAndModes,
+-    SIZEOF_ARRAY(MicArrayPinDeviceFormatsAndModes),
+-    MicArray1TopologyPhysicalConnections,
+-    SIZEOF_ARRAY(MicArray1TopologyPhysicalConnections),
+-    ENDPOINT_NO_FLAGS,
+-};
+-
+-
+-//=============================================================================
+-//
+-// Render miniport pairs. NOTE: the split of render and capture is arbitrary and
+-// unnessary, this array could contain capture endpoints.
+-//
+ static
+ PENDPOINT_MINIPAIR  g_RenderEndpoints[] = 
+@@ -156,22 +100,9 @@ PENDPOINT_MINIPAIR  g_RenderEndpoints[] =
+ #define g_cRenderEndpoints  (SIZEOF_ARRAY(g_RenderEndpoints))
+ 
+-//=============================================================================
+-//
+-// Capture miniport pairs. NOTE: the split of render and capture is arbitrary and
+-// unnessary, this array could contain render endpoints.
+-//
+-static
+-PENDPOINT_MINIPAIR  g_CaptureEndpoints[] =
+-{
+-    &MicArray1Miniports,
+-};
+-
+-#define g_cCaptureEndpoints (SIZEOF_ARRAY(g_CaptureEndpoints))
+-
+ //=============================================================================
+ //
+ // Total miniports = # endpoints * 2 (topology + wave).
+ //
+-#define g_MaxMiniports  ((g_cRenderEndpoints + g_cCaptureEndpoints) * 2)
++#define g_MaxMiniports  (g_cRenderEndpoints * 2)
+ 
+ #endif // _SIMPLEAUDIOSAMPLE_MINIPAIRS_H_
+diff --git a/audio/simpleaudiosample/Source/Inc/definitions.h b/audio/simpleaudiosample/Source/Inc/definitions.h
+index 9fb4547..2216b51 100644
+--- a/audio/simpleaudiosample/Source/Inc/definitions.h
++++ b/audio/simpleaudiosample/Source/Inc/definitions.h
+@@ -29,15 +29,15 @@ Abstract:
+ 
+ // Product Id
+-// {836BA6D1-3FF7-4411-8BCD-469553452DCE}
++// {A0272783-DA78-4BD7-B7B1-C5918DBC9917}
+ #define STATIC_PID_SIMPLEAUDIOSAMPLE\
+-    0x836ba6d1, 0x3ff7, 0x4411, 0x8b, 0xcd, 0x46, 0x95, 0x53, 0x45, 0x2d, 0xce
+-DEFINE_GUIDSTRUCT("836BA6D1-3FF7-4411-8BCD-469553452DCE", PID_SIMPLEAUDIOSAMPLE);
++    0xa0272783, 0xda78, 0x4bd7, 0xb7, 0xb1, 0xc5, 0x91, 0x8d, 0xbc, 0x99, 0x17
++DEFINE_GUIDSTRUCT("A0272783-DA78-4BD7-B7B1-C5918DBC9917", PID_SIMPLEAUDIOSAMPLE);
+ #define PID_SIMPLEAUDIOSAMPLE DEFINE_GUIDNAMED(PID_SIMPLEAUDIOSAMPLE)
+ 
+ // Pool tag used for SIMPLEAUDIOSAMPLE allocations
+-#define SIMPLEAUDIOSAMPLE_POOLTAG               'SASM'  
++#define SIMPLEAUDIOSAMPLE_POOLTAG               'liSD'
+ 
+ // Debug module name
+-#define STR_MODULENAME              "SIMPLEAUDIOSAMPLE: "
++#define STR_MODULENAME              "SilenceAudio: "
+ 
+ // Debug utility macros
+@@ -166,5 +166,4 @@ typedef struct _PortClassDeviceContext              // 32       64      Byte off
+ // Global settings.
+ //
+-extern DWORD g_DoNotCreateDataFiles;
+ extern DWORD g_DisableBthScoBypass;
+ extern UNICODE_STRING g_RegistryPath;
+diff --git a/audio/simpleaudiosample/Source/Inc/endpoints.h b/audio/simpleaudiosample/Source/Inc/endpoints.h
+index 44a858a..a774355 100644
+--- a/audio/simpleaudiosample/Source/Inc/endpoints.h
++++ b/audio/simpleaudiosample/Source/Inc/endpoints.h
+@@ -16,8 +16,8 @@ Abstract:
+ 
+ // Name Guid
+-// {0104947F-82AE-4291-A6F3-5E2DE1AD7DC2}
++// {2F15D5B3-15F8-47B2-83D8-A60283C80E5C}
+ #define STATIC_NAME_SIMPLE_AUDIO_SAMPLE\
+-    0x104947f, 0x82ae, 0x4291, 0xa6, 0xf3, 0x5e, 0x2d, 0xe1, 0xad, 0x7d, 0xc2
+-DEFINE_GUIDSTRUCT("0104947F-82AE-4291-A6F3-5E2DE1AD7DC2", NAME_SIMPLE_AUDIO_SAMPLE);
++    0x2f15d5b3, 0x15f8, 0x47b2, 0x83, 0xd8, 0xa6, 0x02, 0x83, 0xc8, 0x0e, 0x5c
++DEFINE_GUIDSTRUCT("2F15D5B3-15F8-47B2-83D8-A60283C80E5C", NAME_SIMPLE_AUDIO_SAMPLE);
+ #define NAME_SIMPLE_AUDIO_SAMPLE DEFINE_GUIDNAMED(NAME_SIMPLE_AUDIO_SAMPLE)
+ 
+diff --git a/audio/simpleaudiosample/Source/Main/adapter.cpp b/audio/simpleaudiosample/Source/Main/adapter.cpp
+index a66ee5a..6d0dc1f 100644
+--- a/audio/simpleaudiosample/Source/Main/adapter.cpp
++++ b/audio/simpleaudiosample/Source/Main/adapter.cpp
+@@ -45,10 +45,4 @@ _Dispatch_type_(IRP_MJ_PNP)
+ DRIVER_DISPATCH PnpHandler;
+ 
+-//
+-// Rendering streams are not saved to a file by default. Use the registry value 
+-// DoNotCreateDataFiles (DWORD) = 0 to override this default.
+-//
+-DWORD g_DoNotCreateDataFiles = 1;  // default is off.
+-DWORD g_DisableToneGenerator = 0;  // default is to generate tones.
+ UNICODE_STRING g_RegistryPath;      // This is used to store the registry settings path for the driver
+ 
+@@ -167,87 +161,4 @@ NTSTATUS - SUCCESS if able to configure the framework
+ }
+ 
+-//=============================================================================
+-#pragma code_seg("INIT")
+-__drv_requiresIRQL(PASSIVE_LEVEL)
+-NTSTATUS
+-GetRegistrySettings(
+-    _In_ PUNICODE_STRING RegistryPath
+-   )
+-/*++
+-
+-Routine Description:
+-
+-    Initialize Driver Framework settings from the driver
+-    specific registry settings under
+-
+-    \REGISTRY\MACHINE\SYSTEM\ControlSetxxx\Services\<driver>\Parameters
+-
+-Arguments:
+-
+-    RegistryPath - Registry path passed to DriverEntry
+-
+-Returns:
+-
+-    NTSTATUS - SUCCESS if able to configure the framework
+-
+---*/
+-
+-{
+-    NTSTATUS                    ntStatus;
+-    PDRIVER_OBJECT              DriverObject;
+-    HANDLE                      DriverKey;
+-    RTL_QUERY_REGISTRY_TABLE    paramTable[] = {
+-    // QueryRoutine     Flags                                               Name                     EntryContext             DefaultType                                                    DefaultData              DefaultLength
+-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"DoNotCreateDataFiles", &g_DoNotCreateDataFiles, (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD, &g_DoNotCreateDataFiles, sizeof(ULONG)},
+-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"DisableToneGenerator", &g_DisableToneGenerator, (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD, &g_DisableToneGenerator, sizeof(ULONG)},
+-        { NULL,   0,                                                        NULL,                    NULL,                    0,                                                             NULL,                    0}
+-    };
+-
+-    DPF(D_TERSE, ("[GetRegistrySettings]"));
+-
+-    PAGED_CODE();
+-    UNREFERENCED_PARAMETER(RegistryPath);
+-
+-    DriverObject = WdfDriverWdmGetDriverObject(WdfGetDriver());
+-    DriverKey = NULL;
+-    ntStatus = IoOpenDriverRegistryKey(DriverObject, 
+-                                 DriverRegKeyParameters,
+-                                 KEY_READ,
+-                                 0,
+-                                 &DriverKey);
+-
+-    if (!NT_SUCCESS(ntStatus))
+-    {
+-        return ntStatus;
+-    }
+-
+-    ntStatus = RtlQueryRegistryValues(RTL_REGISTRY_HANDLE,
+-                                  (PCWSTR) DriverKey,
+-                                  &paramTable[0],
+-                                  NULL,
+-                                  NULL);
+-
+-    if (!NT_SUCCESS(ntStatus)) 
+-    {
+-        DPF(D_VERBOSE, ("RtlQueryRegistryValues failed, using default values, 0x%x", ntStatus));
+-        //
+-        // Don't return error because we will operate with default values.
+-        //
+-    }
+-
+-    //
+-    // Dump settings.
+-    //
+-    DPF(D_VERBOSE, ("DoNotCreateDataFiles: %u", g_DoNotCreateDataFiles));
+-    DPF(D_VERBOSE, ("DisableToneGenerator: %u", g_DisableToneGenerator));
+-
+-    if (DriverKey)
+-    {
+-        ZwClose(DriverKey);
+-    }
+-
+-    return STATUS_SUCCESS;
+-}
+-
+ #pragma code_seg("INIT")
+ extern "C" DRIVER_INITIALIZE DriverEntry;
+@@ -316,13 +227,4 @@ Return Value:
+         Done);
+ 
+-    //
+-    // Get registry configuration.
+-    //
+-    ntStatus = GetRegistrySettings(RegistryPathName);
+-    IF_FAILED_ACTION_JUMP(
+-        ntStatus,
+-        DPF(D_ERROR, ("Registry Configuration error 0x%x", ntStatus)),
+-        Done);
+-
+     //
+     // Tell the class driver to initialize the driver.
+@@ -618,54 +520,4 @@ Exit:
+ }
+ 
+-#pragma code_seg("PAGE")
+-NTSTATUS
+-InstallEndpointCaptureFilters(
+-    _In_ PDEVICE_OBJECT     _pDeviceObject,
+-    _In_ PIRP               _pIrp,
+-    _In_ PADAPTERCOMMON     _pAdapterCommon,
+-    _In_ PENDPOINT_MINIPAIR _pAeMiniports
+-)
+-{
+-    NTSTATUS    ntStatus = STATUS_SUCCESS;
+-
+-    PAGED_CODE();
+-
+-    UNREFERENCED_PARAMETER(_pDeviceObject);
+-
+-    ntStatus = _pAdapterCommon->InstallEndpointFilters(
+-        _pIrp,
+-        _pAeMiniports,
+-        NULL,
+-        NULL,
+-        NULL,
+-        NULL, NULL);
+-
+-    return ntStatus;
+-}
+-
+-#pragma code_seg("PAGE")
+-NTSTATUS
+-InstallAllCaptureFilters(
+-    _In_ PDEVICE_OBJECT _pDeviceObject,
+-    _In_ PIRP           _pIrp,
+-    _In_ PADAPTERCOMMON _pAdapterCommon
+-)
+-{
+-    NTSTATUS            ntStatus;
+-    PENDPOINT_MINIPAIR* ppAeMiniports = g_CaptureEndpoints;
+-
+-    PAGED_CODE();
+-
+-    for (ULONG i = 0; i < g_cCaptureEndpoints; ++i, ++ppAeMiniports)
+-    {
+-        ntStatus = InstallEndpointCaptureFilters(_pDeviceObject, _pIrp, _pAdapterCommon, *ppAeMiniports);
+-        IF_FAILED_JUMP(ntStatus, Exit);
+-    }
+-
+-    ntStatus = STATUS_SUCCESS;
+-
+-Exit:
+-    return ntStatus;
+-}
+ 
+ //=============================================================================
+@@ -746,9 +598,4 @@ Return Value:
+     IF_FAILED_JUMP(ntStatus, Exit);
+ 
+-    //
+-    // Install wave+topology filters for capture devices
+-    //
+-    ntStatus = InstallAllCaptureFilters(DeviceObject, Irp, pAdapterCommon);
+-    IF_FAILED_JUMP(ntStatus, Exit);
+ 
+ Exit:
+diff --git a/audio/simpleaudiosample/Source/Main/common.cpp b/audio/simpleaudiosample/Source/Main/common.cpp
+index 7c19130..ec3fd8e 100644
+--- a/audio/simpleaudiosample/Source/Main/common.cpp
++++ b/audio/simpleaudiosample/Source/Main/common.cpp
+@@ -17,13 +17,6 @@ Abstract:
+ #include "definitions.h"
+ #include "hw.h"
+-#include "savedata.h"
+ #include "endpoints.h"
+ 
+-//-----------------------------------------------------------------------------
+-// CSaveData statics
+-//-----------------------------------------------------------------------------
+-
+-PSAVEWORKER_PARAM       CSaveData::m_pWorkItems = NULL;
+-PDEVICE_OBJECT          CSaveData::m_pDeviceObject = NULL;
+ //=============================================================================
+ // Classes
+@@ -438,5 +431,4 @@ Return Value:
+     }
+     
+-    CSaveData::DestroyWorkItems();
+     SAFE_RELEASE(m_pPortClsEtwHelper);
+     SAFE_RELEASE(m_pServiceGroupWave);
+@@ -610,10 +602,4 @@ Return Value:
+     m_pHW->MixerReset();
+ 
+-    //
+-    // Initialize SaveData class.
+-    //
+-    CSaveData::SetDeviceObject(DeviceObject);   //device object is needed by CSaveData
+-    ntStatus = CSaveData::InitializeWorkItems(DeviceObject);
+-    IF_FAILED_JUMP(ntStatus, Done);
+ Done:
+ 
+diff --git a/audio/simpleaudiosample/Source/Main/minwavert.cpp b/audio/simpleaudiosample/Source/Main/minwavert.cpp
+index 1d92073..13fcc20 100644
+--- a/audio/simpleaudiosample/Source/Main/minwavert.cpp
++++ b/audio/simpleaudiosample/Source/Main/minwavert.cpp
+@@ -19,5 +19,4 @@ Abstract:
+ #include "minwavert.h"
+ #include "minwavertstream.h"
+-#include "micarraywavtable.h"
+ 
+ #define EFFECTS_LIST_COUNT 2
+@@ -222,34 +221,4 @@ Arguments:
+     }
+ 
+-    //If called for the mic array pin, set ResultantFormat to be the endpoint's only supported format.
+-    //Otherwise, allow the class handler to set ResultantFormat.  
+-    if ((this->m_DeviceType) == eMicArrayDevice1)
+-    {
+-        requiredSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
+-
+-        //
+-        // Validate return buffer size, if the request is only for the
+-        // size of the resultant structure, return it now before
+-        // returning other types of errors.
+-        //
+-        if (!OutputBufferLength)
+-        {
+-            *ResultantFormatLength = requiredSize;
+-            return STATUS_BUFFER_OVERFLOW;
+-        }
+-        else if (OutputBufferLength < requiredSize)
+-        {
+-            return STATUS_BUFFER_TOO_SMALL;
+-        }
+-
+-        //Set ResultantFormat to be the only supported format for the MicArray endpoint. 
+-        PKSDATAFORMAT_WAVEFORMATEXTENSIBLE resultantFormat;
+-        resultantFormat = (PKSDATAFORMAT_WAVEFORMATEXTENSIBLE)ResultantFormat;
+-        *resultantFormat = *MicArrayPinSupportedDeviceFormats;
+-        *ResultantFormatLength = requiredSize;
+-
+-        return STATUS_SUCCESS;
+-    }
+-    else
+     {
+         requiredSize = sizeof(KSDATAFORMAT_WAVEFORMATEX);
+diff --git a/audio/simpleaudiosample/Source/Main/minwavertstream.cpp b/audio/simpleaudiosample/Source/Main/minwavertstream.cpp
+index c189c93..b86b9f2 100644
+--- a/audio/simpleaudiosample/Source/Main/minwavertstream.cpp
++++ b/audio/simpleaudiosample/Source/Main/minwavertstream.cpp
+@@ -103,56 +103,4 @@ Return Value:
+ //=============================================================================
+ #pragma code_seg("PAGE")
+-
+-NTSTATUS CMiniportWaveRTStream::ReadRegistrySettings()
+-{
+-    PAGED_CODE();
+-
+-    NTSTATUS                    ntStatus;
+-    PDRIVER_OBJECT              DriverObject;
+-    HANDLE                      DriverKey;
+-    RTL_QUERY_REGISTRY_TABLE    paramTable[] = {
+-        // QueryRoutine     Flags                                               Name                            EntryContext                            DefaultType                                                     DefaultData                                 DefaultLength
+-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneFrequency",        &m_ulHostCaptureToneFrequency,          (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_ulHostCaptureToneFrequency,              sizeof(DWORD) },
+-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneAmplitude",        &m_dwHostCaptureToneAmplitude,          (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_dwHostCaptureToneAmplitude,              sizeof(DWORD) },
+-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneDCOffset",         &m_dwHostCaptureToneDCOffset,           (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_dwHostCaptureToneDCOffset,               sizeof(DWORD) },
+-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneInitialPhase",     &m_dwHostCaptureToneInitialPhase,       (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_dwHostCaptureToneInitialPhase,           sizeof(DWORD) },
+-        { NULL,   0,                                                        NULL,                               NULL,                                   0,                                                              NULL,                                       0 }
+-    };
+-
+-    DriverObject = WdfDriverWdmGetDriverObject(WdfGetDriver());
+-    DriverKey = NULL;
+-    ntStatus = IoOpenDriverRegistryKey(DriverObject, 
+-                                 DriverRegKeyParameters,
+-                                 KEY_READ,
+-                                 0,
+-                                 &DriverKey);
+-
+-    if (!NT_SUCCESS(ntStatus))
+-    {
+-        return ntStatus;
+-    }
+-
+-    ntStatus = RtlQueryRegistryValues(RTL_REGISTRY_HANDLE,
+-                                  (PCWSTR) DriverKey,
+-                                  &paramTable[0],
+-                                  NULL,
+-                                  NULL);
+-
+-    if (!NT_SUCCESS(ntStatus)) 
+-    {
+-        DPF(D_VERBOSE, ("RtlQueryRegistryValues failed, using default values, 0x%x", ntStatus));
+-        //
+-        // Don't return error because we will operate with default values.
+-        //
+-    }
+-
+-    if (DriverKey)
+-    {
+-        ZwClose(DriverKey);
+-    }
+-
+-    return ntStatus;
+-}
+-
+ NTSTATUS
+ CMiniportWaveRTStream::Init
+@@ -229,9 +177,4 @@ Return Value:
+     m_bLastBufferRendered = FALSE;
+ 
+-    m_ulHostCaptureToneFrequency = IsEqualGUID(SignalProcessingMode, AUDIO_SIGNALPROCESSINGMODE_RAW) ? 1000 : 2000;
+-    m_dwHostCaptureToneAmplitude = 50;
+-    m_dwHostCaptureToneDCOffset = 0;
+-    m_dwHostCaptureToneInitialPhase = 0;
+-
+     m_pPortStream = PortStream_;
+     InitializeListHead(&m_NotificationList);
+@@ -302,76 +245,5 @@ Return Value:
+     }
+ 
+-    if (m_bCapture)
+-    {
+-        ReadRegistrySettings();
+-        DWORD toneFrequency = 0;
+-        DWORD toneAmplitude = 0;
+-        DWORD toneDCOffset = 0;
+-        DWORD toneInitialPhase = 0;
+-
+-        double toneAmplitudeDouble = 0;
+-        double toneDCOffsetDouble = 0;
+-        double toneInitialPhaseDouble = 0;
+-
+-        toneFrequency = m_ulHostCaptureToneFrequency;
+-        toneAmplitude = m_dwHostCaptureToneAmplitude;
+-        toneDCOffset = m_dwHostCaptureToneDCOffset;
+-        toneInitialPhase = m_dwHostCaptureToneInitialPhase;
+-
+-        if (labs(toneAmplitude) > 100)
+-        {
+-            toneAmplitude = toneAmplitude > 0 ? 100 : -100;
+-        }
+-
+-        if (labs(toneDCOffset) > 100)
+-        {
+-            toneDCOffset = toneDCOffset > 0 ? 100 : -100;
+-        }
+-
+-        DWORD abssum = labs(toneAmplitude) + labs(toneDCOffset);
+-
+-        if (abssum > 100)
+-        {
+-            toneAmplitudeDouble = ((double)toneAmplitude) / abssum;
+-            toneDCOffsetDouble = ((double)toneDCOffset) / abssum;
+-        }
+-        else
+-        {
+-            toneAmplitudeDouble = ((double)toneAmplitude) / 100.0;
+-            toneDCOffsetDouble = ((double)toneDCOffset) / 100.0;
+-        }
+-
+-        if (labs(toneInitialPhase) > 31416)
+-        {
+-            toneInitialPhase = toneInitialPhase > 0 ? 31416 : -31416;
+-        }
+-
+-        toneInitialPhaseDouble = (double)toneInitialPhase / 10000;
+-
+-        ntStatus = m_ToneGenerator.Init(toneFrequency, toneAmplitudeDouble, toneDCOffsetDouble, toneInitialPhaseDouble, m_pWfExt);
+-
+-        if (!NT_SUCCESS(ntStatus))
+-        {
+-            return ntStatus;
+-        }
+-    }
+-    else if (!g_DoNotCreateDataFiles)
+-    {
+-        //
+-        // Create an output file for the render data.
+-        //
+-        DPF(D_TERSE, ("SaveData %p", &m_SaveData));
+-        ntStatus = m_SaveData.SetDataFormat(DataFormat_);
+-        if (NT_SUCCESS(ntStatus))
+-        {
+-            ntStatus = m_SaveData.Initialize();
+-        }
+-    
+-        if (!NT_SUCCESS(ntStatus))
+-        {
+-            return ntStatus;
+-        }
+-    }
+-
++    if (m_bCapture) return STATUS_NOT_SUPPORTED;
+     //
+     // Register this stream.
+@@ -484,17 +356,4 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
+     RequestedSize_ -= RequestedSize_ % (m_pWfExt->Format.nBlockAlign);
+     
+-    if (!m_bCapture && (!g_DoNotCreateDataFiles))
+-    {
+-        NTSTATUS ntStatus;
+-        
+-        // Simple Audio Sample uses following buffer to hold data before writing to a file.
+-        // Allocating larger buffer will reduce File I/O operations.
+-        ntStatus = m_SaveData.SetMaxWriteSize(RequestedSize_ * 4);
+-        if (!NT_SUCCESS(ntStatus))
+-        {
+-            return ntStatus;
+-        }
+-    }
+-
+     PHYSICAL_ADDRESS highAddress;
+     highAddress.HighPart = 0;
+@@ -1199,9 +1058,4 @@ NTSTATUS CMiniportWaveRTStream::SetState
+             KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+ 
+-            // Wait until all work items are completed.
+-            if (!m_bCapture && !g_DoNotCreateDataFiles)
+-            {
+-                m_SaveData.WaitAllWorkItems();
+-            }
+             break;
+ 
+@@ -1288,9 +1142,4 @@ NTSTATUS CMiniportWaveRTStream::SetFormat
+     PAGED_CODE();
+ 
+-    //if (!m_fCapture && !g_DoNotCreateDataFiles)
+-    //{
+-    //    ntStatus = m_SaveData.SetDataFormat(Format);
+-    //}
+-
+     return STATUS_NOT_SUPPORTED;
+ }
+@@ -1331,10 +1180,4 @@ VOID CMiniportWaveRTStream::UpdatePosition
+     m_ullPresentationPosition += ByteDisplacement;
+ 
+-    if (m_bCapture)
+-    {
+-        // Write sine wave to buffer.
+-        WriteBytes(ByteDisplacement);
+-    }
+-    else
+     {
+ 
+@@ -1365,9 +1208,4 @@ VOID CMiniportWaveRTStream::UpdatePosition
+         }
+ 
+-        if (!g_DoNotCreateDataFiles)
+-        {
+-            // Read from buffer and write to a file.
+-            ReadBytes(ByteDisplacement);
+-        }
+     }
+     
+@@ -1388,68 +1226,4 @@ VOID CMiniportWaveRTStream::UpdatePosition
+ }
+ 
+-//=============================================================================
+-#pragma code_seg()
+-VOID CMiniportWaveRTStream::WriteBytes
+-(
+-    _In_ ULONG ByteDisplacement
+-)
+-/*++
+-
+-Routine Description:
+-
+-This function writes the audio buffer using a sine wave generator
+-
+-Arguments:
+-
+-ByteDisplacement - # of bytes to process.
+-
+---*/
+-{
+-    ULONG bufferOffset = m_ullLinearPosition % m_ulDmaBufferSize;
+-
+-    // Normally this will loop no more than once for a single wrap, but if
+-    // many bytes have been displaced then this may loops many times.
+-    while (ByteDisplacement > 0)
+-    {
+-        ULONG runWrite = min(ByteDisplacement, m_ulDmaBufferSize - bufferOffset);
+-        
+-        m_ToneGenerator.GenerateSine(m_pDmaBuffer + bufferOffset, runWrite);
+-           	
+-        bufferOffset = (bufferOffset + runWrite) % m_ulDmaBufferSize;
+-        ByteDisplacement -= runWrite;
+-    }
+-}
+-
+-//=============================================================================
+-#pragma code_seg()
+-VOID CMiniportWaveRTStream::ReadBytes
+-(
+-    _In_ ULONG ByteDisplacement
+-)
+-/*++
+-
+-Routine Description:
+-
+-This function reads the audio buffer and saves the data in a file.
+-
+-Arguments:
+-
+-ByteDisplacement - # of bytes to process.
+-
+---*/
+-{
+-    ULONG bufferOffset = m_ullLinearPosition % m_ulDmaBufferSize;
+-
+-    // Normally this will loop no more than once for a single wrap, but if
+-    // many bytes have been displaced then this may loops many times.
+-    while (ByteDisplacement > 0)
+-    {
+-        ULONG runWrite = min(ByteDisplacement, m_ulDmaBufferSize - bufferOffset);
+-        m_SaveData.WriteData(m_pDmaBuffer + bufferOffset, runWrite);
+-        bufferOffset = (bufferOffset + runWrite) % m_ulDmaBufferSize;
+-        ByteDisplacement -= runWrite;
+-    }
+-}
+-
+ //=============================================================================
+ #pragma code_seg("PAGE")
+@@ -1483,5 +1257,5 @@ Return Value:
+ 
+     NTSTATUS    ntStatus;
+-    ULONG       ulOldContentId = contentId;
++    ULONG       ulOldContentId = m_ulContentId;
+ 
+     m_ulContentId = contentId;
+@@ -1500,9 +1274,5 @@ Return Value:
+     }
+ 
+-    //
+-    // Simple Audio Sample writes each stream seperately to disk. If the rights for this
+-    // stream indicates that the stream is CopyProtected, stop writing to disk.
+-    //
+-    m_SaveData.Disable(drmRights->CopyProtect);
++    UNREFERENCED_PARAMETER(drmRights);
+ 
+     //
+diff --git a/audio/simpleaudiosample/Source/Main/minwavertstream.h b/audio/simpleaudiosample/Source/Main/minwavertstream.h
+index 0124cab..288c292 100644
+--- a/audio/simpleaudiosample/Source/Main/minwavertstream.h
++++ b/audio/simpleaudiosample/Source/Main/minwavertstream.h
+@@ -15,6 +15,4 @@ Abstract:
+ #define _SIMPLEAUDIOSAMPLE_MINWAVERTSTREAM_H_
+ 
+-#include "savedata.h"
+-#include "ToneGenerator.h"
+ 
+ //
+@@ -112,21 +110,8 @@ protected:
+     PWAVEFORMATEXTENSIBLE       m_pWfExt;
+     ULONG                       m_ulContentId;
+-    CSaveData                   m_SaveData;
+-    ToneGenerator               m_ToneGenerator;
+     GUID                        m_SignalProcessingMode;
+     BOOLEAN                     m_bEoSReceived;
+     BOOLEAN                     m_bLastBufferRendered;
+     KSPIN_LOCK                  m_PositionSpinLock;
+-    // Member variable as config params for tone generator
+-    ULONG                       m_ulHostCaptureToneFrequency;
+-    // If abs(m_dwHostCaptureToneAmplitude) + abs(m_dwHostCaptureToneDCValue) > 100
+-    // m_dwHostCaptureToneDCValue will be compensated to make the sum equal to 100
+-    DWORD                       m_dwHostCaptureToneAmplitude;   // must be between -100 to 100
+-    DWORD                       m_dwLoopbackCaptureToneAmplitude; // must be between -100 to 100
+-    DWORD                       m_dwHostCaptureToneDCOffset;   // must be between -100 to 100
+-    DWORD                       m_dwLoopbackCaptureToneDCOffset; // must be between -100 to 100
+-    DWORD                       m_dwHostCaptureToneInitialPhase;   // must be between -31416 to 31416
+-    DWORD                       m_dwLoopbackCaptureToneInitialPhase; // must be between -31416 to 31416
+-    // Member variable as config params for tone generator
+ 
+ public:
+@@ -162,14 +147,4 @@ private:
+ #pragma code_seg()
+ 
+-    VOID WriteBytes
+-    (
+-        _In_ ULONG ByteDisplacement
+-    );
+-        
+-    VOID ReadBytes
+-    (
+-        _In_ ULONG ByteDisplacement
+-    );
+-    
+     VOID UpdatePosition
+     (
+@@ -189,5 +164,4 @@ private:
+     );
+ 
+-    NTSTATUS ReadRegistrySettings();
+     
+ };

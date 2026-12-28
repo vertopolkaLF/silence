@@ -466,6 +466,7 @@ pub fn on_output_volume_changed(state: &OutputVolumeState, source: VolumeChangeS
     } else {
         false
     };
+    dual_output::sync();
     refresh_volume_tray();
     if volume_popup::volume_popup_open() {
         // The popup already shows the level; a second readout would be noise.
@@ -487,6 +488,7 @@ pub fn on_output_device_changed(state: &OutputVolumeState) {
         app.output_volume = state.clone();
         app.output_volume_seeded = true;
     }
+    dual_output::sync();
     refresh_volume_tray();
     volume_popup::volume_popup_update(popup_state(state));
     let show_device = STATE
@@ -988,6 +990,7 @@ fn observe_output_state(state: OutputVolumeState, volume_source: Option<VolumeCh
             app.output_volume_seeded = true;
         }
         // The hub stays quiet on the first sample so startup does not show an OSD.
+        dual_output::sync();
         // The tray icon still has to leave the placeholder level.
         refresh_volume_tray();
         return;

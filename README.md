@@ -52,6 +52,16 @@ Choose microphone controls, volume controls, or both. Settings apply immediately
 - Default input and output device switching
 - Open Settings from a hotkey
 
+### Dual output
+
+Open **Volume / Dual output**, select two physical speakers and enable playback. Silence uses the installed **Voicemeeter Input** playback device (VB-Audio Voicemeeter VAIO) or the [Silence Dual Output driver](driver/README.md) when available. Voicemeeter is a separate installation. Only its primary VAIO driver is used. Keep the Voicemeeter mixer closed to avoid duplicate playback. If the input is disabled, use **Enable input** in Silence.
+
+Silence starts both physical outputs before routing Windows media playback through the virtual device. Normal shutdown or disabling the pair restores the previous output. Switching to unrelated headphones pauses playback on the pair. Apps pinned to a specific device bypass the Windows default. The Windows master volume and mute control both streams together. **Device volume** sets each physical Windows endpoint directly, defaulting to 100%. Changes on the device also update Silence. The app restores the previous physical volumes when the pair stops or releases a speaker. It leaves device mute states unchanged.
+
+Pause playback, place the microphone where you sit and press **Calibrate**. Silence waits up to four seconds for the virtual input and both speakers to go quiet. A short sound restarts the quiet interval. Each pass plays four quiet sweeps with the physical endpoint levels temporarily at 100%. The app restores the levels unless you adjusted them during the pass. It checks a proposed delay with a second measurement and keeps it only if timing improves. Audio is analyzed locally.
+
+**Play clicks** sends four clicks through the live Windows mix. Move **Extra delay** left to delay A or right to delay B. The same virtual device remains selected in both directions. For a stereo pair and a bass speaker, choose **Mids and highs** on A and **Bass only** with **Mono** on B. Start with the 120 Hz crossover.
+
 ### Feedback and customization
 
 - Visual overlay with mic icon or dot variants

@@ -127,6 +127,7 @@ use windows::{
 };
 
 mod audio_devices;
+mod dual_output;
 mod bt_media;
 mod gpui_overlay;
 mod native_overlay;

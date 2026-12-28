@@ -52,7 +52,8 @@ pub(crate) fn render(
         About => about::render(app, window, cx),
         Hotkeys => hotkeys::render(app, window, cx),
         VolumeWheel => {
-            let blocks = volume::wheel::render(app, window, cx);
+            let mut blocks = volume::wheel::render(app, window, cx);
+            blocks.push(volume::dual::render(app, window, cx));
             with_off_banner(app, Volume, blocks, window, cx)
         }
         MicMuting => {

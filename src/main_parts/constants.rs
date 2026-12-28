@@ -47,6 +47,7 @@ const WM_MIC_IN_USE: u32 = WM_APP + 27;
 const WM_OPEN_DEVICES: u32 = WM_APP + 28;
 /// The audio endpoint watched by the open settings properties page changed volume or mute.
 const WM_DEVICE_PROPERTIES_CHANGED: u32 = WM_APP + 29;
+const WM_DUAL_OUTPUT: u32 = WM_APP + 30;
 /// Second notify icon for output volume. The microphone icon keeps [`ID_TRAY`].
 const ID_VOLUME_TRAY: u32 = 2;
 const ID_STATE_TIMER: usize = 10;

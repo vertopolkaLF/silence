@@ -8,8 +8,8 @@
 //! - `WM_CONFIG_CHANGED` posted by the tray after it saves `config.json`;
 //! - `WM_DISPLAYCHANGE` for the overlay display list.
 //!
-//! Only the list of apps using the microphone is polled, because Windows has
-//! no convenient notification for it, and only while this window is open.
+//! Microphone users, visible peak meters and the dual-output worker's health
+//! are polled while the corresponding UI is open.
 use super::SettingsApp;
 use gpui::{Context, Task, Window};
 use once_cell::sync::Lazy;
@@ -66,7 +66,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     &RUNTIME
 }
 
-pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task<()>; 3] {
+pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task<()>; 4] {
     let hwnd = raw_window_handle::HasWindowHandle::window_handle(window)
         .ok()
         .and_then(|handle| match handle.as_raw() {
@@ -81,6 +81,7 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                 .timer(Duration::from_millis(30))
                 .await;
             crate::register_settings_audio_notifications(hwnd);
+            push(LiveEvent::DevicePropertiesChanged);
         }
         while let Ok(first) = receiver.recv_async().await {
             // Coalesce a burst (e.g. several endpoint callbacks) into one refresh.
@@ -122,9 +123,17 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                         event,
                         LiveEvent::DevicePropertiesChanged | LiveEvent::EndpointsChanged
                     )
-                }) && app.sections.devices.refresh_open_properties()
-                {
-                    cx.notify();
+                }) {
+                    let master = crate::read_bound_render_state().ok().map(|s| {
+                        if s.muted { 0 } else { (s.level * 100.).round() as u8 }
+                    });
+                    let changed = app.sections.volume.dual.master != master;
+                    app.sections.volume.dual.master = master;
+                    if app.sections.devices.refresh_open_properties()
+                        || (changed && app.nav.displayed_tab == super::shell::nav::SettingsTab::VolumeWheel)
+                    {
+                        cx.notify();
+                    }
                 }
                 if events.contains(&LiveEvent::ConfigChanged) && !app.has_pending_config_save() {
                     app.reload_config(cx);
@@ -202,5 +211,6 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
             }
         }
     });
-    [events, mic_apps, peak_meters]
+    let dual_output = super::sections::volume::dual::watch(cx);
+    [events, mic_apps, peak_meters, dual_output]
 }

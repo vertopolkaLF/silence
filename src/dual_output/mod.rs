@@ -1,0 +1,637 @@
+//! The tray owns the audio graph. The settings process only opens a microphone
+//! during a user-requested measurement.
+mod bridge;
+mod calibration;
+mod dsp;
+mod levels;
+mod wasapi;
+
+use serde::{Deserialize, Serialize};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use windows::Win32::{
+    Foundation::{LPARAM, WPARAM},
+    UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW},
+};
+
+pub(crate) use bridge::{is_bridge, is_speaker, is_vaio_input, preferred};
+pub(crate) use calibration::{Measurement, measure};
+pub(crate) use levels::PlaybackDetected;
+pub(crate) use wasapi::play_clicks;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub enum Band {
+    #[default]
+    Full,
+    Bass,
+    High,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct Speaker {
+    pub id: String,
+    /// Physical Windows endpoint volume while the pair is active.
+    pub level: u8,
+    pub mono: bool,
+    pub band: Band,
+}
+
+impl Default for Speaker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            level: 100,
+            mono: false,
+            band: Band::Full,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct Config {
+    pub enabled: bool,
+    /// Pinned on enable. Never start broadcasting a newly selected headset.
+    pub source: String,
+    /// The user enabled paired playback with a supported software endpoint.
+    pub managed: bool,
+    /// Physical render endpoints. The virtual source must never occupy a slot.
+    pub speakers: [Speaker; 2],
+    pub crossover_hz: u16,
+    /// Positive delays the second speaker, negative delays the first.
+    pub offset_ms: i16,
+    pub mic: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: String::new(),
+            managed: false,
+            speakers: Default::default(),
+            crossover_hz: 120,
+            offset_ms: 0,
+            mic: String::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Legacy settings stored the physical Windows output as an empty A.
+    /// Resolve it to the real device in the picker and when loading a route.
+    pub fn bind_source(&mut self, source: String) {
+        if self.source != source && !self.source.is_empty() {
+            self.offset_ms = 0;
+            self.managed = false;
+        }
+        self.source = source;
+        if !self.managed
+            && self.speakers[0].id.is_empty()
+            && !self.speakers[1].id.eq_ignore_ascii_case(&self.source)
+        {
+            self.speakers[0].id.clone_from(&self.source);
+        }
+    }
+
+    pub fn prepare_pair(&mut self, devices: &[crate::AudioDevice]) {
+        if !self.enabled {
+            return;
+        }
+        let Some(default) = devices.iter().find(|d| d.is_default) else {
+            return;
+        };
+        if !self.contains(&default.id) && !is_bridge(default) {
+            return;
+        }
+        let Some(bus) = preferred(devices) else {
+            return;
+        };
+        if self.contains(&bus.id) {
+            return;
+        }
+        if self.source != bus.id {
+            self.offset_ms = 0;
+        }
+        self.source.clone_from(&bus.id);
+        self.managed = true;
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        !id.is_empty() && self.speakers.iter().any(|s| s.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn for_output(&self, id: &str) -> Option<Self> {
+        (self.enabled
+            && self.managed
+            && self.valid()
+            && !self.contains(&self.source)
+            && (self.contains(id) || self.source.eq_ignore_ascii_case(id)))
+        .then(|| self.clone())
+    }
+
+    pub fn with_delay(&self, offset: i16) -> Self {
+        let mut pair = self.clone();
+        pair.offset_ms = offset.clamp(-300, 300);
+        pair
+    }
+
+    pub fn select_speaker(&mut self, index: usize, id: String) {
+        if self.speakers[index].id == id {
+            return;
+        }
+        if !id.is_empty() && self.speakers[1 - index].id.eq_ignore_ascii_case(&id) {
+            // Keep levels, filters and the acoustic correction with their devices.
+            self.speakers.swap(0, 1);
+            self.offset_ms = -self.offset_ms;
+        } else {
+            self.speakers[index].id = id;
+            self.offset_ms = 0;
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        if self.enabled && self.speakers[0].id.is_empty() {
+            self.bind_source(self.source.clone());
+        }
+        for speaker in &mut self.speakers {
+            speaker.level = speaker.level.min(100);
+        }
+        self.crossover_hz = self.crossover_hz.clamp(50, 350);
+        self.offset_ms = self.offset_ms.clamp(-300, 300);
+    }
+
+    pub fn valid(&self) -> bool {
+        let [a, b] = &self.speakers;
+        !self.source.is_empty()
+            && !a.id.is_empty()
+            && !b.id.is_empty()
+            && !a.id.eq_ignore_ascii_case(&b.id)
+    }
+
+    pub fn same_devices(&self, other: &Self) -> bool {
+        self.source == other.source && (0..2).all(|i| self.speakers[i].id == other.speakers[i].id)
+    }
+
+    pub fn enable(&mut self, enabled: bool, default: String) {
+        if enabled && !self.managed {
+            self.bind_source(default);
+        }
+        self.enabled = enabled;
+    }
+
+    // Ignore stale status replies and never play probes on a different route.
+    fn key(&self) -> usize {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        (hash.finish() as usize).max(1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Route {
+    config: Config,
+    current: String,
+    master: f32,
+}
+
+enum Command {
+    Set(Option<Route>),
+    Probe(usize, calibration::Pass),
+    MixerStarted,
+    Stop(flume::Sender<()>),
+}
+
+static WORKER: OnceLock<flume::Sender<Command>> = OnceLock::new();
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+static FAILED: AtomicUsize = AtomicUsize::new(0);
+static WATCH_VM: AtomicBool = AtomicBool::new(false);
+static MIXER: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+// The settings process only requests a pass for the already active pair.
+// The tray owns levels, audio clients and cleanup even if settings closes.
+const IDLE: usize = 0;
+const QUEUED: usize = 1;
+const LISTENING: usize = 2;
+const FINISHED: usize = 3;
+const INTERRUPTED: usize = 4;
+const POLL: isize = 3;
+static PASS: AtomicUsize = AtomicUsize::new(IDLE);
+
+pub(crate) fn shutdown() {
+    if let Some(tx) = WORKER.get() {
+        let (done, wait) = flume::bounded(1);
+        if tx.send(Command::Stop(done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+pub(crate) fn sync() {
+    let app = crate::STATE.lock().unwrap();
+    let config = &app.volume.dual;
+    let source = &app.output_volume;
+    let route = app
+        .modules
+        .volume
+        .then(|| config.for_output(&source.device_id))
+        .flatten()
+        .map(|config| Route {
+            config,
+            current: source.device_id.clone(),
+            master: if source.muted {
+                0.
+            } else {
+                source.level.clamp(0., 1.)
+            },
+        });
+    drop(app);
+    if route.is_none() && WORKER.get().is_none() {
+        return;
+    }
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = flume::unbounded();
+        let monitor = tx.clone();
+        std::thread::spawn(move || {
+            while !monitor.is_disconnected() {
+                std::thread::sleep(Duration::from_secs(2));
+                if WATCH_VM.load(Ordering::Acquire) && bridge::mixer_running() {
+                    let _ = monitor.send(Command::MixerStarted);
+                }
+            }
+        });
+        std::thread::spawn(move || worker(rx));
+        tx
+    });
+    let _ = tx.send(Command::Set(route));
+}
+
+fn worker(rx: flume::Receiver<Command>) {
+    let Ok(_com) = crate::ComApartment::join_mta() else {
+        return;
+    };
+    let mut bridge: Option<bridge::Bridge> = None;
+    let mut current: Option<Route> = None;
+    let mut key = 0;
+    let mut graph: Option<wasapi::Graph> = None;
+    let mut testing: Option<Route> = None;
+    let mut resume = false;
+    loop {
+        let command = if graph.is_some() || std::mem::take(&mut resume) {
+            rx.try_recv().ok()
+        } else if current.is_some() {
+            rx.recv_timeout(Duration::from_secs(2)).ok()
+        } else {
+            rx.recv().ok()
+        };
+        for cmd in command.into_iter().chain(rx.try_iter()) {
+            match cmd {
+                Command::Stop(done) => {
+                    drop(graph);
+                    drop(bridge);
+                    let _ = done.send(());
+                    return;
+                }
+                Command::MixerStarted => {
+                    if WATCH_VM.swap(false, Ordering::AcqRel) {
+                        graph = None;
+                        bridge = None;
+                        if testing.take().is_some() {
+                            PASS.store(INTERRUPTED, Ordering::Release);
+                        }
+                        PLAYING.store(0, Ordering::Release);
+                        MIXER.store(true, Ordering::Release);
+                        FAILED.store(key, Ordering::Release);
+                    }
+                }
+                Command::Set(next) => {
+                    if current != next {
+                        if let Some(active) = testing.as_mut() {
+                            if let Some(r) = &next
+                                && r.config.key() == key
+                                && r.master > 0.
+                            {
+                                active.master = r.master;
+                            } else {
+                                graph = None;
+                                resume = true;
+                                testing = None;
+                                PASS.store(INTERRUPTED, Ordering::Release);
+                            }
+                        }
+                        if !matches!((&current, &next), (Some(a),Some(b)) if a.config.same_devices(&b.config)
+                            && (a.current == b.current || b.current == b.config.source))
+                        {
+                            graph = None;
+                            WATCH_VM.store(false, Ordering::Release);
+                            PLAYING.store(0, Ordering::Release);
+                        }
+                        if !next.as_ref().is_some_and(|r| {
+                            r.config.managed
+                                && bridge.as_ref().is_some_and(|b| b.id == r.config.source)
+                        }) {
+                            bridge = None;
+                        }
+                        key = next.as_ref().map_or(0, |route| route.config.key());
+                        current = next;
+                    }
+                }
+                Command::Probe(requested, pass) => {
+                    let start = (|| -> anyhow::Result<Route> {
+                        let mut route =
+                            current.clone().ok_or_else(|| anyhow::anyhow!("No pair"))?;
+                        anyhow::ensure!(requested == key && route.master > 0. && testing.is_none());
+                        route.config = route.config.with_delay(pass.offset);
+                        graph
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("No stream"))?
+                            .probe(&route.config)?;
+                        Ok(route)
+                    })();
+                    match start {
+                        Ok(route) => {
+                            testing = Some(route);
+                            PASS.store(LISTENING, Ordering::Release);
+                        }
+                        Err(err) => {
+                            PASS.store(INTERRUPTED, Ordering::Release);
+                            eprintln!("Could not start speaker calibration: {err:#}");
+                        }
+                    }
+                }
+            }
+        }
+        let Some(live) = &current else { continue };
+        let route = testing.as_ref().unwrap_or(live);
+        let result = (|| -> anyhow::Result<()> {
+            if graph.is_none() {
+                MIXER.store(false, Ordering::Release);
+                let vm = bridge::check(&route.config)?;
+                if vm && bridge::mixer_running() {
+                    MIXER.store(true, Ordering::Release);
+                    anyhow::bail!("Close the Voicemeeter mixer to avoid duplicate output");
+                }
+                let mut opened = wasapi::Graph::open(route)?;
+                opened.prime(route)?;
+                bridge = bridge::Bridge::connect(route, bridge.take())?;
+                // Switch the default away from the physical device before
+                // raising it, and restore its volume before handing it back.
+                opened.bind_levels(&route.config)?;
+                WATCH_VM.store(vm, Ordering::Release);
+                graph = Some(opened);
+            }
+            graph.as_mut().unwrap().pump(route)
+        })();
+        if testing.is_some() && (result.is_err() || graph.as_ref().is_none_or(|g| !g.probing())) {
+            testing = None;
+            let ok = result.is_ok() && graph.as_ref().is_some_and(|g| g.probe_completed());
+            PASS.store(if ok { FINISHED } else { INTERRUPTED }, Ordering::Release);
+        }
+        if let Err(error) = result {
+            WATCH_VM.store(false, Ordering::Release);
+            graph = None;
+            bridge = None;
+            PLAYING.store(0, Ordering::Release);
+            BUSY.store(
+                crate::windows_error_code(&error)
+                    == Some(windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE),
+                Ordering::Relaxed,
+            );
+            if FAILED.swap(key, Ordering::Release) != key {
+                eprintln!("dual output: {error:#}");
+            }
+        } else {
+            FAILED.store(0, Ordering::Relaxed);
+            PLAYING.store(key, Ordering::Release);
+        }
+    }
+}
+
+// No microphone access or caller-supplied device ids via IPC.
+pub(crate) fn message(key: usize, probe: isize) -> isize {
+    if probe == POLL {
+        return PASS.load(Ordering::Acquire) as isize;
+    }
+    if key != 0 && PLAYING.load(Ordering::Acquire) == key {
+        if let Some(pass) = calibration::Pass::decode(probe) {
+            let Some(tx) = WORKER.get() else { return 0 };
+            if PASS
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    (!matches!(state, QUEUED | LISTENING)).then_some(QUEUED)
+                })
+                .is_err()
+            {
+                return 0;
+            }
+            if tx.send(Command::Probe(key, pass)).is_err() {
+                PASS.store(INTERRUPTED, Ordering::Release);
+                return 0;
+            }
+            return 5;
+        }
+        1
+    } else if FAILED.load(Ordering::Acquire) == key {
+        if MIXER.load(Ordering::Acquire) {
+            4
+        } else if BUSY.load(Ordering::Relaxed) {
+            3
+        } else {
+            2
+        }
+    } else {
+        0
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(crate) enum Status {
+    #[default]
+    Starting,
+    Playing,
+    Failed,
+    Busy,
+    MixerRunning,
+    NoTray,
+}
+
+pub(crate) fn status(config: &Config) -> Status {
+    match query(config.key(), 0) {
+        None => Status::NoTray,
+        Some(1) => Status::Playing,
+        Some(2) => Status::Failed,
+        Some(3) => Status::Busy,
+        Some(4) => Status::MixerRunning,
+        _ => Status::Starting,
+    }
+}
+
+fn query(key: usize, action: isize) -> Option<usize> {
+    let Some(hwnd) = crate::hidden_window() else {
+        return None;
+    };
+    let mut reply = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            crate::WM_DUAL_OUTPUT,
+            WPARAM(key),
+            LPARAM(action),
+            SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut reply),
+        )
+    };
+    (ok.0 != 0).then_some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voicemeeter_input_feeds_both_speakers_without_switching_at_zero() {
+        let mut pair = Config::default();
+        pair.enable(true, "usb".into());
+        pair.select_speaker(1, "realtek".into());
+        let devices = [
+            ("usb", "Speakers", "GS517 USB Speaker"),
+            ("realtek", "Big Sound", "Realtek(R) Audio"),
+            ("aux", "Voicemeeter AUX Input", "VB-Audio Voicemeeter VAIO"),
+            ("fake", "Voicemeeter Input", "USB Audio"),
+            ("vaio", "Voicemeeter Input", "VB-Audio Voicemeeter VAIO"),
+        ]
+        .map(|(id, name, system)| crate::AudioDevice {
+            id: id.into(),
+            name: name.into(),
+            system_name: system.into(),
+            is_default: id == "usb",
+            form_factor: crate::audio_devices::EndpointFormFactorKind::Speakers,
+        });
+        pair.prepare_pair(&devices[..4]);
+        assert!(pair.for_output("usb").is_none());
+        assert!(!is_speaker(&devices[2]));
+        pair.prepare_pair(&devices);
+        assert!(pair.managed);
+        for delay in [-300, 0, 22, -56, 300] {
+            let mut next = pair.with_delay(delay);
+            next.normalize();
+            assert_eq!(next.source, "vaio");
+            assert_eq!(next.offset_ms, delay);
+            assert_eq!(next.speakers, pair.speakers);
+            assert_eq!(next.for_output("vaio").unwrap(), next);
+            assert!(next.for_output("aux").is_none());
+        }
+    }
+
+    #[test]
+    fn a_pair_follows_either_speaker_and_never_broadcasts_headphones() {
+        let mut c = Config::default();
+        c.enable(true, "usb".into());
+        c.select_speaker(1, "realtek".into());
+        let devices = [
+            ("usb", "GS517 USB Speaker"),
+            ("realtek", "Realtek(R) Audio"),
+            ("other", "Third party software audio"),
+            ("pair", "Silence Dual Output"),
+        ]
+        .map(|(id, system)| crate::AudioDevice {
+            id: id.into(),
+            name: "Speakers".into(),
+            system_name: system.into(),
+            is_default: id == "usb",
+            form_factor: crate::audio_devices::EndpointFormFactorKind::Speakers,
+        });
+        c.prepare_pair(&devices[..3]);
+        assert!(!c.managed);
+        assert!(c.for_output("realtek").is_none());
+        assert!(c.for_output("other").is_none());
+        c.prepare_pair(&devices);
+        assert!(c.managed);
+        assert_eq!(c.source, "pair");
+        c.offset_ms = -80;
+        for id in ["realtek", "usb", "pair"] {
+            let live = c.for_output(id).unwrap();
+            assert!(!live.contains(&live.source));
+            assert_eq!(live.offset_ms, -80);
+        }
+        assert!(c.for_output("headphones").is_none());
+        c.enable(false, "pair".into());
+        assert!(c.for_output("pair").is_none());
+        c.enable(true, "usb".into());
+        c.prepare_pair(&devices);
+        assert_eq!(c.offset_ms, -80);
+    }
+
+    #[test]
+    fn old_settings_do_not_enable_speakers_and_imports_are_bounded() {
+        let old = crate::parse_config_content("{}").unwrap();
+        assert!(!old.volume.dual.enabled);
+        let mut c: Config = serde_json::from_str(
+            r#"{"speakers":[{},{"level":200}],"offset_ms":-2000,"crossover_hz":1}"#,
+        )
+        .unwrap();
+        c.normalize();
+        assert_eq!(c.offset_ms, -300);
+        assert_eq!(c.crossover_hz, 50);
+        assert_eq!(c.speakers[1].level, 100);
+        c.speakers[0].id = "a".into();
+        c.offset_ms = -1200;
+        c.normalize();
+        assert_eq!(c.offset_ms, -300);
+    }
+
+    #[test]
+    fn legacy_windows_output_and_reversed_mirror_keep_their_device_settings() {
+        let mut c = Config {
+            enabled: true,
+            source: "gs517".into(),
+            ..Default::default()
+        };
+        c.speakers[1].id = "realtek".into();
+        c.speakers[1].level = 55;
+        c.offset_ms = 12;
+        c.normalize();
+        assert!(c.valid());
+        assert_eq!(c.speakers[0].id, "gs517");
+        assert!(c.for_output("gs517").is_none());
+        c.select_speaker(1, "gs517".into());
+        c.normalize();
+        assert!(c.valid());
+        assert_eq!(c.speakers[0].id, "realtek");
+        assert_eq!(c.speakers[0].level, 55);
+        assert_eq!(c.offset_ms, -12);
+        assert!(c.for_output("realtek").is_none());
+    }
+
+    #[test]
+    fn same_device_cannot_loop_back_and_new_source_clears_old_delay() {
+        let mut c = Config::default();
+        c.enable(true, "bus".into());
+        assert!(!c.valid());
+        c.speakers[1].id = "BUS".into();
+        assert!(!c.valid());
+        c.speakers[1].id = "b".into();
+        assert!(c.valid() && c.contains(&c.source));
+        c.speakers[0].id = "B".into();
+        assert!(!c.valid());
+        c.speakers[0].id = "a".into();
+        assert!(c.valid() && !c.contains(&c.source));
+        c.offset_ms = -12;
+        let mut edited = c.clone();
+        edited.speakers[1].level = 50;
+        assert!(c.same_devices(&edited));
+        c.enable(false, "headphones".into());
+        assert_eq!(c.source, "bus");
+        c.enable(true, "a".into());
+        assert!(c.valid() && c.contains(&c.source));
+        assert!(!c.same_devices(&edited));
+        assert_eq!(c.offset_ms, 0);
+    }
+}

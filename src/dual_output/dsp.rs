@@ -1,0 +1,436 @@
+use super::{Band, Speaker};
+
+pub(super) type Frame = [f32; 2];
+pub(super) const RATE: usize = 48_000;
+pub(super) const MS: usize = RATE / 1000;
+// 30 ms render queue plus room for a VAIO burst and scheduling jitter.
+pub(super) const OUTPUT_LATENCY: usize = 65 * MS;
+// Keep enough samples for the maximum per-output delay and drift correction.
+const SIZE: usize = 65536;
+
+pub(super) fn delay_frames(offset: i16, output: usize) -> usize {
+    let signed = if output == 0 { -offset } else { offset };
+    signed.max(0) as usize * MS
+}
+
+pub(super) struct History {
+    samples: Vec<Frame>,
+    pub end: usize,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self {
+            samples: vec![[0.; 2]; SIZE],
+            end: SIZE,
+        }
+    }
+
+    pub fn push(&mut self, sample: Frame) {
+        self.samples[self.end % SIZE] = sample;
+        self.end += 1;
+    }
+
+    pub(super) fn read(&self, at: f64) -> Frame {
+        let i = at as usize;
+        if i + 1 >= self.end || i < self.end - SIZE {
+            return [0.; 2];
+        }
+        let a = self.samples[i % SIZE];
+        let b = self.samples[(i + 1) % SIZE];
+        let t = at.fract() as f32;
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+}
+
+/// Correct slow clock drift with a fractional read head. Filter out the
+/// packet-size jumps in WASAPI padding instead of chasing them with pitch.
+#[derive(Default)]
+pub(super) struct Clock {
+    pub position: f64,
+    error: f64,
+    step: f64,
+}
+
+impl Clock {
+    pub fn align(&mut self, end: usize, pending: usize, frames: usize, latency: usize) {
+        let target = (end + pending - latency) as f64;
+        let delta = target - self.position;
+        // VAIO can deliver 20 ms bursts while USB consumes 10 ms packets.
+        // A change in observed queue depth is not a seek. Only re-prime
+        // after startup, an actual starvation or a prolonged stall.
+        let last_read = self.position + frames as f64 * 1.002 + 1.;
+        if self.step == 0. || last_read >= end as f64 || delta > (100 * MS) as f64 {
+            self.position = target;
+            self.error = 0.;
+        } else {
+            self.error += 0.015 * (delta - self.error);
+        }
+        self.step = 1. + (self.error / RATE as f64).clamp(-0.002, 0.002);
+    }
+
+    pub fn advance(&mut self) -> f64 {
+        let pos = self.position;
+        self.position += self.step;
+        pos
+    }
+}
+
+// Stereo peak control after crossover and Windows master gain. Hold each
+// peak's required reduction for the full lookahead. The moving average
+// can then ramp down before the peak without ever exceeding its limit.
+const LOOKAHEAD: usize = 2 * MS;
+const CEILING: f32 = 0.94;
+
+pub(super) struct Limiter {
+    frames: [Frame; LOOKAHEAD],
+    gains: [f32; LOOKAHEAD],
+    cursor: usize,
+    sum: f64,
+    gain: f32,
+    current_min: f32,
+    previous_min: f32,
+    active: bool,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self {
+            frames: [[0.; 2]; LOOKAHEAD],
+            gains: [1.; LOOKAHEAD],
+            cursor: 0,
+            sum: LOOKAHEAD as f64,
+            gain: 1.,
+            current_min: 1.,
+            previous_min: 1.,
+            active: false,
+        }
+    }
+}
+
+impl Limiter {
+    pub fn process(&mut self, frame: Frame, muted: bool) -> Frame {
+        if muted {
+            if self.active {
+                *self = Self::default();
+            }
+            return [0.; 2];
+        }
+        self.active = true;
+        let frame = frame.map(|x| if x.is_finite() { x } else { 0. });
+        let peak = frame[0].abs().max(frame[1].abs());
+        let target = if peak > CEILING { CEILING / peak } else { 1. };
+        // Keep two adjacent block minima so a second, slightly lower
+        // peak is still protected when the first peak leaves the window.
+        if self.cursor == 0 {
+            self.previous_min = self.current_min;
+            self.current_min = 1.;
+        }
+        self.current_min = self.current_min.min(target);
+        let required = self.previous_min.min(self.current_min);
+        self.gain = required.min(self.gain + (1. - self.gain) / (80 * MS) as f32);
+        let i = self.cursor;
+        let delayed = std::mem::replace(&mut self.frames[i], frame);
+        self.sum += f64::from(self.gain) - f64::from(self.gains[i]);
+        self.gains[i] = self.gain;
+        self.cursor = (i + 1) % LOOKAHEAD;
+        let gain = (self.sum / LOOKAHEAD as f64) as f32;
+        delayed.map(|x| x * gain)
+    }
+}
+
+// Fourth-order Linkwitz-Riley: two identical Butterworth sections. Low and
+// high outputs are in phase and each is -6 dB at the crossover.
+#[derive(Default, Clone, Copy)]
+struct Section {
+    z1: Frame,
+    z2: Frame,
+}
+
+#[derive(Default)]
+pub(super) struct Mix {
+    sections: [Section; 2],
+    filter: Option<(Band, u16)>,
+    coefficients: [f32; 5],
+    gain: f32,
+    delay: usize,
+    previous: usize,
+    fade: usize,
+}
+
+impl Mix {
+    pub fn configure(&mut self, speaker: &Speaker, hz: u16, delay: usize) {
+        if self.delay != delay {
+            self.previous = self.delay;
+            self.delay = delay;
+            self.fade = 5 * MS;
+        }
+        if self.filter == Some((speaker.band, hz)) {
+            return;
+        }
+        self.filter = Some((speaker.band, hz));
+        self.sections = Default::default();
+        let k = (std::f32::consts::PI * hz as f32 / RATE as f32).tan();
+        let q = std::f32::consts::SQRT_2 * k;
+        let n = 1. / (1. + q + k * k);
+        let low = speaker.band == Band::Bass;
+        let b = if low { k * k * n } else { n };
+        self.coefficients = [
+            b,
+            if low { 2. * b } else { -2. * b },
+            b,
+            2. * (k * k - 1.) * n,
+            (1. - q + k * k) * n,
+        ];
+    }
+
+    pub fn sample(
+        &mut self,
+        history: &History,
+        at: f64,
+        speaker: &Speaker,
+        master: f32,
+        probe: Option<f32>,
+    ) -> Frame {
+        let mut frame = history.read(at - self.delay as f64);
+        if self.fade != 0 {
+            let old = history.read(at - self.previous as f64);
+            let t = self.fade as f32 / (5 * MS) as f32;
+            for c in 0..2 {
+                frame[c] += (old[c] - frame[c]) * t;
+            }
+            self.fade -= 1;
+        }
+        if speaker.mono {
+            frame = [(frame[0] + frame[1]) * 0.5; 2];
+        }
+        if speaker.band != Band::Full {
+            let [b0, b1, b2, a1, a2] = self.coefficients;
+            for stage in &mut self.sections {
+                for (c, x) in frame.iter_mut().enumerate() {
+                    let y = b0 * *x + stage.z1[c];
+                    stage.z1[c] = b1 * *x - a1 * y + stage.z2[c];
+                    stage.z2[c] = b2 * *x - a2 * y;
+                    *x = y;
+                }
+            }
+        }
+        // Probes deliberately bypass the old delay and band split. Both
+        // speakers must reproduce the same broadband reference.
+        if let Some(tone) = probe {
+            self.gain = 0.;
+            return [if master > 0. {
+                tone.clamp(-0.08, 0.08)
+            } else {
+                0.
+            }; 2];
+        }
+        // The speaker level is applied once, at the physical Windows
+        // endpoint. Only the virtual device's master belongs in the mix.
+        let target = master;
+        self.gain = if target == 0. {
+            0.
+        } else {
+            self.gain + (target - self.gain) * 0.01
+        };
+        frame.map(|x| x * self.gain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_controls_crossover_overshoot_without_cutting_the_waveform() {
+        let mut mix = Mix::default();
+        let mut history = History::new();
+        let mut limiter = Limiter::default();
+        let s = Speaker {
+            band: Band::High,
+            ..Default::default()
+        };
+        mix.configure(&s, 120, 0);
+        let mut peak = 0f32;
+        let mut previous = 1.;
+        let mut raw = Vec::new();
+        for i in 0..RATE {
+            let sample =
+                0.96 * (2.7 * (i as f32 * std::f32::consts::TAU * 300. / RATE as f32).sin()).tanh();
+            history.push([sample, sample * 0.5]);
+            let input = mix.sample(&history, (history.end - 2) as f64, &s, 1., None);
+            raw.push(input[0]);
+            peak = peak.max(input[0].abs());
+            let [l, r] = limiter.process(input, false);
+            assert!(l.abs() <= CEILING + 0.00001);
+            assert!((r - l * 0.5).abs() < 0.00001);
+            if i >= LOOKAHEAD && raw[i - LOOKAHEAD].abs() > 0.001 {
+                let gain = l / raw[i - LOOKAHEAD];
+                assert!((gain - previous).abs() < 0.012);
+                previous = gain;
+            }
+        }
+        assert!(peak > 1.3);
+    }
+
+    #[test]
+    fn limiter_preserves_quiet_audio_and_flushes_on_mute() {
+        let mut limiter = Limiter::default();
+        for i in 0..500 {
+            let frame = limiter.process([0.4, -0.1], false);
+            assert_eq!(frame, if i < LOOKAHEAD { [0.; 2] } else { [0.4, -0.1] });
+        }
+        assert_eq!(limiter.process([1.; 2], true), [0.; 2]);
+        for _ in 0..LOOKAHEAD {
+            assert_eq!(limiter.process([0.; 2], false), [0.; 2]);
+        }
+    }
+
+    #[test]
+    fn endpoint_volume_is_not_multiplied_into_master_and_mute_is_immediate() {
+        let mut h = History::new();
+        let mut mix = Mix::default();
+        for _ in 0..2000 {
+            h.push([1., 0.]);
+        }
+        let at = (h.end - 2) as f64;
+        for level in [100, 50, 10, 0] {
+            let mut s = Speaker {
+                level,
+                ..Default::default()
+            };
+            for _ in 0..2000 {
+                mix.sample(&h, at, &s, 0.5, None);
+            }
+            let [l, r] = mix.sample(&h, at, &s, 0.5, None);
+            assert!((l - 0.5).abs() < 1e-5);
+            assert_eq!(r, 0.);
+            s.mono = true;
+            let mono = mix.sample(&h, at, &s, 0.5, None);
+            assert_eq!(mono[0], mono[1]);
+            assert_eq!(mix.sample(&h, at, &s, 0., None), [0.; 2]);
+        }
+    }
+
+    #[test]
+    fn impulse_is_delayed_across_ring_wrap_and_probe_bypasses_delay() {
+        let mut h = History::new();
+        let mut mix = Mix::default();
+        let speaker = Speaker::default();
+        let delay = 300 * MS;
+        mix.configure(&speaker, 120, delay);
+        for i in 0..SIZE + delay {
+            h.push([if i == SIZE - 10 { 1. } else { 0. }, 0.]);
+            let at = (h.end - 2) as f64;
+            let output = mix.sample(&h, at, &speaker, 1., None);
+            if i == SIZE - 9 + delay {
+                assert!(output[0] > 0.99);
+            } else {
+                assert_eq!(output, [0.; 2]);
+            }
+        }
+        let probe = mix.sample(&h, (h.end - 2) as f64, &speaker, 1., Some(0.1));
+        assert_eq!(probe, [0.08; 2]);
+    }
+
+    #[test]
+    fn calibration_ignores_the_old_speaker_trim_but_respects_mute() {
+        let mut mix = Mix::default();
+        let h = History::new();
+        let speaker = Speaker {
+            level: 0,
+            band: Band::Bass,
+            ..Default::default()
+        };
+        mix.configure(&speaker, 120, 80 * MS);
+        assert_eq!(
+            mix.sample(&h, h.end as f64, &speaker, 0.01, Some(0.07)),
+            [0.07; 2]
+        );
+        assert_eq!(
+            mix.sample(&h, h.end as f64, &speaker, 0., Some(0.07)),
+            [0.; 2]
+        );
+    }
+
+    #[test]
+    fn filters_split_and_recombine_at_crossover() {
+        for hz in [30., 120., 900.] {
+            let mut h = History::new();
+            let mut mixes = [Mix::default(), Mix::default()];
+            let mut power = [0.; 3];
+            for i in 0..RATE {
+                h.push([(i as f32 * std::f32::consts::TAU * hz / RATE as f32).sin() * 0.5; 2]);
+                let mut sum = 0.;
+                for (j, band) in [Band::Bass, Band::High].into_iter().enumerate() {
+                    let s = Speaker {
+                        band,
+                        ..Default::default()
+                    };
+                    mixes[j].configure(&s, 120, 0);
+                    let x = mixes[j].sample(&h, (h.end - 2) as f64, &s, 1., None)[0];
+                    if i >= RATE / 2 {
+                        power[j] += x * x;
+                    }
+                    sum += x;
+                }
+                if i >= RATE / 2 {
+                    power[2] += sum * sum;
+                }
+            }
+            let [bass, high, total] = power.map(|p| (p * 16. / RATE as f32).sqrt());
+            assert!((total - 1.).abs() < 0.01);
+            if hz == 120. {
+                assert!((bass - high).abs() < 0.01);
+            }
+            if hz < 120. {
+                assert!(high < 0.01);
+            }
+            if hz > 120. {
+                assert!(bass < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn vaio_bursts_never_skip_or_repeat_a_usb_packet() {
+        let mut clock = Clock::default();
+        let mut previous = 0.;
+        let mut captured = SIZE;
+        // A 20 ms change in apparent latency followed by a return to
+        // normal used to trigger two 960-frame jumps.
+        for i in 0..6000 {
+            captured += match i % 8 {
+                2 | 3 => 0,
+                4 => 1440,
+                _ => 480,
+            };
+            clock.align(captured, 960, 480, OUTPUT_LATENCY);
+            for _ in 0..480 {
+                let position = clock.advance();
+                if previous != 0. {
+                    assert!((0.9979..=1.0021).contains(&(position - previous)));
+                }
+                assert!(position + 1. < captured as f64);
+                previous = position;
+            }
+        }
+    }
+
+    #[test]
+    fn corrects_drift_without_whole_packet_slips() {
+        for ppm in [-250., 250.] {
+            let mut clock = Clock::default();
+            for i in 0..12000 {
+                let end = SIZE + (i as f64 * 480. * (1. + ppm * 1e-6)) as usize;
+                clock.align(end, 480, 480, 40 * MS);
+                if i > 1000 {
+                    assert!((clock.position + (30 * MS) as f64 - end as f64).abs() < 20.);
+                }
+                for _ in 0..480 {
+                    clock.advance();
+                }
+            }
+        }
+    }
+}

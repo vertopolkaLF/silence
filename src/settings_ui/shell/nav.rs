@@ -139,6 +139,7 @@ impl SettingsTab {
                 s!("volume-wheel", "Scroll wheel"),
                 s!("volume-clicks", "Tray icon clicks"),
                 s!("volume-popup", "Slider popup"),
+                s!("volume-dual", "Dual output"),
             ],
         }
     }
