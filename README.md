@@ -60,7 +60,9 @@ If the input is disabled, click **Enable input**. If Voicemeeter is missing, cho
 
 [Voicemeeter](https://voicemeeter.com/) is donationware by VB-Audio. You can [support the project or purchase a license](https://vb-audio.com/Services/licensing.htm). Professional use is subject to VB-Audio's licensing terms.
 
-When **Dual output** and **Hide individual speakers** are on, the tray, mixer and output cycling show the pair as **Voicemeeter Input**. The speakers stay hidden when you switch to headphones. Select **Voicemeeter Input** to return to both speakers. If either speaker is a favorite, cycling includes the pair. The individual speakers remain available in **Devices** and **Dual output**.
+With **Dual output** on, select the pair by its speaker names in the tray or mixer, for example **Speakers + Big Sound**. Windows still calls the virtual device **Voicemeeter Input**.
+
+**Hide individual speakers** keeps the two separate outputs out of the tray, mixer and output cycling even when you switch to headphones. If either speaker is a favorite, cycling includes the pair. The individual speakers remain available in **Devices** and **Dual output**.
 
 To turn the pair on or off, right-click the volume tray icon and choose **Dual output**. If the volume icon is hidden, use the microphone icon instead.
 

@@ -788,6 +788,11 @@ unsafe extern "system" fn main_wnd_proc(
             ensure_audio_notification_registration();
             refresh_mute_state();
             audio_endpoints_changed_in_background();
+            refresh_output_names();
+            LRESULT(0)
+        }
+        WM_OUTPUT_NAMES_CHANGED => {
+            refresh_output_names();
             LRESULT(0)
         }
         WM_OUTPUT_VOLUME_CHANGED => {

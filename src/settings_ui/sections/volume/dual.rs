@@ -627,6 +627,7 @@ pub(crate) fn render(
         .map(|(_, s)| *s)
         .unwrap_or_default();
     let needs_driver = bus.is_none() || app.sections.volume.dual.setup.busy.is_some();
+    let resume_note;
     let note = if needs_driver || !app.snapshot.config.modules.volume {
         ""
     } else if !config.valid() {
@@ -642,8 +643,12 @@ pub(crate) fn render(
     {
         "A speaker is disconnected. Playback will resume when it returns."
     } else if !connected {
-        if config.managed && bus.is_some_and(|d| d.id == config.source) {
-            "Select Voicemeeter Input in the tray to resume playback on both speakers."
+        if let Some(label) = config.pair_label(
+            &app.snapshot.output_devices,
+            &app.snapshot.config.advanced.audio_device_name_display,
+        ) {
+            resume_note = format!("Select {label} in the tray to resume playback.");
+            &resume_note
         } else {
             "Select either speaker in the tray to resume playback."
         }

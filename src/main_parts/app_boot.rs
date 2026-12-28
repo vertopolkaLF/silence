@@ -249,7 +249,7 @@ unsafe extern "system" fn settings_window_proc(
             settings_ui::live::push(settings_ui::live::LiveEvent::MuteChanged);
             return LRESULT(0);
         }
-        WM_AUDIO_ENDPOINT_CHANGED => {
+        WM_AUDIO_ENDPOINT_CHANGED | WM_OUTPUT_NAMES_CHANGED => {
             settings_ui::live::push(settings_ui::live::LiveEvent::EndpointsChanged);
             return LRESULT(0);
         }

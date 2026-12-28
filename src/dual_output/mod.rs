@@ -128,6 +128,26 @@ impl Config {
         !id.is_empty() && self.speakers.iter().any(|s| s.id.eq_ignore_ascii_case(id))
     }
 
+    /// Name the pair in speaker order, including while headphones are selected.
+    /// Keep the real endpoint names intact for driver detection and setup.
+    pub(crate) fn pair_label(&self, devices: &[crate::AudioDevice], mode: &str) -> Option<String> {
+        let find = |id: &str| devices.iter().find(|d| d.id.eq_ignore_ascii_case(id));
+        if !self.enabled || !self.managed || !self.valid() || !is_bridge(find(&self.source)?) {
+            return None;
+        }
+        let [a, b] = &self.speakers;
+        let speakers = [find(&a.id)?, find(&b.id)?];
+        if !speakers.iter().all(|d| is_speaker(d)) {
+            return None;
+        }
+        let mut labels = speakers.map(|d| d.display_name(mode));
+        if labels[0].eq_ignore_ascii_case(&labels[1]) || labels.iter().any(|s| s.trim().is_empty())
+        {
+            labels = speakers.map(|d| d.display_name(crate::AUDIO_DEVICE_NAME_BOTH));
+        }
+        Some(format!("{} + {}", labels[0], labels[1]))
+    }
+
     pub fn for_output(&self, id: &str) -> Option<Self> {
         (self.enabled
             && self.managed
@@ -545,6 +565,31 @@ mod tests {
             assert_eq!(next.for_output("vaio").unwrap(), next);
             assert!(next.for_output("aux").is_none());
         }
+        let pretty = crate::AUDIO_DEVICE_NAME_PRETTY;
+        assert_eq!(
+            pair.pair_label(&devices, pretty).as_deref(),
+            Some("Speakers + Big Sound")
+        );
+        assert_eq!(
+            pair.pair_label(&devices, crate::AUDIO_DEVICE_NAME_SYSTEM)
+                .as_deref(),
+            Some("GS517 USB Speaker + Realtek(R) Audio")
+        );
+        assert!(pair.pair_label(&devices[..4], pretty).is_none());
+        pair.select_speaker(0, "realtek".into());
+        assert_eq!(
+            pair.pair_label(&devices, pretty).as_deref(),
+            Some("Big Sound + Speakers")
+        );
+        let mut renamed = devices.clone();
+        renamed[1].name = "Speakers".into();
+        assert_eq!(
+            pair.pair_label(&renamed, pretty).as_deref(),
+            Some("Speakers (Realtek(R) Audio) + Speakers (GS517 USB Speaker)")
+        );
+        pair.source = "fake".into();
+        assert!(pair.pair_label(&devices, pretty).is_none());
+        assert!(is_bridge(&devices[4]));
     }
 
     #[test]
@@ -651,6 +696,16 @@ mod tests {
         let pair = crate::load_config()?.volume.dual;
         let all = crate::render_devices()?;
         assert!(pair.enabled && pair.managed && pair.valid());
+        let mode = crate::AUDIO_DEVICE_NAME_PRETTY;
+        let alias = pair
+            .pair_label(&all, mode)
+            .expect("both speakers and bus connected");
+        let bus = all.iter().find(|d| d.id == pair.source).unwrap();
+        let output = crate::OutputVolumeState {
+            device_id: pair.source.clone(),
+            device_name: bus.name.clone(),
+            ..Default::default()
+        };
         // Exercise both states even if the listener is using headphones.
         // Only the copy gets a new default, never the Windows endpoints.
         for (enabled, playing, hide) in [
@@ -665,6 +720,8 @@ mod tests {
                 state.volume.dual = pair.clone();
                 state.volume.dual.enabled = enabled;
                 state.volume.hide_dual_speakers = hide;
+                state.advanced.audio_device_name_display = mode.into();
+                crate::OUTPUT_NAME_CACHE.lock().unwrap().take();
             }
             PLAYING.store(if playing { pair.key() } else { 0 }, Ordering::Release);
             let expected = all.len() - if enabled && hide { 2 } else { 0 };
@@ -678,6 +735,13 @@ mod tests {
             assert_eq!(paired.len(), expected);
             let tray = crate::switchable_outputs();
             assert_eq!(tray.len(), expected);
+            let label = if enabled { &alias } else { &bus.name };
+            assert_eq!(
+                &tray.iter().find(|d| d.id == pair.source).unwrap().name,
+                label
+            );
+            assert_eq!(&crate::popup_state(&output).device_name, label);
+            assert_eq!(&crate::output_display_name(&output), label);
             if enabled && hide {
                 assert!(!tray.iter().any(|d| pair.contains(&d.id)));
                 assert!(tray.iter().any(|d| d.id == pair.source));
@@ -686,7 +750,17 @@ mod tests {
                     tray.iter().map(|d| &d.name).collect::<Vec<_>>()
                 );
             }
-            assert_eq!(crate::popup_output_devices().len(), expected);
+            let popup = crate::popup_output_devices();
+            assert_eq!(popup.len(), expected);
+            assert_eq!(
+                &popup.iter().find(|d| d.id == pair.source).unwrap().name,
+                label
+            );
+            assert!(
+                crate::render_devices()?
+                    .iter()
+                    .any(|d| d.id == pair.source && is_bridge(d))
+            );
             let mut cycle = crate::list_render_devices()?;
             crate::filter_cycle_choices(&mut cycle, &crate::STATE.lock().unwrap());
             assert_eq!(cycle.len(), expected);

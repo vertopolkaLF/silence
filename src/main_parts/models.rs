@@ -1363,8 +1363,13 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for AudioDeviceNot
     fn OnPropertyValueChanged(
         &self,
         _pwstrdeviceid: &PCWSTR,
-        _key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+        key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
     ) -> windows::core::Result<()> {
+        if *key == PKEY_Device_DeviceDesc || *key == PKEY_Device_FriendlyName
+            || *key == PKEY_DEVICE_INTERFACE_FRIENDLY_NAME
+        {
+            post_audio_window_message(self.hwnd, WM_OUTPUT_NAMES_CHANGED);
+        }
         Ok(())
     }
 }
