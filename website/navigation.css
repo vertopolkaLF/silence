@@ -1,3 +1,20 @@
+.nav-actions .donate-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #fca5c8;
+}
+
+.donate-link svg {
+    width: 1.15em;
+    height: 1.15em;
+    transition: transform .18s ease;
+}
+
+.donate-link:is(:hover, :focus-visible) svg {
+    transform: scale(1.12);
+}
+
 @media (max-width: 800px) {
     .container > nav > .nav-actions {
         display: none;

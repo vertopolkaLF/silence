@@ -1,0 +1,5 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
+  <defs><pattern id="p" width="80" height="80" patternUnits="userSpaceOnUse"><path fill="#fc7191" d="M0 0H80V80H0Z"/><path fill="#ffdb87" d="M0 0A40 40 0 1 0 80 0ZM0 80A40 40 0 0 1 80 80Z"/><circle cx="40" cy="40" r="20" fill="#7b183f"/></pattern></defs>
+  <path fill="url(#p)" d="M0 0H160V160H0Z"/>
+  <path fill="#ff5529" stroke="#fff1bb" stroke-width="3" d="M80 14Q85 75 146 80Q85 85 80 146Q75 85 14 80Q75 75 80 14Z"/>
+</svg>

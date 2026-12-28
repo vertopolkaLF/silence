@@ -1,0 +1,10 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
+  <defs><linearGradient id="ice" x2="1" y2="1"><stop stop-color="#ceffff"/><stop offset=".58" stop-color="#47dee1"/><stop offset="1" stop-color="#3766ff"/></linearGradient>
+  <pattern id="lines" width="6" height="6" patternUnits="userSpaceOnUse"><path stroke="#0c124e" stroke-width="2" d="M0 3h6"/></pattern></defs>
+  <path fill="#10143e" d="M0 0H160V160H0Z"/>
+  <circle fill="url(#ice)" cx="63" cy="75" r="76"/>
+  <circle fill="#10143e" cx="92" cy="53" r="45"/>
+  <path fill="url(#lines)" d="M0 80H160V160H0Z"/>
+  <ellipse fill="none" stroke="#cfedff" stroke-width="2" cx="82" cy="81" rx="110" ry="19" transform="rotate(-38 82 81)"/>
+  <circle fill="#fffacf" cx="133" cy="20" r="9"/>
+</svg>

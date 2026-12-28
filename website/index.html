@@ -134,7 +134,7 @@
             background: var(--bg);
             color: var(--text);
             line-height: 1.5;
-            overflow-x: hidden;
+            overflow-x: clip;
             background-image: radial-gradient(rgba(255, 255, 255, 0.1) 1px, transparent 1px);
             background-size: 24px 24px;
         }
@@ -800,39 +800,7 @@
             }
         }
 
-        /* Overlay and sounds stage */
-        .overlay-stage {
-            display: flex;
-            flex-direction: column;
-            gap: 14px;
-            padding: 16px;
-        }
-
-        .ov-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
-            gap: 4px;
-            padding: 12px;
-            border-radius: 16px;
-            background: linear-gradient(160deg, #2a1d24, #150f12);
-        }
-
-        .ov-cell {
-            min-height: 132px;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            gap: 14px;
-            padding: 18px 0 14px;
-        }
-
-        .ov-name {
-            color: rgba(250, 250, 249, 0.5);
-            font-size: 0.78rem;
-            font-weight: 700;
-        }
-
+        /* Microphone indicator in the hero */
         .ov {
             --sig: var(--sig-m);
             --box: var(--box-m, transparent);
@@ -884,20 +852,6 @@
         /* Inline the hero masks so the mic also renders when opened via file://. */
         .pair-fluent { --mi: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxZW0iIGhlaWdodD0iMWVtIiB2aWV3Qm94PSIwIDAgMjQgMjQiPjxwYXRoIGZpbGw9ImN1cnJlbnRDb2xvciIgZD0iTTMuMjggMi4yMmEuNzUuNzUgMCAxIDAtMS4wNiAxLjA2TDggOS4wNlYxMmE0IDQgMCAwIDAgNi4yNDggMy4zMDlsMS4xNDYgMS4xNDZBNS4yMyA1LjIzIDAgMCAxIDEyLjI1IDE3LjVoLS41bC0uMjE2LS4wMDRBNS4yNSA1LjI1IDAgMCAxIDYuNSAxMi4yNXYtLjVsLS4wMDctLjEwMkEuNzUuNzUgMCAwIDAgNSAxMS43NXYuNWwuMDA0LjIzNmE2Ljc1IDYuNzUgMCAwIDAgNi4yNDYgNi40OTZ2Mi4yNjhsLjAwNy4xMDJhLjc1Ljc1IDAgMCAwIDEuNDkzLS4xMDJsLjAwMS0yLjI2OGE2LjcgNi43IDAgMCAwIDMuNzEyLTEuNDU4bDQuMjU2IDQuMjU2YS43NS43NSAwIDAgMCAxLjA2MS0xLjA2em05Ljg3NiAxMS45OTdBMi41IDIuNSAwIDAgMSA5LjUgMTJ2LTEuNDR6TTE0LjUgNnY1LjMxOGwxLjQzIDEuNDNRMTYgMTIuMzg0IDE2IDEyVjZhNCA0IDAgMCAwLTcuODYyLTEuMDQ0TDkuNSA2LjMxOFY2YTIuNSAyLjUgMCAwIDEgNSAwbTIuNjk2IDguMDE0bDEuMTQ2IDEuMTQ2QTYuNyA2LjcgMCAwIDAgMTkgMTIuMjV2LS41bC0uMDA3LS4xMDJhLjc1Ljc1IDAgMCAwLTEuNDkzLjEwMnYuNWwtLjAwNC4yMTZhNS4yIDUuMiAwIDAgMS0uMyAxLjU0OCIvPjwvc3ZnPg=="); }
         .pair-fluent.is-live { --mi: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxZW0iIGhlaWdodD0iMWVtIiB2aWV3Qm94PSIwIDAgMjQgMjQiPjxwYXRoIGZpbGw9ImN1cnJlbnRDb2xvciIgZD0iTTE4LjI1IDExYS43NS43NSAwIDAgMSAuNzQzLjY0OGwuMDA3LjEwMnYuNWE2Ljc1IDYuNzUgMCAwIDEtNi4yNDkgNi43MzJsLS4wMDEgMi4yNjhhLjc1Ljc1IDAgMCAxLTEuNDkzLjEwMmwtLjAwNy0uMTAydi0yLjI2OGE2Ljc1IDYuNzUgMCAwIDEtNi4yNDYtNi40OTZMNSAxMi4yNXYtLjVhLjc1Ljc1IDAgMCAxIDEuNDkzLS4xMDJsLjAwNy4xMDJ2LjVhNS4yNSA1LjI1IDAgMCAwIDUuMDM0IDUuMjQ2bC4yMTYuMDA0aC41YTUuMjUgNS4yNSAwIDAgMCA1LjI0Ni01LjAzNGwuMDA0LS4yMTZ2LS41YS43NS43NSAwIDAgMSAuNzUtLjc1TTEyIDJhNCA0IDAgMCAxIDQgNHY2YTQgNCAwIDAgMS04IDBWNmE0IDQgMCAwIDEgNC00bTAgMS41QTIuNSAyLjUgMCAwIDAgOS41IDZ2NmEyLjUgMi41IDAgMCAwIDUgMFY2QTIuNSAyLjUgMCAwIDAgMTIgMy41Ii8+PC9zdmc+"); }
-        .pair-material { --mi: url(overlay-icons/material-mic-off-outline.svg); }
-        .pair-material.is-live { --mi: url(overlay-icons/material-mic-outline.svg); }
-        .pair-mingcute { --mi: url(overlay-icons/mingcute-mic-off-fill.svg); }
-        .pair-mingcute.is-live { --mi: url(overlay-icons/mingcute-mic-fill.svg); }
-        .pair-lucide { --mi: url(overlay-icons/lucide-mic-off.svg); }
-        .pair-lucide.is-live { --mi: url(overlay-icons/lucide-mic.svg); }
-        .pair-mdi { --mi: url(overlay-icons/mdi-microphone-off.svg); }
-        .pair-mdi.is-live { --mi: url(overlay-icons/mdi-microphone.svg); }
-        .pair-phosphor { --mi: url(overlay-icons/ph-microphone-slash.svg); }
-        .pair-phosphor.is-live { --mi: url(overlay-icons/ph-microphone.svg); }
-        .pair-tabler { --mi: url(overlay-icons/tabler-microphone-off.svg); }
-        .pair-tabler.is-live { --mi: url(overlay-icons/tabler-microphone.svg); }
-        .pair-solar { --mi: url(overlay-icons/solar-microphone-3-broken.svg); }
-        .pair-solar.is-live { --mi: url(overlay-icons/solar-microphone-3-linear.svg); }
 
         .th-custom {
             --bg-m: rgba(27, 28, 33, 0.94);
@@ -917,345 +871,7 @@
             box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sig) 22%, transparent);
         }
 
-        .th-windows {
-            --bg-m: rgba(32, 32, 32, 0.94);
-            --fg-m: #ffffff;
-            --sig-m: #ffffff;
-            --sig-l: #4cc2ff;
-            --r: 8px;
-            --pad-icon: 15px;
-            --pad: 18px;
-            --gap: 14px;
-            --is: 18px;
-            --w: 400;
-            --font: 'Segoe UI Variable Text', 'Segoe UI';
-            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.4);
-        }
-
-        .th-material {
-            --bg-m: #25201d;
-            --fg-m: #e8e3e0;
-            --sig-m: #f9dedc;
-            --sig-l: #fae2d1;
-            --box-m: #8c1d18;
-            --box-l: #6f4729;
-            --h: 56px;
-            --r: 28px;
-            --pad: 24px;
-            --gap: 12px;
-            --fs: 15px;
-            --w: 500;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-        }
-
-        .th-material .ov-box {
-            width: 40px;
-            height: 40px;
-            border-radius: 20px;
-        }
-
-        .th-cute {
-            --bg-m: #fff2f8;
-            --fg-m: #9c3b6c;
-            --sig-m: #ff4f93;
-            --sig-l: #1fb383;
-            --box-m: #ffd3e5;
-            --box-l: #c8f4e3;
-            --h: 50px;
-            --r: 25px;
-            --pad-icon: 7px;
-            --pad: 20px;
-            --is: 20px;
-            --font: 'Nunito';
-            --w: 700;
-            box-shadow: inset 0 0 0 2px #ffb3d3, 0 4px 0 #ffb3d3;
-        }
-
-        .th-cute .ov-box {
-            width: 36px;
-            height: 36px;
-            border-radius: 18px;
-        }
-
-        .th-sticker {
-            --bg-m: transparent;
-            --fg-m: var(--sig);
-            --sig-m: #f49ac2;
-            --sig-l: #73cbb1;
-            --h: 76px;
-            --pad: 0px;
-            --pad-icon: 0px;
-            --gap: 0px;
-            --is: 62px;
-            --font: 'Nunito';
-            --w: 900;
-            --fs: 20px;
-            filter: drop-shadow(3px 0 0 #fff) drop-shadow(-3px 0 0 #fff) drop-shadow(0 3px 0 #fff) drop-shadow(0 -3px 0 #fff) drop-shadow(0 6px 10px rgba(0, 0, 0, 0.35));
-        }
-
-        .th-sticker .ov-label {
-            margin: 40px 0 0 -16px;
-            transform: rotate(-10deg);
-        }
-
-        .th-neon {
-            --bg-m: rgba(11, 6, 20, 0.94);
-            --fg-m: var(--sig);
-            --sig-m: #ff2e88;
-            --sig-l: #19f0ff;
-            --h: 46px;
-            --r: 12px;
-            --pad-icon: 14px;
-            --pad: 18px;
-            --font: 'Orbitron';
-            --fs: 13px;
-            box-shadow: inset 0 0 0 1.5px var(--sig), 0 0 18px color-mix(in srgb, var(--sig) 70%, transparent);
-            text-shadow: 0 0 8px color-mix(in srgb, var(--sig) 60%, transparent);
-        }
-
-        .th-brutal {
-            --bg-m: #ff5a5f;
-            --bg-l: #c6ff3d;
-            --fg-m: #000000;
-            --sig-m: #ff5a5f;
-            --sig-l: #c6ff3d;
-            --box-m: #000000;
-            --h: 50px;
-            --r: 0px;
-            --pad: 16px;
-            --gap: 12px;
-            --font: 'Archivo Black';
-            --w: 400;
-            box-shadow: inset 0 0 0 3px #000000, 5px 5px 0 #000000;
-        }
-
-        .th-brutal .ov-box {
-            width: 34px;
-            height: 34px;
-        }
-
-        .th-terminal {
-            --bg-m: #0d1914;
-            --fg-m: var(--sig);
-            --sig-m: #ffbd69;
-            --sig-l: #7cf7b4;
-            --h: 42px;
-            --r: 3px;
-            --pad-icon: 12px;
-            --pad: 24px;
-            --gap: 12px;
-            --font: 'Orbitron';
-            --fs: 12px;
-            background-image: linear-gradient(color-mix(in srgb, var(--sig) 6%, transparent) 0 1px, transparent 1px);
-            background-size: 100% 4px;
-            background-position: 0 3px;
-            box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sig) 35%, transparent), 3px 3px 0 #06100b;
-            animation: terminal-scan 0.8s linear infinite;
-        }
-
-        .th-terminal.is-flip {
-            animation: terminal-scan 0.8s linear infinite, theme-bump 0.4s cubic-bezier(0.16, 1, 0.3, 1);
-        }
-
-        @keyframes terminal-scan {
-            to {
-                background-position: 0 -1px;
-            }
-        }
-
-        .th-blueprint {
-            --bg-m: #153c72;
-            --fg-m: #ebf5ff;
-            --sig-m: #ffcf9c;
-            --sig-l: #a7e5ff;
-            --h: 50px;
-            --r: 0px;
-            --pad-icon: 16px;
-            --pad: 20px;
-            --gap: 12px;
-            --font: 'Orbitron';
-            --fs: 12px;
-            background-image:
-                linear-gradient(rgba(167, 214, 255, 0.13) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(167, 214, 255, 0.13) 1px, transparent 1px);
-            background-size: 12px 12px;
-            box-shadow: inset 0 0 0 1px rgba(167, 214, 255, 0.65), 4px 4px 0 rgba(8, 34, 68, 0.9);
-        }
-
-        .th-cassette {
-            --bg-m: #e9dcc1;
-            --fg-m: #39352e;
-            --sig-m: #a6463d;
-            --sig-l: #2c726e;
-            --h: 58px;
-            --r: 9px;
-            --pad-icon: 16px;
-            --pad: 24px;
-            --gap: 12px;
-            background-image:
-                linear-gradient(var(--sig), var(--sig)),
-                linear-gradient(rgba(117, 102, 78, 0.45), rgba(117, 102, 78, 0.45)),
-                radial-gradient(circle, rgba(117, 102, 78, 0.75) 1.5px, transparent 2px),
-                radial-gradient(circle, rgba(117, 102, 78, 0.75) 1.5px, transparent 2px);
-            background-size: calc(100% - 28px) 3px, calc(100% - 28px) 1px, 8px 8px, 8px 8px;
-            background-position: 14px 7px, 14px calc(100% - 8px), 3px 3px, calc(100% - 3px) calc(100% - 3px);
-            background-repeat: no-repeat;
-            box-shadow: inset 0 0 0 1px rgba(117, 102, 78, 0.8), 0 3px 6px rgba(0, 0, 0, 0.24);
-        }
-
-        .th-arcade {
-            --bg-m: #30204d;
-            --fg-m: #ffefab;
-            --sig-m: #ff7fa9;
-            --sig-l: #8fe8ff;
-            --h: 46px;
-            --r: 0px;
-            --pad-icon: 14px;
-            --pad: 20px;
-            --gap: 12px;
-            --font: 'Orbitron';
-            --fs: 12px;
-            --w: 800;
-            background-image: repeating-linear-gradient(90deg, rgba(185, 151, 237, 0.7) 0 6px, transparent 6px 10px);
-            background-size: calc(100% - 12px) 2px;
-            background-position: 6px calc(100% - 6px);
-            background-repeat: no-repeat;
-            box-shadow: inset 0 0 0 2px #b997ed, 5px 5px 0 #170e2c;
-        }
-
-        .th-paper {
-            --bg-m: #fffdf5;
-            --fg-m: #343b48;
-            --sig-m: #a23748;
-            --sig-l: #28634f;
-            --h: 54px;
-            --r: 2px;
-            --pad-icon: 20px;
-            --pad: 20px;
-            --gap: 12px;
-            --font: 'Nunito';
-            --w: 700;
-            background-image:
-                linear-gradient(90deg, transparent 10px, rgba(220, 90, 90, 0.45) 10px 11px, transparent 11px),
-                repeating-linear-gradient(0deg, transparent 0 13px, rgba(120, 150, 200, 0.18) 13px 14px);
-            box-shadow: 2px 3px 0 #d6d0be;
-        }
-
-        .th-frosted {
-            --bg-m: rgba(220, 236, 247, 0.94);
-            --fg-m: #253e58;
-            --sig-m: #9a476d;
-            --sig-l: #245c8a;
-            --box-m: rgba(255, 255, 255, 0.6);
-            --h: 56px;
-            --r: 18px;
-            --pad-icon: 12px;
-            --pad: 20px;
-            --gap: 12px;
-            --is: 20px;
-            --w: 500;
-            background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.55), transparent 55%);
-            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 4px 10px rgba(75, 119, 157, 0.28), 0 0 28px rgba(220, 236, 247, 0.3);
-        }
-
-        .th-frosted .ov-box {
-            width: 34px;
-            height: 34px;
-            border-radius: 10px;
-            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9);
-        }
-
-        .th-porcelain {
-            --bg-m: #f5f6f9;
-            --fg-m: #283d69;
-            --sig-m: #9d3b43;
-            --sig-l: #315cad;
-            --box-m: #e5eaf5;
-            --h: 60px;
-            --r: 30px;
-            --pad-icon: 10px;
-            --pad: 26px;
-            --gap: 14px;
-            --font: 'Nunito';
-            --w: 800;
-            box-shadow: inset 0 0 0 1px rgba(140, 161, 201, 0.7), inset 0 0 0 4px #f5f6f9, inset 0 0 0 5px rgba(140, 161, 201, 0.25), 0 4px 8px rgba(37, 60, 101, 0.2);
-        }
-
-        .th-porcelain .ov-box {
-            width: 40px;
-            height: 40px;
-            border-radius: 20px;
-            box-shadow: inset 0 0 0 1px rgba(140, 161, 201, 0.6);
-        }
-
-        .th-radar {
-            --bg-m: #182d29;
-            --fg-m: #dae9d9;
-            --sig-m: #efb775;
-            --sig-l: #98dba0;
-            --h: 54px;
-            --r: 8px;
-            --pad-icon: 12px;
-            --pad: 24px;
-            --gap: 12px;
-            --font: 'Orbitron';
-            --fs: 12px;
-            box-shadow: inset 0 0 0 1px rgba(122, 156, 134, 0.4), 0 3px 6px rgba(0, 0, 0, 0.24);
-        }
-
-        .th-radar .ov-box,
-        .th-radar .ov-label {
-            position: relative;
-            z-index: 1;
-        }
-
-        .radar-waves {
-            position: absolute;
-            inset: 0;
-            overflow: hidden;
-            border-radius: inherit;
-            pointer-events: none;
-        }
-
-        .radar-waves i {
-            position: absolute;
-            left: 23px;
-            top: 50%;
-            width: 22px;
-            height: 22px;
-            border-radius: 999px;
-            box-shadow: inset 0 0 0 1px var(--sig);
-            opacity: 0;
-            transform: translate(-50%, -50%);
-            animation: radar-wave 2.4s linear infinite;
-        }
-
-        .radar-waves i:nth-child(2) {
-            animation-delay: -0.8s;
-        }
-
-        .radar-waves i:nth-child(3) {
-            animation-delay: -1.6s;
-        }
-
-        @keyframes radar-wave {
-            0% {
-                width: 22px;
-                height: 22px;
-                opacity: 0;
-            }
-
-            50% {
-                opacity: 0.22;
-            }
-
-            100% {
-                width: 86px;
-                height: 86px;
-                opacity: 0;
-            }
-        }
-
+        /* Mute and unmute sounds */
         .sound-board {
             display: grid;
             grid-template-columns: repeat(8, minmax(0, 1fr));
@@ -1738,71 +1354,6 @@
             line-height: 1.45;
         }
 
-        /* Lightweight */
-        .weight {
-            --tone: var(--pop-green);
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
-            align-items: center;
-            gap: 32px;
-            margin-top: 96px;
-            padding: 48px;
-            border-radius: var(--radius-box);
-            background: linear-gradient(135deg, var(--faq-green-dim), #141d17);
-        }
-
-        .weight-copy h2 {
-            font-size: clamp(2.2rem, 3.6vw, 3.4rem);
-            line-height: 1.02;
-            margin-bottom: 16px;
-        }
-
-        .weight-copy p:not(.showcase-kicker) {
-            color: var(--text-dim);
-            font-size: 1.12rem;
-            max-width: 30rem;
-        }
-
-        .weight-stats {
-            display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 12px;
-        }
-
-        .weight-stat {
-            min-height: 170px;
-            padding: 26px 22px;
-            border-radius: 24px;
-            background: rgba(0, 0, 0, 0.25);
-            display: flex;
-            flex-direction: column;
-            justify-content: flex-end;
-            gap: 6px;
-        }
-
-        .weight-num {
-            font-family: 'Bricolage Grotesque', sans-serif;
-            font-size: clamp(2.4rem, 3.4vw, 3.6rem);
-            font-weight: 800;
-            line-height: 0.95;
-            letter-spacing: -0.04em;
-            color: var(--pop-green);
-        }
-
-        .weight-num small {
-            margin-left: 4px;
-            font-size: 0.42em;
-            letter-spacing: -0.01em;
-            color: rgba(250, 250, 249, 0.85);
-        }
-
-        .weight-label {
-            min-height: 3em;
-            color: rgba(250, 250, 249, 0.78);
-            font-size: 1rem;
-            font-weight: 600;
-        }
-
         /* Also in the box */
         .also-list {
             list-style: none;
@@ -2151,6 +1702,16 @@
         }
 
         @media (max-width: 800px) {
+            #overlays .ov-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            #overlays .lab-stage {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                position: sticky;
+                top: 8px;
+                z-index: 2;
+            }
+            #overlays .lab-controls, #overlays .lab-bottom { justify-content: center; }
+            #overlays .demo-slot { min-height: 164px; }
+
             .hero {
                 h1 {
                     font-size: min(3.5rem, 14vw - 7px);
@@ -2195,8 +1756,7 @@
             }
 
             .showcase,
-            .showcase.is-flipped,
-            .weight {
+            .showcase.is-flipped {
                 grid-template-columns: 1fr;
             }
 
@@ -2206,18 +1766,6 @@
 
             .showcase-copy {
                 padding: 12px 12px 20px;
-            }
-
-            .weight {
-                padding: 28px 24px;
-            }
-
-            .weight-stats {
-                grid-template-columns: 1fr;
-            }
-
-            .weight-stat {
-                min-height: 0;
             }
 
             .tricks-grid,
@@ -2240,6 +1788,33 @@
         }
 
         @media (max-width: 500px) {
+            #overlays .lab-stage { padding: 10px 6px; gap: 4px; border-radius: 16px; }
+            #overlays .demo-slot > span { font-size: clamp(.6rem, 2.9vw, .8rem); }
+            #overlays .demo-slot .osd { font-size: clamp(8px, 7cqw, 14px); }
+            #overlays .osd-mic { padding: .65em; }
+            #overlays .osd-mic .mic-prefix { display: none; }
+            #overlays .demo-slot .song img { width: 2.55em; height: 2.55em; }
+            #overlays .demo-slot .song { gap: .45em; }
+            #overlays .demo-slot .song b { font-size: .96em; }
+            #overlays .demo-slot .song small { font-size: .92em; }
+            #overlays .osd-combined, #overlays .osd-track, #overlays .osd-volume { padding: .7em; }
+            #overlays .osd-combined .meter-row { gap: .35em; }
+            .feature-demo .track-actions { gap: 8px; }
+            .feature-demo .outputs button { font-size: .73rem; }
+            .feature-demo .outputs { border-radius: 16px; }
+            .feature-demo .track-example, .feature-demo .volume-example { text-align: center; }
+            .feature-demo #demo-track .song { gap: 12px; font-size: 1.08rem; }
+            .feature-demo .outputs button svg { display: none; }
+            #overlays .demo-slot { min-height: 0; height: clamp(92px, 26vw, 124px); padding: 4px 0; gap: 6px; }
+            #overlays .demo-slot > :last-child { width: 100%; }
+            #overlays .ov-cell { height: 84px; }
+            #overlays .ov-name { font-size: min(.73rem, 3vw); }
+            #overlays .lab-targets button, .feature-demo .outputs button { gap: 5px; padding: 9px 7px; }
+            #overlays .lab-targets svg, .feature-demo .outputs svg { width: 1.1em; }
+            #overlays .lab-colors, #overlays #swatches { gap: 8px; }
+            #overlays .lab-bottom { font-size: .75rem; }
+            #overlays .lab-controls { gap: 14px; }
+
             .desk-apps {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
@@ -2280,9 +1855,8 @@
                 animation: none;
             }
 
-            .hero h1 .highlight,
-            .th-terminal,
-            .radar-waves i {
+            #overlays .skin-radar .micon,
+            .hero h1 .highlight {
                 animation: none;
             }
         }
@@ -2325,9 +1899,21 @@
         }
 
     </style>
+    <link rel="stylesheet" href="overlays.css">
 </head>
 
 <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <symbol id="demo-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 8a5 5 0 0 1 10 0v3a5 5 0 0 1-10 0z"/><path stroke-linecap="round" d="M11 8h2m-3 3h4m6-1v1a8 8 0 1 1-16 0v-1m8 9v3"/></g></symbol>
+        <symbol id="demo-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M22 2L2 22"/><path d="M9 15C7.785 14.088 7 12.636 7 11V8C7 5.2386 9.2386 3 12 3C14.448 3 16.486 4.76 16.916 7.084"/><path d="M16.9995 10.4561V11.0001C16.9995 13.7615 14.7609 16.0001 11.9995 16.0001C11.8075 16.0001 11.6175 15.9891 11.4785 15.9771"/><path d="M4 10V11C4 13.464 5.114 15.667 6.865 17.135"/><path d="M8.98633 18.413C9.91633 18.792 10.9333 19 12.0003 19C16.4183 19 20.0003 15.418 20.0003 11V10"/><path d="M12 19V22"/><path d="M11 8H13"/><path d="M10 11H13"/></g></symbol>
+        <symbol id="demo-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.535 10.971c.073-1.208.11-1.813.424-2.394a3.2 3.2 0 0 1 1.38-1.3C3.94 7 4.627 7 6 7c.512 0 .768 0 1.016-.042a3 3 0 0 0 .712-.214c.23-.101.444-.242.871-.524l.22-.144C11.36 4.399 12.632 3.56 13.7 3.925c.205.07.403.17.58.295c.922.648.993 2.157 1.133 5.174A68 68 0 0 1 15.5 12c0 .532-.035 1.488-.087 2.605c-.14 3.018-.21 4.526-1.133 5.175a2.3 2.3 0 0 1-.58.295c-1.067.364-2.339-.474-4.882-2.151L8.6 17.78c-.427-.282-.64-.423-.871-.525a3 3 0 0 0-.712-.213C6.768 17 6.512 17 6 17c-1.374 0-2.06 0-2.66-.277a3.2 3.2 0 0 1-1.381-1.3c-.314-.582-.35-1.186-.424-2.395A17 17 0 0 1 1.5 12c0-.323.013-.671.035-1.029Z"/><path stroke-linecap="round" d="M20 6s1.5 1.8 1.5 6s-1.5 6-1.5 6m-2-9s.5.9.5 3s-.5 3-.5 3"/></g></symbol>
+        <symbol id="demo-quiet" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M15.5 11.9998C15.5 12.5317 15.4646 13.4879 15.4127 14.6052C15.2725 17.6226 15.2024 19.1313 14.2797 19.7797C14.1028 19.9041 13.9047 20.0049 13.7001 20.0747C12.7327 20.4048 11.5975 19.747 9.5 18.3725M7.0162 17.0417C6.76819 16.9998 6.51215 16.9998 6.00008 16.9998C4.62617 16.9998 3.93921 16.9998 3.33988 16.7225C2.7923 16.4692 2.24473 15.9539 1.95854 15.4228C1.64531 14.8414 1.60847 14.237 1.53479 13.0282C1.51299 12.6706 1.5 12.3222 1.5 11.9998C1.5 11.6774 1.51299 11.329 1.53479 10.9714C1.60847 9.76255 1.64531 9.15814 1.95854 8.57679C2.24473 8.04563 2.7923 7.53042 3.33988 7.27707C3.93921 6.99979 4.62617 6.99979 6.00008 6.99979C6.51215 6.99979 6.76819 6.99979 7.0162 6.95791C7.26138 6.9165 7.50046 6.84478 7.72795 6.74438C7.95805 6.64283 8.17181 6.50189 8.59931 6.22002L8.59932 6.22002L8.81825 6.07566C11.3612 4.39898 12.6327 3.56063 13.7001 3.92487C13.9047 3.9947 14.1028 4.09551 14.2797 4.21984C15.115 4.80685 15.2516 6.09882 15.374 8.57679"/><path d="M20 18C20 18 21.5 16.2 21.5 12C21.5 9.56658 20.9965 7.93882 20.5729 7"/><path d="M18 15C18 15 18.5 14.1 18.5 12C18.5 11.1381 18.4158 10.4784 18.3165 10"/><path d="M22 2L2 22"/></g></symbol>
+        <symbol id="demo-phones" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M22 17V12C22 6.47715 17.5228 2 12 2C6.47715 2 2 6.47715 2 12V18"/><path d="M5.56129 21.8728C6.20632 21.9793 6.52883 22.0326 6.78984 21.9788C7.30414 21.8729 7.72826 21.4938 7.90852 20.9791C8 20.7178 8 20.3763 8 19.6934V15.1871C8 14.6088 8 14.3196 7.93097 14.0899C7.77135 13.5588 7.35457 13.156 6.83579 13.0313C6.61143 12.9775 6.33578 13.0002 5.78447 13.0457C4.82772 13.1247 4.34935 13.1642 3.95934 13.3151C3.06004 13.6629 2.3739 14.4394 2.1131 15.4044C2 15.8229 2 16.3248 2 17.3285V17.514C2 18.5431 2 19.0577 2.12305 19.493C2.36454 20.3475 2.942 21.0543 3.71133 21.437C4.10333 21.632 4.58932 21.7123 5.56129 21.8728Z"/><path d="M18.4387 21.8728C17.7937 21.9793 17.4712 22.0326 17.2102 21.9788C16.6959 21.8729 16.2717 21.4938 16.0915 20.9791C16 20.7178 16 20.3763 16 19.6934V15.1871C16 14.6088 16 14.3196 16.069 14.0899C16.2286 13.5588 16.6454 13.156 17.1642 13.0313C17.3886 12.9775 17.6642 13.0002 18.2155 13.0457C19.1723 13.1247 19.6506 13.1642 20.0407 13.3151C20.94 13.6629 21.6261 14.4394 21.8869 15.4044C22 15.8229 22 16.3248 22 17.3285V17.514C22 18.5431 22 19.0577 21.877 19.493C21.6355 20.3475 21.058 21.0543 20.2887 21.437C19.8967 21.632 19.4107 21.7123 18.4387 21.8728Z"/><path d="M12 6.5L12 11.5"/><path d="M15 8L15 10"/><path d="M9 8L9 10"/></g></symbol>
+        <symbol id="demo-speakers" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M12 22C8.22876 22 6.34315 22 5.17157 20.8284C4 19.6569 4 17.7712 4 14V10C4 6.22876 4 4.34315 5.17157 3.17157C6.34315 2 8.22876 2 12 2C15.7712 2 17.6569 2 18.8284 3.17157C20 4.34315 20 6.22876 20 10V14C20 17.7712 20 19.6569 18.8284 20.8284C17.6569 22 15.7712 22 12 22Z"/><path d="M16 14C16 16.2091 14.2091 18 12 18C9.79086 18 8 16.2091 8 14C8 11.7909 9.79086 10 12 10C14.2091 10 16 11.7909 16 14Z"/><path d="M10 6H14"/></g></symbol>
+        <symbol id="demo-next" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M2 5.0329L2 18.9671C2 21.2763 4.13419 22.736 5.87083 21.6145L16.6598 14.6474C18.4467 13.4935 18.4467 10.5065 16.6598 9.35258L5.87083 2.38548C4.13419 1.26402 2 2.72368 2 5.0329Z"/><path d="M22 5V19"/></g></symbol>
+        <symbol id="demo-previous" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"><path d="M22 5.0329L22 18.9671C22 21.2763 19.8658 22.736 18.1292 21.6145L7.34015 14.6474C5.55328 13.4935 5.55328 10.5065 7.34016 9.35258L18.1292 2.38548C19.8658 1.26402 22 2.72368 22 5.0329Z"/><path d="M2 5V19"/></g></symbol>
+        <symbol id="demo-reset" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m18.364 8.05l-.707-.707a8 8 0 1 0 2.28 4.658m-1.573-3.95h-4.243m4.243 0V3.807"/></symbol>
+    </svg>
     <div class="hero-wrapper container">
         <nav>
             <a href="./" class="brand">
@@ -2341,6 +1927,10 @@
                 <a href="https://github.com/vertopolkaLF/silence" target="_blank" class="nav-link" style="display: flex; align-items: center; gap: 6px;">
                     <iconify-icon icon="mdi:github" style="font-size: 1.25rem;"></iconify-icon>
                     <span id="github-stars">GitHub</span>
+                </a>
+                <a href="https://vertopolkalf.ru/donate" target="_blank" rel="noopener noreferrer" class="nav-link donate-link">
+                    <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M2 9.1371C2 14 6.01943 16.5914 8.96173 18.9109C10 19.7294 11 20.5 12 20.5C13 20.5 14 19.7294 15.0383 18.9109C17.9806 16.5914 22 14 22 9.1371C22 4.27416 16.4998 0.825464 12 5.50063C7.50016 0.825464 2 4.27416 2 9.1371Z"/></svg>
+                    Donate
                 </a>
                 <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" style="padding: 12px 24px; font-size: 1rem;" data-download-link>
                     Download
@@ -2395,6 +1985,85 @@
     <section class="features bento-anim" aria-labelledby="features-title">
         <h2 class="visually-hidden" id="features-title">silence! features</h2>
 
+        <div class="audio-highlights">
+            <article class="feature-demo volume-feature" id="volume">
+                <p class="showcase-kicker">New in v3 · Volume</p>
+                <h3>From speakers to headphones.</h3>
+                <p>Switch outputs from the tray. Scroll over a taskbar icon to turn down just that app.</p>
+                <div class="volume-example">
+                    <div class="outputs" role="group" aria-label="Demo output">
+                        <button type="button" aria-pressed="true"><svg aria-hidden="true"><use href="#demo-phones"/></svg> Headphones</button>
+                        <button type="button" aria-pressed="false"><svg aria-hidden="true"><use href="#demo-speakers"/></svg> Speakers</button>
+                    </div>
+                    <div class="volume-control">
+                        <button type="button" id="demo-mute-output" aria-label="Mute demo output" aria-pressed="false"><svg aria-hidden="true"><use href="#demo-volume"/></svg></button>
+                        <input type="range" id="demo-level" min="0" max="100" value="64" aria-label="Preview volume">
+                        <output for="demo-level">64%</output>
+                    </div>
+                    <p>Scroll or drag to change the preview.</p>
+                </div>
+            </article>
+            <article class="feature-demo track-feature" id="now-playing">
+                <p class="showcase-kicker">New in v3 · Now playing</p>
+                <h3>Your music on the volume bar.</h3>
+                <p>See the cover, title and artist when a song changes. Skip a track here to update both previews below.</p>
+                <div class="track-example">
+                    <div id="demo-track" aria-live="polite"></div>
+                    <div class="track-actions">
+                        <button type="button" data-skip="-1" aria-label="Previous demo track"><svg aria-hidden="true"><use href="#demo-previous"/></svg></button>
+                        <span>Preview</span>
+                        <button type="button" data-skip="1" aria-label="Next demo track"><svg aria-hidden="true"><use href="#demo-next"/></svg></button>
+                    </div>
+                </div>
+            </article>
+        </div>
+
+        <article class="overlay-lab" id="overlays">
+            <div class="lab-intro">
+                <p class="showcase-kicker">New in v3 · Custom overlays</p>
+                <h3>Two overlays. 21 themes.</h3>
+                <p>Pick a theme, then change its colors and font. Style your mic and volume together or separately. Now Playing uses your volume theme.</p>
+            </div>
+            <div class="lab-stage">
+                <div class="demo-slot"><span>Microphone</span><button id="lab-mic" type="button" title="Toggle microphone" aria-label="Toggle demo microphone"></button></div>
+                <div class="demo-slot level-slot"><span>Volume</span><input type="range" id="preview-level" aria-label="Adjust overlay volume" min="0" max="100" value="64"><div id="lab-volume"></div></div>
+                <div class="demo-slot"><span>Now playing</span><div id="lab-track"></div></div>
+                <div class="demo-slot"><span>Track and volume</span><div id="lab-combined"></div></div>
+            </div>
+            <div class="lab-controls">
+                <div class="lab-targets" role="group" aria-label="Apply theme to">
+                    <button type="button" data-target="both" aria-pressed="true">Both</button>
+                    <button type="button" data-target="mic" aria-pressed="false"><svg aria-hidden="true"><use href="#demo-mic"/></svg> Mic</button>
+                    <button type="button" data-target="volume" aria-pressed="false"><svg aria-hidden="true"><use href="#demo-volume"/></svg> Volume</button>
+                </div>
+                <div class="lab-colors" role="group" aria-label="Accent color">
+                    <div id="swatches"></div>
+                    <label class="custom-color" title="Pick a custom color"><input type="color" id="lab-color" aria-label="Pick a custom accent color" value="#19f0ff"></label>
+                    <span id="fixed-ink" hidden>Preset colors</span>
+                </div>
+                <div class="lab-tools">
+                    <select aria-label="Preview font" id="lab-font">
+                        <option value="">Theme font</option>
+                        <option>Inter</option>
+                        <option>Nunito</option>
+                        <option>Orbitron</option>
+                        <option>Consolas</option>
+                        <option>Georgia</option>
+                    </select>
+                    <button type="button" id="lab-reset" title="Reset preview" aria-label="Reset preview"><svg aria-hidden="true"><use href="#demo-reset"/></svg></button>
+                </div>
+            </div>
+            <div class="ov-grid" role="group" aria-label="Choose an overlay theme"></div>
+            <div class="lab-bottom">
+                <span id="lab-summary" aria-live="polite"></span>
+                <div class="track-actions">
+                    <button type="button" data-skip="-1" aria-label="Previous demo track"><svg aria-hidden="true"><use href="#demo-previous"/></svg></button>
+                    <span>Change track</span>
+                    <button type="button" data-skip="1" aria-label="Next demo track"><svg aria-hidden="true"><use href="#demo-next"/></svg></button>
+                </div>
+            </div>
+        </article>
+
         <article class="showcase tone-purple">
             <div class="showcase-stage hotkey-stage" aria-hidden="true">
                 <div class="bind is-current">
@@ -2423,28 +2092,19 @@
                 </div>
             </div>
             <div class="showcase-copy">
-                <p class="showcase-kicker">Global hotkeys</p>
+                <p class="showcase-kicker">New in v3 · Audio hotkeys</p>
                 <h3>Put your mixer on a hotkey.</h3>
                 <p>Dim the sound while you hold a key, skip a track or mute every app except the one you’re using.</p>
             </div>
         </article>
 
-        <article class="showcase tone-pink is-stacked">
-            <div class="showcase-stage overlay-stage">
-                <div class="ov-grid" aria-hidden="true">
-                    <div class="ov-cell"><span class="ov th-custom pair-fluent" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Custom</span></div>
-                    <div class="ov-cell"><span class="ov th-windows pair-fluent" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Windows</span></div>
-                    <div class="ov-cell"><span class="ov th-material pair-material" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Material You</span></div>
-                    <div class="ov-cell"><span class="ov th-cute pair-mingcute" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Cute</span></div>
-                    <div class="ov-cell"><span class="ov th-sticker pair-lucide" data-ov-text="silence!|on air!"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">silence!</span></span><span class="ov-name">Cute Sticker</span></div>
-                    <div class="ov-cell"><span class="ov th-neon pair-lucide" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Neon</span></div>
-                    <div class="ov-cell"><span class="ov th-brutal pair-mdi" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Brutalism</span></div>
-                    <div class="ov-cell"><span class="ov th-terminal pair-solar" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Terminal</span></div>
-                    <div class="ov-cell"><span class="ov th-blueprint pair-solar" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Blueprint</span></div>
-                    <div class="ov-cell"><span class="ov th-cassette pair-phosphor" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Cassette</span></div>
-                    <div class="ov-cell"><span class="ov th-paper pair-tabler" data-ov-text="Microphone muted|Microphone on"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Paper</span></div>
-                    <div class="ov-cell"><span class="ov th-radar pair-solar" data-ov-text="Microphone muted|Microphone on"><span class="radar-waves"><i></i><i></i><i></i></span><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone muted</span></span><span class="ov-name">Radar</span></div>
-                </div>
+        <article class="showcase tone-pink is-stacked sound-demo">
+            <div class="showcase-copy">
+                <p class="showcase-kicker">Mute and unmute sounds</p>
+                <h3>Hear the difference.</h3>
+                <p>Tap a sound twice to hear both states. Press M to use it in the mic demo.</p>
+            </div>
+            <div class="sound-stage">
                 <div class="sound-board" role="group" aria-label="Preview sound themes">
                     <button type="button" class="sound-pad" data-sound-theme="8bit"><span class="pad-wave" aria-hidden="true"></span><span class="pad-name">8-Bit<span class="pad-kind">Play</span></span></button>
                     <button type="button" class="sound-pad" data-sound-theme="blob"><span class="pad-wave" aria-hidden="true"></span><span class="pad-name">Blob<span class="pad-kind">Play</span></span></button>
@@ -2455,11 +2115,6 @@
                     <button type="button" class="sound-pad" data-sound-theme="scifi"><span class="pad-wave" aria-hidden="true"></span><span class="pad-name">Sci-Fi<span class="pad-kind">Play</span></span></button>
                     <button type="button" class="sound-pad" data-sound-theme="vibrant"><span class="pad-wave" aria-hidden="true"></span><span class="pad-name">Vibrant<span class="pad-kind">Play</span></span></button>
                 </div>
-            </div>
-            <div class="showcase-copy">
-                <p class="showcase-kicker">Overlay and sounds</p>
-                <h3>Never ask "Am I muted?" again.</h3>
-                <p>Choose from 21 overlay themes in v3. Try a few looks and sounds below.</p>
             </div>
         </article>
 
@@ -2482,7 +2137,7 @@
                 <p class="stage-hint" id="pad-hint">Got a controller? Press LB + A</p>
             </div>
             <div class="showcase-copy">
-                <p class="showcase-kicker">Gamepad support</p>
+                <p class="showcase-kicker">New in v3 · Controller shortcuts</p>
                 <h3>Switch to headphones from the couch.</h3>
                 <p>Bind a controller combo to switch outputs, adjust the volume or mute your mic without putting the gamepad down.</p>
             </div>
@@ -2576,37 +2231,15 @@
             </article>
         </div>
 
-        <div class="weight">
-            <div class="weight-copy">
-                <p class="showcase-kicker">New in silence! 3.0</p>
-                <h2>Turn down one app from the taskbar.</h2>
-                <p>Scroll over a game to lower its volume while your call stays clear. Use the microphone controls, the volume controls, or both.</p>
-            </div>
-            <div class="weight-stats">
-                <div class="weight-stat">
-                    <span class="weight-num">2</span>
-                    <span class="weight-label">Optional modules</span>
-                </div>
-                <div class="weight-stat">
-                    <span class="weight-num">21</span>
-                    <span class="weight-label">Overlay themes</span>
-                </div>
-                <div class="weight-stat">
-                    <span class="weight-num">3</span>
-                    <span class="weight-label">x64, x86, ARM64</span>
-                </div>
-            </div>
-        </div>
-
         <h2 class="features-heading">Also in the box.</h2>
         <ul class="also-list">
-            <li><iconify-icon icon="solar:bolt-bold-duotone"></iconify-icon><div><b>Live theme previews</b><span>Try Neon in your own colors</span></div></li>
+            <li><iconify-icon icon="solar:bolt-bold-duotone"></iconify-icon><div><b>Hold to listen</b><span>Check your mic through headphones</span></div></li>
             <li><iconify-icon icon="solar:power-bold-duotone"></iconify-icon><div><b>Start with Windows</b><span>Straight to the tray</span></div></li>
             <li><iconify-icon icon="solar:refresh-circle-bold-duotone"></iconify-icon><div><b>Auto-updates</b><span>Right from the app</span></div></li>
             <li><iconify-icon icon="solar:user-check-bold-duotone"></iconify-icon><div><b>Unmute on return</b><span>Auto-mute can undo itself</span></div></li>
             <li><iconify-icon icon="solar:headphones-round-sound-bold"></iconify-icon><div><b>Bluetooth stereo</b><span>Block Hands-Free if you use a separate mic</span></div></li>
             <li><iconify-icon icon="solar:ruler-cross-pen-bold-duotone"></iconify-icon><div><b>Overlay your way</b><span>Position, size, opacity, corners</span></div></li>
-            <li><iconify-icon icon="solar:music-note-2-bold-duotone"></iconify-icon><div><b>Now playing</b><span>Cover art, track and artist</span></div></li>
+            <li><iconify-icon icon="solar:music-note-2-bold-duotone"></iconify-icon><div><b>Auto-mute after silence</b><span>Local speech detection, even while typing</span></div></li>
             <li><iconify-icon icon="mdi:github"></iconify-icon><div><b>Free and open source</b><span>Apache 2.0, forever</span></div></li>
         </ul>
     </section>
@@ -2704,6 +2337,7 @@
                                 <h4>Project</h4>
                                 <ul>
                                     <li><a href="https://github.com/vertopolkaLF/silence" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+                                    <li><a href="https://vertopolkalf.ru/donate" target="_blank" rel="noopener noreferrer">Donate on Boosty</a></li>
                                     <li><a href="https://github.com/vertopolkaLF/silence/issues" target="_blank" rel="noopener noreferrer">Report a bug</a></li>
                                     <li><a href="https://github.com/vertopolkaLF/silence/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a></li>
                                 </ul>
@@ -2839,9 +2473,9 @@
                 }, 2200);
             }
 
-            // One mute state for the whole page: the hero demo, the overlay themes and the sounds all follow it
+            // Keep the microphone demo, theme preview and sound buttons in sync.
             const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-            const overlays = Array.from(document.querySelectorAll('.ov'));
+            const micOverlay = document.querySelector('.desk-ov');
             const desk = document.getElementById('desk');
             const deskKey = document.getElementById('desk-key');
             const deskStatus = document.getElementById('desk-status');
@@ -2941,11 +2575,8 @@
 
             const applyMic = () => {
                 const live = micLive;
-                let gridIndex = 0;
-                overlays.forEach((overlay) => {
-                    if (overlay.closest('.desk')) setOverlayLive(overlay, live);
-                    else setTimeout(() => setOverlayLive(overlay, live), gridIndex++ * 60);
-                });
+                setOverlayLive(micOverlay, live);
+                document.dispatchEvent(new CustomEvent('mic-preview', { detail: live }));
                 if (!desk) return;
                 desk.classList.toggle('is-muted', !live);
                 deskKey.setAttribute('aria-pressed', String(!live));
@@ -2977,6 +2608,9 @@
                 clearInterval(autoTimer);
                 autoTimer = null;
             };
+
+            document.getElementById('overlays').addEventListener('pointerdown', takeOver);
+            document.getElementById('overlays').addEventListener('focusin', takeOver);
 
             if (desk) {
                 fillSamples();
@@ -3190,6 +2824,7 @@
         })();
     </script>
 
+    <script src="overlays.js"></script>
     <script src="footer-cta.js"></script>
 </body>
 
