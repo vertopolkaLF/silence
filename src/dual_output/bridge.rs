@@ -35,7 +35,12 @@ pub(crate) fn preferred(devices: &[crate::AudioDevice]) -> Option<&crate::AudioD
 
 // Only the VAIO driver is required. An active Voicemeeter mixer could
 // additionally route Windows audio to A1/A2 outside our delay controls.
+mod mixer;
 pub(super) fn mixer_running() -> bool {
+    mixer::basic_scan().unwrap_or_else(snapshot_mixer_running)
+}
+
+fn snapshot_mixer_running() -> bool {
     use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -47,18 +52,12 @@ pub(super) fn mixer_running() -> bool {
         };
         let mut found = Process32FirstW(snapshot, &mut entry).is_ok();
         while found {
-            if let Some(name) = crate::process_entry_image_name(&entry)
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "voicemeeter.exe"
-                        | "voicemeeter_x64.exe"
-                        | "voicemeeterpro.exe"
-                        | "voicemeeterpro_x64.exe"
-                        | "voicemeeter8.exe"
-                        | "voicemeeter8x64.exe"
-                        | "voicemeeter8_x64.exe"
-                )
-            {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if mixer::matches_name(&entry.szExeFile[..len]) {
                 break;
             }
             found = Process32NextW(snapshot, &mut entry).is_ok();

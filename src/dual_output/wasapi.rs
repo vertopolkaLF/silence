@@ -305,15 +305,23 @@ impl Render {
             config.crossover_hz,
             super::dsp::delay_frames(config.offset_ms, index),
         );
+        let muted = master == 0. || (speaker.level == 0 && probe.is_none());
         unsafe {
             let ptr = self.writer.GetBuffer(frames)?.cast::<Frame>();
+            if muted {
+                self.clock.skip(frames);
+                self.limiter.mute();
+                self.mix.silence();
+                self.writer
+                    .ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                self.submitted += u64::from(frames);
+                return Ok(());
+            }
             for i in 0..frames as usize {
                 let at = self.clock.advance();
                 let tone = probe.map(|p| p.sample(index, at));
                 let frame = self.mix.sample(history, at, speaker, master, tone);
-                let muted = master == 0. || (speaker.level == 0 && probe.is_none());
-                ptr.add(i)
-                    .write_unaligned(self.limiter.process(frame, muted));
+                ptr.add(i).write_unaligned(self.limiter.process(frame));
             }
             self.writer.ReleaseBuffer(frames, 0)?;
             self.submitted += u64::from(frames);
@@ -396,6 +404,40 @@ fn four_bounded_clicks_have_a_silent_tail_for_both_outputs() {
     assert!(last + 450 * MS < 2700 * MS);
 }
 
+// Longer than the maximum 300 ms delay, filter tails and queued buffers.
+// Keep capturing the virtual mix, including the first packet after a pause.
+const IDLE_FRAMES: usize = RATE;
+
+#[derive(Default)]
+struct OutputIdle {
+    zeros: usize,
+}
+
+impl OutputIdle {
+    fn can_skip_dsp(&mut self, frames: usize, peak: f32, probing: bool) -> bool {
+        self.zeros = if peak == 0. && !probing {
+            self.zeros.saturating_add(frames)
+        } else {
+            0
+        };
+        self.zeros >= IDLE_FRAMES
+    }
+}
+
+#[test]
+fn only_skip_sustained_zeros_and_never_skip_probes_or_faint_audio() {
+    let mut idle = OutputIdle::default();
+    assert!(!idle.can_skip_dsp(IDLE_FRAMES - 1, 0., false));
+    assert!(!idle.can_skip_dsp(0, 0., false));
+    assert!(idle.can_skip_dsp(1, 0., false));
+    assert!(idle.can_skip_dsp(0, 0., false));
+    assert!(!idle.can_skip_dsp(1, 1e-8, false));
+    assert!(!idle.can_skip_dsp(IDLE_FRAMES - 1, 0., false));
+    assert!(idle.can_skip_dsp(480, 0., false));
+    assert!(!idle.can_skip_dsp(0, 0., true));
+    assert!(!idle.can_skip_dsp(IDLE_FRAMES, 0., true));
+}
+
 pub(super) struct Graph {
     // Drop temporary test levels first, then restore pre-pair volumes.
     levels: Option<(super::levels::TestLevels, Instant)>,
@@ -408,6 +450,7 @@ pub(super) struct Graph {
     history: History,
     last_packet: Instant,
     quiet_frames: usize,
+    idle: OutputIdle,
     probe: Option<Probe>,
     completed: bool,
     _priority: AudioPriority,
@@ -475,6 +518,7 @@ impl Graph {
             history: History::new(),
             last_packet: Instant::now(),
             quiet_frames: 0,
+            idle: OutputIdle::default(),
             probe: None,
             completed: false,
             _priority: priority,
@@ -569,13 +613,18 @@ impl Graph {
             self.completed = true;
             return Ok(());
         }
+        // Keep both device clocks running. QUIET is for calibration only.
+        // A probe generates its own signal after capture.
+        let idle = self
+            .idle
+            .can_skip_dsp(self.history.end - before, peak, self.probe.is_some());
         for (i, output) in self.outputs.iter_mut().enumerate() {
             output.fill(
                 i,
                 &self.history,
                 self.input.end_time.get(),
                 route,
-                route.master,
+                if idle { 0. } else { route.master },
                 self.probe.as_ref(),
             )?;
         }

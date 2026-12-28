@@ -11,12 +11,14 @@ const PRESENTATION_DELAY: f64 = (90 * MS) as f64;
 
 pub(super) fn read_target(end: usize, pending: usize, presentation_lead: Option<f64>) -> f64 {
     let fallback = (end + pending - OUTPUT_LATENCY) as f64;
-    // Reject invalid driver timestamps, including a late capture packet.
-    // Leave room for the 30 ms client buffer and for interpolation.
+    // The presentation time already includes pending audio. A full queue
+    // only needs a small refill. Counting the queue twice rejected valid
+    // timestamps on alternate VAIO packets and biased the two clocks.
+    // Reserve the unfilled part of the 30 ms buffer plus 5 ms of margin.
+    let refill = (30 * MS).saturating_sub(pending);
+    let latest = PRESENTATION_DELAY - (refill + 5 * MS) as f64;
     match presentation_lead {
-        Some(lead) if (0.0..=(55 * MS) as f64).contains(&lead) => {
-            end as f64 + lead - PRESENTATION_DELAY
-        }
+        Some(lead) if (0.0..=latest).contains(&lead) => end as f64 + lead - PRESENTATION_DELAY,
         _ => fallback,
     }
 }
@@ -84,6 +86,10 @@ impl Clock {
         self.step = 1. + (self.error / RATE as f64).clamp(-0.002, 0.002);
     }
 
+    pub fn skip(&mut self, frames: u32) {
+        self.position += self.step * f64::from(frames);
+    }
+
     pub fn advance(&mut self) -> f64 {
         let pos = self.position;
         self.position += self.step;
@@ -124,31 +130,39 @@ impl Default for Limiter {
 }
 
 impl Limiter {
-    pub fn process(&mut self, frame: Frame, muted: bool) -> Frame {
-        if muted {
-            if self.active {
-                *self = Self::default();
-            }
-            return [0.; 2];
+    pub fn mute(&mut self) {
+        if self.active {
+            *self = Self::default();
         }
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: Frame) -> Frame {
         self.active = true;
         let frame = frame.map(|x| if x.is_finite() { x } else { 0. });
         let peak = frame[0].abs().max(frame[1].abs());
+        let i = self.cursor;
+        let delayed = std::mem::replace(&mut self.frames[i], frame);
+        self.cursor = (i + 1) % LOOKAHEAD;
+        // A unity window needs only the delay line. Do not bypass the
+        // lookahead itself, or an onset would jump by two milliseconds.
+        if peak <= CEILING && self.sum == LOOKAHEAD as f64 {
+            return delayed;
+        }
         let target = if peak > CEILING { CEILING / peak } else { 1. };
         // Keep two adjacent block minima so a second, slightly lower
         // peak is still protected when the first peak leaves the window.
-        if self.cursor == 0 {
+        if i == 0 {
             self.previous_min = self.current_min;
             self.current_min = 1.;
         }
         self.current_min = self.current_min.min(target);
         let required = self.previous_min.min(self.current_min);
-        self.gain = required.min(self.gain + (1. - self.gain) / (80 * MS) as f32);
-        let i = self.cursor;
-        let delayed = std::mem::replace(&mut self.frames[i], frame);
+        let released = self.gain + (1. - self.gain) / (80 * MS) as f32;
+        // f32 release eventually rounds back to itself just shy of unity.
+        self.gain = required.min(if released == self.gain { 1. } else { released });
         self.sum += f64::from(self.gain) - f64::from(self.gains[i]);
         self.gains[i] = self.gain;
-        self.cursor = (i + 1) % LOOKAHEAD;
         let gain = (self.sum / LOOKAHEAD as f64) as f32;
         delayed.map(|x| x * gain)
     }
@@ -174,6 +188,12 @@ pub(super) struct Mix {
 }
 
 impl Mix {
+    pub fn silence(&mut self) {
+        self.gain = 0.;
+        self.fade = 0;
+        self.sections = Default::default();
+    }
+
     pub fn configure(&mut self, speaker: &Speaker, hz: u16, delay: usize) {
         if self.delay != delay {
             self.previous = self.delay;
@@ -276,7 +296,7 @@ mod tests {
             let input = mix.sample(&history, (history.end - 2) as f64, &s, 1., None);
             raw.push(input[0]);
             peak = peak.max(input[0].abs());
-            let [l, r] = limiter.process(input, false);
+            let [l, r] = limiter.process(input);
             assert!(l.abs() <= CEILING + 0.00001);
             assert!((r - l * 0.5).abs() < 0.00001);
             if i >= LOOKAHEAD && raw[i - LOOKAHEAD].abs() > 0.001 {
@@ -292,13 +312,55 @@ mod tests {
     fn limiter_preserves_quiet_audio_and_flushes_on_mute() {
         let mut limiter = Limiter::default();
         for i in 0..500 {
-            let frame = limiter.process([0.4, -0.1], false);
+            let frame = limiter.process([0.4, -0.1]);
             assert_eq!(frame, if i < LOOKAHEAD { [0.; 2] } else { [0.4, -0.1] });
         }
-        assert_eq!(limiter.process([1.; 2], true), [0.; 2]);
+        limiter.mute();
         for _ in 0..LOOKAHEAD {
-            assert_eq!(limiter.process([0.; 2], false), [0.; 2]);
+            assert_eq!(limiter.process([0.; 2]), [0.; 2]);
         }
+    }
+
+    #[test]
+    fn limiter_round_trip_through_overload_preserves_latency() {
+        let mut limiter = Limiter::default();
+        for i in 0..RATE {
+            let input = match i {
+                400 | 401 | 496 => [1.5, -1.25],
+                497 => [f32::NAN, f32::INFINITY],
+                _ => [0.01, -0.02],
+            };
+            let output = limiter.process(input);
+            assert!(output.iter().all(|x| x.abs() <= CEILING + 1e-5));
+            if matches!(i, 496 | 497 | 592) {
+                assert!(output[0] > 0.5);
+            } else if i == 593 {
+                assert_eq!(output, [0.; 2]);
+            } else if i >= LOOKAHEAD {
+                assert!(output[0] > 0. && output[0] <= 0.01);
+            }
+        }
+        assert_eq!(limiter.sum, LOOKAHEAD as f64);
+        assert_eq!(limiter.process([0.; 2]), [0.01, -0.02]);
+    }
+
+    #[test]
+    fn muted_packet_advances_the_same_clock_as_audible_frames() {
+        let mut clock = Clock {
+            position: 230.,
+            step: 1.001,
+            ..Default::default()
+        };
+        let mut other = Clock {
+            position: clock.position,
+            step: clock.step,
+            ..Default::default()
+        };
+        clock.skip(480);
+        for _ in 0..480 {
+            other.advance();
+        }
+        assert!((clock.position - other.position).abs() < 1e-9);
     }
 
     #[test]
@@ -446,6 +508,19 @@ mod tests {
                 assert_eq!(a - b + skew, f64::from(delay) * MS as f64);
             }
         }
+    }
+
+    #[test]
+    fn a_late_capture_packet_does_not_shift_a_partly_filled_output() {
+        let end = SIZE + 20 * MS;
+        let on_time = read_target(end, 20 * MS, Some(42. * MS as f64));
+        let late = read_target(end - 20 * MS, 20 * MS, Some(62. * MS as f64));
+        assert_eq!(late, on_time);
+        // A full refill would outrun history with the same timestamp.
+        assert_eq!(
+            read_target(end, 0, Some(62. * MS as f64)),
+            read_target(end, 0, None)
+        );
     }
 
     #[test]
