@@ -1,0 +1,9 @@
+@media (max-width: 800px) {
+    .container > nav > .nav-actions {
+        display: none;
+    }
+
+    .container > nav > .brand {
+        margin-inline: auto;
+    }
+}

@@ -4,8 +4,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>silence! — free Windows mic mute app with a global hotkey</title>
-    <meta name="description" content="Free Windows mic mute app. Mute your microphone in every app with a global hotkey, overlay, sounds, gamepad, and hold-to-mute.">
+    <title>silence! 3.0 — mic mute and per-app volume for Windows</title>
+    <meta name="description" content="Mute your mic everywhere with one hotkey. Scroll over a Windows taskbar icon to change that app’s volume. Free and open source for Windows 10 and 11.">
     <meta name="robots" content="index, follow">
     <meta name="author" content="vertopolkaLF">
     <meta name="application-name" content="silence!">
@@ -15,19 +15,19 @@
     <meta property="og:type" content="website">
     <meta property="og:locale" content="en_US">
     <meta property="og:site_name" content="silence!">
-    <meta property="og:title" content="silence! — free Windows mic mute app with a global hotkey">
-    <meta property="og:description" content="Free Windows mic mute app. Mute your microphone in every app with a global hotkey, overlay, sounds, gamepad, and hold-to-mute.">
+    <meta property="og:title" content="silence! 3.0 — mic mute and per-app volume for Windows">
+    <meta property="og:description" content="Mute your mic everywhere with one hotkey. Scroll over a Windows taskbar icon to change that app’s volume. Free and open source for Windows 10 and 11.">
     <meta property="og:url" content="https://silencemute.fun/">
     <meta property="og:image" content="https://silencemute.fun/ogimage.png">
     <meta property="og:image:width" content="2160">
     <meta property="og:image:height" content="1214">
-    <meta property="og:image:alt" content="silence! microphone hotkeys and mute indicator for Windows">
+    <meta property="og:image:alt" content="silence! 3.0 hotkeys for microphone, volume and playback">
 
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:title" content="silence! — free Windows mic mute app with a global hotkey">
-    <meta name="twitter:description" content="Free Windows mic mute app. Mute your microphone in every app with a global hotkey, overlay, sounds, gamepad, and hold-to-mute.">
+    <meta name="twitter:title" content="silence! 3.0 — mic mute and per-app volume for Windows">
+    <meta name="twitter:description" content="Mute your mic everywhere with one hotkey. Scroll over a Windows taskbar icon to change that app’s volume. Free and open source for Windows 10 and 11.">
     <meta name="twitter:image" content="https://silencemute.fun/ogimage.png">
-    <meta name="twitter:image:alt" content="silence! microphone hotkeys and mute indicator for Windows">
+    <meta name="twitter:image:alt" content="silence! 3.0 hotkeys for microphone, volume and playback">
 
     <link rel="icon" href="favicon.ico" sizes="any">
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png">
@@ -40,7 +40,7 @@
             "@context": "https://schema.org",
             "@type": "SoftwareApplication",
             "name": "silence!",
-            "description": "Windows mic mute app: mute your microphone in every app with a global hotkey, overlay, sounds, gamepad, hold-to-mute, and tray controls.",
+            "description": "Global microphone mute, per-app taskbar volume, media controls and customizable overlays for Windows.",
             "applicationCategory": "UtilitiesApplication",
             "operatingSystem": "Windows 10, Windows 11",
             "url": "https://silencemute.fun/",
@@ -87,6 +87,7 @@
     <script src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
     <link rel="stylesheet" href="footer-cta.css?v=5">
     <link rel="stylesheet" href="faq.css">
+    <link rel="stylesheet" href="navigation.css">
 
     <style>
         :root {
@@ -250,6 +251,8 @@
 
         /* Navbar */
         nav {
+            gap: 16px;
+            flex-wrap: wrap;
             padding: 24px 0;
             display: flex;
             justify-content: space-between;
@@ -259,7 +262,8 @@
 
         .nav-actions {
             display: flex;
-            gap: 24px;
+            flex-wrap: wrap;
+            gap: clamp(12px, 2vw, 24px);
             align-items: center;
         }
 
@@ -373,7 +377,11 @@
             font-weight: 500;
         }
 
-        /* Hero demo: one microphone, every app listening to it */
+        .hero-facts strong {
+            color: var(--pop-orange);
+        }
+
+        /* The mic toggle affects every waveform. App volume is independent. */
         .desk {
             width: 100%;
             margin-top: clamp(28px, 5vh, 56px);
@@ -395,6 +403,7 @@
         }
 
         .desk-key {
+            min-width: 0;
             justify-self: start;
             display: inline-flex;
             align-items: center;
@@ -428,7 +437,7 @@
         }
 
         .desk-key.is-down .desk-keycap,
-        .desk:active .desk-keycap {
+        .desk-key:active .desk-keycap {
             transform: translateY(4px);
             box-shadow: 0 1px 0 #a8a29e;
         }
@@ -444,6 +453,8 @@
             color: var(--text-dim);
             font-size: 0.88rem;
         }
+
+        .desk-volume-touch { display: none; }
 
         .desk-key-text .for-touch {
             display: none;
@@ -499,9 +510,40 @@
         }
 
         .desk-app {
-            padding: 14px 16px 12px;
+            min-width: 0;
+            padding: 14px clamp(8px, 1.1vw, 16px) 12px;
             border-radius: 20px;
             background: rgba(0, 0, 0, 0.32);
+        }
+
+        .desk-app[role="slider"] {
+            position: relative;
+            cursor: ew-resize;
+            touch-action: pan-y pinch-zoom;
+            transition: background-color 180ms ease;
+        }
+
+        .desk-app:is(:hover, :focus-visible, .adjusting) {
+            background-color: rgba(0, 0, 0, 0.6);
+        }
+
+        .desk-app:focus-visible { outline: 2px solid var(--tone); }
+        .desk-app:is(:hover, :focus-visible, .adjusting) .desk-wave { opacity: 0.2; }
+        .desk-app:is(:hover, :focus-visible, .adjusting)::after { opacity: 1; }
+
+        .desk-app::after {
+            content: attr(aria-valuetext);
+            position: absolute;
+            inset: auto 0 12px;
+            text-align: center;
+            color: var(--tone);
+            font-size: 1.65rem;
+            line-height: 56px;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+            opacity: 0;
+            transition: opacity 180ms ease;
+            pointer-events: none;
         }
 
         .desk-app-head {
@@ -523,6 +565,7 @@
         }
 
         .desk-wave {
+            transition: opacity 180ms ease;
             display: block;
             width: 100%;
             height: 56px;
@@ -838,8 +881,9 @@
             transition: background-color 0.3s ease;
         }
 
-        .pair-fluent { --mi: url(overlay-icons/fluent-mic-off.svg); }
-        .pair-fluent.is-live { --mi: url(overlay-icons/fluent-mic.svg); }
+        /* Inline the hero masks so the mic also renders when opened via file://. */
+        .pair-fluent { --mi: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxZW0iIGhlaWdodD0iMWVtIiB2aWV3Qm94PSIwIDAgMjQgMjQiPjxwYXRoIGZpbGw9ImN1cnJlbnRDb2xvciIgZD0iTTMuMjggMi4yMmEuNzUuNzUgMCAxIDAtMS4wNiAxLjA2TDggOS4wNlYxMmE0IDQgMCAwIDAgNi4yNDggMy4zMDlsMS4xNDYgMS4xNDZBNS4yMyA1LjIzIDAgMCAxIDEyLjI1IDE3LjVoLS41bC0uMjE2LS4wMDRBNS4yNSA1LjI1IDAgMCAxIDYuNSAxMi4yNXYtLjVsLS4wMDctLjEwMkEuNzUuNzUgMCAwIDAgNSAxMS43NXYuNWwuMDA0LjIzNmE2Ljc1IDYuNzUgMCAwIDAgNi4yNDYgNi40OTZ2Mi4yNjhsLjAwNy4xMDJhLjc1Ljc1IDAgMCAwIDEuNDkzLS4xMDJsLjAwMS0yLjI2OGE2LjcgNi43IDAgMCAwIDMuNzEyLTEuNDU4bDQuMjU2IDQuMjU2YS43NS43NSAwIDAgMCAxLjA2MS0xLjA2em05Ljg3NiAxMS45OTdBMi41IDIuNSAwIDAgMSA5LjUgMTJ2LTEuNDR6TTE0LjUgNnY1LjMxOGwxLjQzIDEuNDNRMTYgMTIuMzg0IDE2IDEyVjZhNCA0IDAgMCAwLTcuODYyLTEuMDQ0TDkuNSA2LjMxOFY2YTIuNSAyLjUgMCAwIDEgNSAwbTIuNjk2IDguMDE0bDEuMTQ2IDEuMTQ2QTYuNyA2LjcgMCAwIDAgMTkgMTIuMjV2LS41bC0uMDA3LS4xMDJhLjc1Ljc1IDAgMCAwLTEuNDkzLjEwMnYuNWwtLjAwNC4yMTZhNS4yIDUuMiAwIDAgMS0uMyAxLjU0OCIvPjwvc3ZnPg=="); }
+        .pair-fluent.is-live { --mi: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxZW0iIGhlaWdodD0iMWVtIiB2aWV3Qm94PSIwIDAgMjQgMjQiPjxwYXRoIGZpbGw9ImN1cnJlbnRDb2xvciIgZD0iTTE4LjI1IDExYS43NS43NSAwIDAgMSAuNzQzLjY0OGwuMDA3LjEwMnYuNWE2Ljc1IDYuNzUgMCAwIDEtNi4yNDkgNi43MzJsLS4wMDEgMi4yNjhhLjc1Ljc1IDAgMCAxLTEuNDkzLjEwMmwtLjAwNy0uMTAydi0yLjI2OGE2Ljc1IDYuNzUgMCAwIDEtNi4yNDYtNi40OTZMNSAxMi4yNXYtLjVhLjc1Ljc1IDAgMCAxIDEuNDkzLS4xMDJsLjAwNy4xMDJ2LjVhNS4yNSA1LjI1IDAgMCAwIDUuMDM0IDUuMjQ2bC4yMTYuMDA0aC41YTUuMjUgNS4yNSAwIDAgMCA1LjI0Ni01LjAzNGwuMDA0LS4yMTZ2LS41YS43NS43NSAwIDAgMSAuNzUtLjc1TTEyIDJhNCA0IDAgMCAxIDQgNHY2YTQgNCAwIDAgMS04IDBWNmE0IDQgMCAwIDEgNC00bTAgMS41QTIuNSAyLjUgMCAwIDAgOS41IDZ2NmEyLjUgMi41IDAgMCAwIDUgMFY2QTIuNSAyLjUgMCAwIDAgMTIgMy41Ii8+PC9zdmc+"); }
         .pair-material { --mi: url(overlay-icons/material-mic-off-outline.svg); }
         .pair-material.is-live { --mi: url(overlay-icons/material-mic-outline.svg); }
         .pair-mingcute { --mi: url(overlay-icons/mingcute-mic-off-fill.svg); }
@@ -1940,6 +1984,7 @@
         }
 
         .shots-head {
+            flex-wrap: wrap;
             width: var(--content-width);
             margin: 0 auto 24px;
             display: flex;
@@ -2106,24 +2151,9 @@
         }
 
         @media (max-width: 800px) {
-            nav {
-                gap: 16px;
-                flex-wrap: wrap;
-            }
-
-            .nav-actions {
-                width: 100%;
-                justify-content: space-between;
-                gap: 14px;
-            }
-
-            .nav-actions .btn {
-                padding: 12px 18px !important;
-            }
-
             .hero {
                 h1 {
-                    font-size: 3.5rem;
+                    font-size: min(3.5rem, 14vw - 7px);
                 }
             }
 
@@ -2210,38 +2240,32 @@
         }
 
         @media (max-width: 500px) {
-            .nav-actions {
-                gap: 10px;
-                flex-wrap: wrap;
-            }
-
-            .nav-link {
-                font-size: 0.95rem;
-            }
-
-            .nav-actions .btn {
-                flex: 1 0 100%;
-                justify-content: center;
-            }
-
             .desk-apps {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
 
             .desk-status {
+                min-width: 0;
                 font-size: 0.85rem;
             }
 
-            .desk-key-text span {
-                display: none !important;
-            }
+            .desk-key-text span { display: none !important; }
+            .desk-volume-touch { display: block; text-align: center; font-size: .85rem; color: var(--text-dim); margin-bottom: 14px; }
+            .desk-bar { column-gap: 8px; grid-template-columns: 1.05fr 1fr; padding-inline: 0; }
+            .desk-key { gap: 8px; }
+            .hero-facts { font-size: .83rem; text-wrap: pretty; }
+            .desk-app { padding-inline: 8px; }
+            .desk-app-head { gap: 5px; font-size: min(.8rem, 3.5vw); }
+            .desk-key-text b { white-space: normal; font-size: min(4vw, 1rem); }
+            .desk-keycap { width: min(12vw, 52px); height: min(12vw, 52px); }
 
+            .trick { padding-inline: min(5vw, 28px); }
             .art-seg {
-                font-size: 0.8rem;
+                font-size: min(3.2vw, .8rem);
             }
 
             .art-seg span {
-                padding: 0 9px;
+                padding: 0 min(2vw, 9px);
             }
         }
 
@@ -2306,7 +2330,7 @@
 <body>
     <div class="hero-wrapper container">
         <nav>
-            <a href="/" class="brand">
+            <a href="./" class="brand">
                 silence<span>!</span>
             </a>
             <div class="nav-actions">
@@ -2326,10 +2350,10 @@
 
         <section class="hero">
             <h1>
-                <span class="hero-anim hero-delay-1" style="display: inline-block;">Mute your mic</span> <br>
-                <span class="hero-anim hero-delay-2" style="display: inline-block;">in <span class="highlight">every app.</span></span>
+                <span class="hero-anim hero-delay-1" style="display: inline-block;">Mute your mic.</span> <br>
+                <span class="hero-anim hero-delay-2" style="display: inline-block;">Mix <span class="highlight">your apps.</span></span>
             </h1>
-            <p class="hero-sub hero-anim hero-delay-3">A Windows mic mute app that silences the microphone itself, so every app goes quiet at once.</p>
+            <p class="hero-sub hero-anim hero-delay-3">Mute your mic everywhere with one key. Scroll over an app on the Windows taskbar to change just its volume.</p>
 
             <div class="hero-actions hero-anim hero-delay-4">
                 <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" data-download-link>
@@ -2341,27 +2365,28 @@
                     Star on GitHub
                 </a>
             </div>
-            <p class="hero-facts hero-anim hero-delay-5">Free and open source · Windows 10 and 11<span data-latest-version></span></p>
+            <p class="hero-facts hero-anim hero-delay-5"><strong data-latest-version>silence! 3.0</strong> · Free and open source · <span style="white-space: nowrap">Windows 10 and 11</span></p>
 
             <div class="desk hero-anim hero-delay-6" id="desk">
                 <div class="desk-bar">
                     <button type="button" class="desk-key" id="desk-key" aria-pressed="false" aria-label="Mute the demo microphone">
                         <span class="desk-keycap" aria-hidden="true">M</span>
                         <span class="desk-key-text" aria-hidden="true">
-                            <b class="for-keys">Press M</b><span class="for-keys">or click anywhere here</span>
-                            <b class="for-touch">Tap to mute</b><span class="for-touch">sound on for the full effect</span>
+                            <b class="for-keys">Press M to mute</b><span class="for-keys">Scroll over an app for volume</span>
+                            <b class="for-touch">Tap to mute</b><span class="for-touch">Swipe across an app below</span>
                         </span>
                     </button>
                     <span class="ov th-custom pair-fluent is-live desk-ov" data-ov-text="Microphone muted|Microphone on" aria-hidden="true"><span class="ov-box"><span class="ov-ico"></span></span><span class="ov-label">Microphone on</span></span>
-                    <span class="desk-status" id="desk-status">Every app hears you</span>
+                    <span class="desk-status" id="desk-status">All apps hear you</span>
                 </div>
-                <div class="desk-apps" aria-hidden="true">
+                <p class="desk-volume-touch">Swipe across an app to change its volume.</p>
+                <div class="desk-apps" role="group" aria-label="Try per-app volume. Scroll, drag horizontally or use the arrow keys.">
                     <div class="desk-app" style="--tone: var(--pop-purple);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.317 4.37a19.8 19.8 0 0 0-4.885-1.515a.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.3 18.3 0 0 0-5.487 0a13 13 0 0 0-.617-1.25a.08.08 0 0 0-.079-.037A19.7 19.7 0 0 0 3.677 4.37a.1.1 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.08.08 0 0 0 .031.057a19.9 19.9 0 0 0 5.993 3.03a.08.08 0 0 0 .084-.028a14 14 0 0 0 1.226-1.994a.076.076 0 0 0-.041-.106a13 13 0 0 1-1.872-.892a.077.077 0 0 1-.008-.128a10 10 0 0 0 .372-.292a.07.07 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.07.07 0 0 1 .078.01q.181.149.373.292a.077.077 0 0 1-.006.127a12.3 12.3 0 0 1-1.873.892a.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.08.08 0 0 0 .084.028a19.8 19.8 0 0 0 6.002-3.03a.08.08 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.06.06 0 0 0-.031-.03M8.02 15.33c-1.182 0-2.157-1.085-2.157-2.419c0-1.333.956-2.419 2.157-2.419c1.21 0 2.176 1.096 2.157 2.42c0 1.333-.956 2.418-2.157 2.418m7.975 0c-1.183 0-2.157-1.085-2.157-2.419c0-1.333.955-2.419 2.157-2.419c1.21 0 2.176 1.096 2.157 2.42c0 1.333-.946 2.418-2.157 2.418"/></svg>Discord</span><canvas class="desk-wave"></canvas></div>
                     <div class="desk-app" style="--tone: var(--pop-blue);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.625 8.127q-.55 0-1.025-.205t-.832-.563t-.563-.832T18 5.502q0-.54.205-1.02t.563-.837q.357-.358.832-.563q.474-.205 1.025-.205q.54 0 1.02.205t.837.563q.358.357.563.837t.205 1.02q0 .55-.205 1.025t-.563.832q-.357.358-.837.563t-1.02.205m0-3.75q-.469 0-.797.328t-.328.797t.328.797t.797.328t.797-.328t.328-.797t-.328-.797t-.797-.328M24 10.002v5.578q0 .774-.293 1.46t-.803 1.194q-.51.51-1.195.803q-.686.293-1.459.293q-.445 0-.908-.105q-.463-.106-.85-.329q-.293.95-.855 1.729t-1.319 1.336t-1.67.861t-1.898.305q-1.148 0-2.162-.398q-1.014-.399-1.805-1.102t-1.312-1.664t-.674-2.086h-5.8q-.411 0-.704-.293T0 16.881V6.873q0-.41.293-.703t.703-.293h8.59q-.34-.715-.34-1.5q0-.727.275-1.365q.276-.639.75-1.114q.475-.474 1.114-.75q.638-.275 1.365-.275t1.365.275t1.114.75q.474.475.75 1.114q.275.638.275 1.365t-.275 1.365q-.276.639-.75 1.113q-.475.475-1.114.75q-.638.276-1.365.276q-.188 0-.375-.024q-.188-.023-.375-.058v1.078h10.875q.469 0 .797.328t.328.797M12.75 2.373q-.41 0-.78.158q-.368.158-.638.434q-.27.275-.428.639q-.158.363-.158.773t.158.78q.159.368.428.638q.27.27.639.428t.779.158t.773-.158q.364-.159.64-.428q.274-.27.433-.639t.158-.779t-.158-.773q-.159-.364-.434-.64q-.275-.275-.639-.433q-.363-.158-.773-.158M6.937 9.814h2.25V7.94H2.814v1.875h2.25v6h1.875zm10.313 7.313v-6.75H12v6.504q0 .41-.293.703t-.703.293H8.309q.152.809.556 1.5q.405.691.985 1.19q.58.497 1.318.779q.738.281 1.582.281q.926 0 1.746-.352q.82-.351 1.436-.966q.615-.616.966-1.43q.352-.815.352-1.752m5.25-1.547v-5.203h-3.75v6.855q.305.305.691.452q.387.146.809.146q.469 0 .879-.176q.41-.175.715-.48q.304-.305.48-.715t.176-.879"/></svg>Teams</span><canvas class="desk-wave"></canvas></div>
                     <div class="desk-app" style="--tone: var(--pop-green);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M1.984 7.506v6.74c.006 1.524 1.361 2.75 3.014 2.745h10.693c.303 0 .549-.225.549-.498v-6.74c-.008-1.523-1.363-2.75-3.014-2.744H2.531c-.302 0-.547.224-.547.497m14.936 2.63l4.416-2.963c.383-.292.68-.219.68.309v9.036c0 .601-.363.528-.68.309L16.92 13.87z"/></svg>Zoom</span><canvas class="desk-wave"></canvas></div>
-                    <div class="desk-app" style="--tone: var(--pop-yellow);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5.53 2.13L0 7.75h5.53zm.398 0v5.62h7.608v3.65l5.47-4.45c-.014-1.22.031-2.25-.025-3.46c-.148-1.09-1.287-1.47-2.236-1.36zM23.1 4.32c-.802.295-1.358.995-2.047 1.49c-2.506 2.05-4.982 4.12-7.468 6.19c3.025 2.59 6.04 5.18 9.065 7.76c1.218.671 1.428-.814 1.328-1.64v-13a.83.83 0 0 0-.877-.825zM.038 8.15v7.7h5.53v-7.7zm13.577 8.1H6.008v5.62c3.864-.006 7.737.011 11.58-.009c1.02-.07 1.618-1.12 1.468-2.07v-2.51l-5.47-4.68v3.65zm-13.577 0c.02 1.44-.041 2.88.033 4.31c.162.948 1.158 1.43 2.047 1.31h3.464v-5.62z"/></svg>Google Meet</span><canvas class="desk-wave"></canvas></div>
+                    <div class="desk-app" style="--tone: var(--pop-yellow);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5.53 2.13L0 7.75h5.53zm.398 0v5.62h7.608v3.65l5.47-4.45c-.014-1.22.031-2.25-.025-3.46c-.148-1.09-1.287-1.47-2.236-1.36zM23.1 4.32c-.802.295-1.358.995-2.047 1.49c-2.506 2.05-4.982 4.12-7.468 6.19c3.025 2.59 6.04 5.18 9.065 7.76c1.218.671 1.428-.814 1.328-1.64v-13a.83.83 0 0 0-.877-.825zM.038 8.15v7.7h5.53v-7.7zm13.577 8.1H6.008v5.62c3.864-.006 7.737.011 11.58-.009c1.02-.07 1.618-1.12 1.468-2.07v-2.51l-5.47-4.68v3.65zm-13.577 0c.02 1.44-.041 2.88.033 4.31c.162.948 1.158 1.43 2.047 1.31h3.464v-5.62z"/></svg>Meet</span><canvas class="desk-wave"></canvas></div>
                     <div class="desk-app" style="--tone: var(--pop-orange);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 24C5.383 24 0 18.617 0 12S5.383 0 12 0s12 5.383 12 12s-5.383 12-12 12m0-22.891C5.995 1.109 1.11 5.995 1.11 12S5.995 22.89 12 22.89S22.89 18.005 22.89 12S18.005 1.109 12 1.109M6.182 5.99c.352-1.698 1.503-3.229 3.05-3.996c-.269.273-.595.483-.844.78c-1.02 1.1-1.48 2.692-1.199 4.156c.355 2.235 2.455 4.06 4.732 4.028c1.765.079 3.485-.937 4.348-2.468c1.848.063 3.645 1.017 4.7 2.548c.54.799.962 1.736.991 2.711c-.342-1.295-1.202-2.446-2.375-3.095a4.9 4.9 0 0 0-3.772-.425c-1.56.448-2.849 1.723-3.293 3.293c-.377 1.25-.216 2.628.377 3.772c-.825 1.429-2.315 2.449-3.932 2.756c-1.244.261-2.551.059-3.709-.464c1.036.302 2.161.355 3.191-.011a4.91 4.91 0 0 0 3.024-2.935c.556-1.49.345-3.261-.591-4.54c-.7-1.007-1.803-1.717-3.002-1.969c-.38-.068-.764-.098-1.148-.134c-.611-1.231-.834-2.66-.528-3.996z"/></svg>OBS</span><canvas class="desk-wave"></canvas></div>
-                    <div class="desk-app" style="--tone: var(--pop-pink);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M10.6669 6.13443L10.165 5.77922C9.44862 5.27225 8.59264 5 7.71504 5H7.10257C6.69838 5 6.29009 5.02549 5.90915 5.16059C3.52645 6.00566 1.88749 9.09504 2.00604 16.1026C2.02992 17.5145 2.3603 19.075 3.63423 19.6842C4.03121 19.8741 4.49667 20 5.02671 20C5.66273 20 6.1678 19.8187 6.55763 19.5632C6.96641 19.2953 7.32633 18.9471 7.68612 18.599C8.13071 18.1688 8.57511 17.7389 9.11125 17.4609C9.69519 17.1581 10.3434 17 11.0011 17H12.9989C13.6566 17 14.3048 17.1581 14.8888 17.4609C15.4249 17.7389 15.8693 18.1688 16.3139 18.599C16.6737 18.9471 17.0336 19.2953 17.4424 19.5632C17.8322 19.8187 18.3373 20 18.9733 20C19.5033 20 19.9688 19.8741 20.3658 19.6842C21.6397 19.075 21.9701 17.5145 21.994 16.1026C22.1125 9.09503 20.4735 6.00566 18.0908 5.16059C17.7099 5.02549 17.3016 5 16.8974 5H16.2849C15.4074 5 14.5514 5.27225 13.8351 5.77922L13.3332 6.13441C12.9434 6.41029 12.4776 6.55844 12 6.55844C11.5225 6.55844 11.0567 6.41029 10.6669 6.13443ZM16.75 9C17.1642 9 17.5 9.33579 17.5 9.75C17.5 10.1642 17.1642 10.5 16.75 10.5C16.3358 10.5 16 10.1642 16 9.75C16 9.33579 16.3358 9 16.75 9ZM7.5 9.25C7.91421 9.25 8.25 9.58579 8.25 10V10.75H9C9.41421 10.75 9.75 11.0858 9.75 11.5C9.75 11.9142 9.41421 12.25 9 12.25H8.25V13C8.25 13.4142 7.91421 13.75 7.5 13.75C7.08579 13.75 6.75 13.4142 6.75 13V12.25H6C5.58579 12.25 5.25 11.9142 5.25 11.5C5.25 11.0858 5.58579 10.75 6 10.75H6.75V10C6.75 9.58579 7.08579 9.25 7.5 9.25ZM19 11.25C19 11.6642 18.6642 12 18.25 12C17.8358 12 17.5 11.6642 17.5 11.25C17.5 10.8358 17.8358 10.5 18.25 10.5C18.6642 10.5 19 10.8358 19 11.25ZM15.25 12C15.6642 12 16 11.6642 16 11.25C16 10.8358 15.6642 10.5 15.25 10.5C14.8358 10.5 14.5 10.8358 14.5 11.25C14.5 11.6642 14.8358 12 15.25 12ZM17.5 12.75C17.5 12.3358 17.1642 12 16.75 12C16.3358 12 16 12.3358 16 12.75C16 13.1642 16.3358 13.5 16.75 13.5C17.1642 13.5 17.5 13.1642 17.5 12.75Z"/></svg>Your game</span><canvas class="desk-wave"></canvas></div>
+                    <div class="desk-app" style="--tone: var(--pop-pink);"><span class="desk-app-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M10.6669 6.13443L10.165 5.77922C9.44862 5.27225 8.59264 5 7.71504 5H7.10257C6.69838 5 6.29009 5.02549 5.90915 5.16059C3.52645 6.00566 1.88749 9.09504 2.00604 16.1026C2.02992 17.5145 2.3603 19.075 3.63423 19.6842C4.03121 19.8741 4.49667 20 5.02671 20C5.66273 20 6.1678 19.8187 6.55763 19.5632C6.96641 19.2953 7.32633 18.9471 7.68612 18.599C8.13071 18.1688 8.57511 17.7389 9.11125 17.4609C9.69519 17.1581 10.3434 17 11.0011 17H12.9989C13.6566 17 14.3048 17.1581 14.8888 17.4609C15.4249 17.7389 15.8693 18.1688 16.3139 18.599C16.6737 18.9471 17.0336 19.2953 17.4424 19.5632C17.8322 19.8187 18.3373 20 18.9733 20C19.5033 20 19.9688 19.8741 20.3658 19.6842C21.6397 19.075 21.9701 17.5145 21.994 16.1026C22.1125 9.09503 20.4735 6.00566 18.0908 5.16059C17.7099 5.02549 17.3016 5 16.8974 5H16.2849C15.4074 5 14.5514 5.27225 13.8351 5.77922L13.3332 6.13441C12.9434 6.41029 12.4776 6.55844 12 6.55844C11.5225 6.55844 11.0567 6.41029 10.6669 6.13443ZM16.75 9C17.1642 9 17.5 9.33579 17.5 9.75C17.5 10.1642 17.1642 10.5 16.75 10.5C16.3358 10.5 16 10.1642 16 9.75C16 9.33579 16.3358 9 16.75 9ZM7.5 9.25C7.91421 9.25 8.25 9.58579 8.25 10V10.75H9C9.41421 10.75 9.75 11.0858 9.75 11.5C9.75 11.9142 9.41421 12.25 9 12.25H8.25V13C8.25 13.4142 7.91421 13.75 7.5 13.75C7.08579 13.75 6.75 13.4142 6.75 13V12.25H6C5.58579 12.25 5.25 11.9142 5.25 11.5C5.25 11.0858 5.58579 10.75 6 10.75H6.75V10C6.75 9.58579 7.08579 9.25 7.5 9.25ZM19 11.25C19 11.6642 18.6642 12 18.25 12C17.8358 12 17.5 11.6642 17.5 11.25C17.5 10.8358 17.8358 10.5 18.25 10.5C18.6642 10.5 19 10.8358 19 11.25ZM15.25 12C15.6642 12 16 11.6642 16 11.25C16 10.8358 15.6642 10.5 15.25 10.5C14.8358 10.5 14.5 10.8358 14.5 11.25C14.5 11.6642 14.8358 12 15.25 12ZM17.5 12.75C17.5 12.3358 17.1642 12 16.75 12C16.3358 12 16 12.3358 16 12.75C16 13.1642 16.3358 13.5 16.75 13.5C17.1642 13.5 17.5 13.1642 17.5 12.75Z"/></svg>Game</span><canvas class="desk-wave"></canvas></div>
                 </div>
             </div>
         </section>
@@ -2381,7 +2406,7 @@
                     <span class="bind-keys"><span class="readout-key">Mouse 4</span></span>
                 </div>
                 <div class="bind">
-                    <span class="bind-label">Force mute</span>
+                    <span class="bind-label">Hold to dim output</span>
                     <span class="bind-keys"><span class="readout-key">F23</span></span>
                 </div>
                 <div class="bind">
@@ -2393,14 +2418,14 @@
                     <span class="bind-keys"><span class="readout-key">Alt</span><span class="readout-key">Shift</span><span class="readout-key">V</span></span>
                 </div>
                 <div class="bind is-prev">
-                    <span class="bind-label">Open Settings</span>
+                    <span class="bind-label">Show now playing</span>
                     <span class="bind-keys"><span class="readout-key">Win</span><span class="readout-key">/</span></span>
                 </div>
             </div>
             <div class="showcase-copy">
                 <p class="showcase-kicker">Global hotkeys</p>
-                <h3>Every action gets its own key.</h3>
-                <p>Keyboard, mouse, or controller. Works from any window.</p>
+                <h3>Put your mixer on a hotkey.</h3>
+                <p>Dim the sound while you hold a key, skip a track or mute every app except the one you’re using.</p>
             </div>
         </article>
 
@@ -2458,8 +2483,8 @@
             </div>
             <div class="showcase-copy">
                 <p class="showcase-kicker">Gamepad support</p>
-                <h3>Your controller is a mute button now.</h3>
-                <p>Any button or combo. Xbox, PlayStation, even wheels.</p>
+                <h3>Switch to headphones from the couch.</h3>
+                <p>Bind a controller combo to switch outputs, adjust the volume or mute your mic without putting the gamepad down.</p>
             </div>
         </article>
 
@@ -2575,11 +2600,11 @@
 
         <h2 class="features-heading">Also in the box.</h2>
         <ul class="also-list">
-            <li><iconify-icon icon="solar:bolt-bold-duotone"></iconify-icon><div><b>Settings apply instantly</b><span>No Save buttons. Ever.</span></div></li>
+            <li><iconify-icon icon="solar:bolt-bold-duotone"></iconify-icon><div><b>Live theme previews</b><span>Try Neon in your own colors</span></div></li>
             <li><iconify-icon icon="solar:power-bold-duotone"></iconify-icon><div><b>Start with Windows</b><span>Straight to the tray</span></div></li>
             <li><iconify-icon icon="solar:refresh-circle-bold-duotone"></iconify-icon><div><b>Auto-updates</b><span>Right from the app</span></div></li>
             <li><iconify-icon icon="solar:user-check-bold-duotone"></iconify-icon><div><b>Unmute on return</b><span>Auto-mute can undo itself</span></div></li>
-            <li><iconify-icon icon="solar:palette-bold-duotone"></iconify-icon><div><b>Mica design</b><span>Feels at home on Windows 11</span></div></li>
+            <li><iconify-icon icon="solar:headphones-round-sound-bold"></iconify-icon><div><b>Bluetooth stereo</b><span>Block Hands-Free if you use a separate mic</span></div></li>
             <li><iconify-icon icon="solar:ruler-cross-pen-bold-duotone"></iconify-icon><div><b>Overlay your way</b><span>Position, size, opacity, corners</span></div></li>
             <li><iconify-icon icon="solar:music-note-2-bold-duotone"></iconify-icon><div><b>Now playing</b><span>Cover art, track and artist</span></div></li>
             <li><iconify-icon icon="mdi:github"></iconify-icon><div><b>Free and open source</b><span>Apache 2.0, forever</span></div></li>
@@ -2644,8 +2669,8 @@
             </div>
             <div class="cta-content-wrapper has-footer">
                 <div class="cta-main">
-                    <h2 class="cta-animate cta-delay-1">Drop the janky scripts.</h2>
-                    <p class="cta-animate cta-delay-2">One clean utility. Zero bloat. Total control.</p>
+                    <h2 class="cta-animate cta-delay-1">Get silence! 3.0 for Windows.</h2>
+                    <p class="cta-animate cta-delay-2">Use mic controls, volume controls or both.</p>
                     <div class="cta-animate cta-delay-3">
                         <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" data-download-link>
                             Download silence!
@@ -2656,7 +2681,7 @@
                     <div class="site-footer-top">
                         <div class="site-footer-brand">
                             <a href="/" class="brand">silence<span>!</span></a>
-                            <p>Mute your mic in every app. A free mic mute app for Windows 10 and 11.</p>
+                            <p>Mic mute, per-app volume and playback controls for Windows 10 and 11.</p>
                         </div>
                         <div class="site-footer-cols">
                             <div>
@@ -2831,6 +2856,7 @@
             const WAVE_SAMPLES = 80;
             const waves = Array.from(document.querySelectorAll('.desk-wave')).map((canvas) => ({
                 canvas,
+                level: 80,
                 ctx: canvas.getContext('2d'),
                 tone: getComputedStyle(canvas.parentElement).getPropertyValue('--tone').trim() || '#fafaf9',
                 width: 0,
@@ -2879,12 +2905,12 @@
             };
 
             const drawWaves = () => {
-                waves.forEach(({ ctx, width, height, tone }) => {
+                waves.forEach(({ ctx, width, height, tone, level }) => {
                     ctx.clearRect(0, 0, width, height);
                     let x = width - WAVE_BAR + WAVE_PITCH - waveOffset;
                     for (let i = samples.length - 1; i >= 0 && x > -WAVE_BAR; i--, x -= WAVE_PITCH) {
                         const value = samples[i];
-                        const bar = value < 0 ? 2 : Math.max(2, value * height);
+                        const bar = value < 0 ? 2 : Math.max(2, value * height * level / 100);
                         ctx.fillStyle = value < 0 ? 'rgba(250, 250, 249, 0.22)' : tone;
                         ctx.beginPath();
                         if (ctx.roundRect) ctx.roundRect(x, (height - bar) / 2, WAVE_BAR, bar, 1.5);
@@ -2923,7 +2949,7 @@
                 if (!desk) return;
                 desk.classList.toggle('is-muted', !live);
                 deskKey.setAttribute('aria-pressed', String(!live));
-                deskStatus.textContent = live ? 'Every app hears you' : 'Every app hears silence';
+                deskStatus.textContent = live ? 'All apps hear you' : 'Muted in all apps';
                 if (reduceMotion) {
                     fillSamples();
                     drawWaves();
@@ -2970,7 +2996,57 @@
                     }).observe(desk);
                 }
 
-                desk.addEventListener('click', () => {
+                waves.forEach((wave) => {
+                    const app = wave.canvas.parentElement;
+                    app.tabIndex = 0;
+                    app.setAttribute('role', 'slider');
+                    app.setAttribute('aria-label', app.querySelector('.desk-app-head').textContent + ' volume');
+                    let hideTimer;
+                    const setLevel = (value, show = true) => {
+                        wave.level = Math.max(0, Math.min(100, Math.round(value)));
+                        app.setAttribute('aria-valuenow', wave.level);
+                        app.setAttribute('aria-valuetext', wave.level + '%');
+                        if (!show) return;
+                        takeOver();
+                        app.classList.add('adjusting');
+                        clearTimeout(hideTimer);
+                        hideTimer = setTimeout(() => app.classList.remove('adjusting'), 1100);
+                        drawWaves();
+                    };
+                    setLevel(wave.level, false);
+                    app.addEventListener('wheel', (event) => {
+                        if (event.ctrlKey || event.metaKey || !event.deltaY) return;
+                        const step = Math.sign(event.deltaY) * 4;
+                        if (step > 0 ? wave.level === 0 : wave.level === 100) return;
+                        event.preventDefault();
+                        setLevel(wave.level - step);
+                    }, { passive: false });
+                    app.addEventListener('keydown', (event) => {
+                        const levels = {
+                            Home: 0, End: 100, PageDown: wave.level - 10, PageUp: wave.level + 10,
+                            ArrowLeft: wave.level - 4, ArrowDown: wave.level - 4,
+                            ArrowRight: wave.level + 4, ArrowUp: wave.level + 4,
+                        };
+                        if (!Object.hasOwn(levels, event.key)) return;
+                        event.preventDefault();
+                        setLevel(levels[event.key]);
+                    });
+                    let drag;
+                    app.addEventListener('pointerdown', (event) => {
+                        if (!event.isPrimary || event.button !== 0) return;
+                        drag = { x: event.clientX, level: wave.level };
+                        app.setPointerCapture(event.pointerId);
+                        setLevel(wave.level);
+                    });
+                    app.addEventListener('pointermove', (event) => {
+                        if (!drag || !app.hasPointerCapture(event.pointerId)) return;
+                        setLevel(drag.level + (event.clientX - drag.x) * 100 / app.clientWidth);
+                    });
+                    app.addEventListener('lostpointercapture', () => { drag = null; });
+                });
+
+                desk.addEventListener('click', (event) => {
+                    if (event.target.closest('.desk-apps, .desk-volume-touch')) return;
                     takeOver();
                     toggleMic(true);
                 });

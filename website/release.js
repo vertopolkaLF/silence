@@ -28,13 +28,15 @@
         const release = await response.json();
         if (release.draft || release.prerelease || !/^v?\d+\.\d+\.\d+$/.test(release.tag_name)) return;
         const version = release.tag_name.replace(/^v/, '');
+        if (Number(version.split('.')[0]) >= 3) {
+            document.querySelectorAll('[data-latest-version]').forEach(el => {
+                el.textContent = 'silence! ' + version;
+            });
+        }
         const arch = await windowsArch();
         const name = 'silence-' + version + '-windows-' + arch + '-setup.exe';
         const installer = release.assets.find(asset => asset.name === name);
         if (!installer) return;
-        document.querySelectorAll('[data-latest-version]').forEach(el => {
-            el.textContent = ' · v' + version;
-        });
         document.querySelectorAll('[data-download-link]').forEach(link => {
             link.href = installer.browser_download_url;
         });
