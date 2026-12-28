@@ -170,6 +170,9 @@ impl SettingsApp {
             config_save_task: None,
             _tasks: Vec::new(),
         };
+        if std::env::args().any(|arg| arg == "--dual-output") {
+            app.nav.select_section(SettingsTab::VolumeWheel, "volume-dual");
+        }
         app._tasks.extend(live::start(window, cx));
         if debug_arg("--hotkey-picker").is_some() {
             app.hotkey_modal_request = Some(HotkeyModalRequest::Add {
@@ -547,7 +550,7 @@ pub(crate) fn debug_arg(prefix: &str) -> Option<String> {
 }
 
 fn settings_should_open_volume() -> bool {
-    std::env::args().any(|arg| arg == "--volume")
+    std::env::args().any(|arg| arg == "--volume" || arg == "--dual-output")
 }
 
 fn settings_should_open_devices() -> bool {

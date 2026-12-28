@@ -1,0 +1,12 @@
+.OPTION EXPLICIT
+.Set CabinetNameTemplate=SilenceAudio-unsigned.cab
+.Set DiskDirectoryTemplate=.
+.Set CompressionType=MSZIP
+.Set MaxDiskSize=0
+.Set Cabinet=on
+.Set Compress=on
+.Set DestinationDir=SilenceAudio
+package\SilenceAudio.inf
+package\SilenceAudio.sys
+package\SilenceAudio.cat
+SilenceAudio.pdb

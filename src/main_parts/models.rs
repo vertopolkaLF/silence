@@ -2202,6 +2202,8 @@ impl Default for MusicConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VolumeConfig {
     #[serde(default)]
+    pub dual: dual_output::Config,
+    #[serde(default)]
     pub wheel: VolumeWheelConfig,
     #[serde(default)]
     pub clicks: VolumeClicksConfig,
@@ -2223,6 +2225,7 @@ pub struct VolumeConfig {
 impl Default for VolumeConfig {
     fn default() -> Self {
         Self {
+            dual: Default::default(),
             wheel: VolumeWheelConfig::default(),
             clicks: VolumeClicksConfig::default(),
             tray_icon: VolumeTrayIconConfig::default(),

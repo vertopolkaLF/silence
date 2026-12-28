@@ -1,2 +1,4 @@
 website/** linguist-vendored
 docs/** linguist-vendored
+driver/*.patch text eol=lf -whitespace
+driver/*.inf text eol=crlf

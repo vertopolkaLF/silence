@@ -1,4 +1,5 @@
 //! Volume pages. Each one is its own file so the controls can land separately.
+pub(crate) mod dual;
 pub(crate) mod music;
 pub(crate) mod osd;
 pub(crate) mod tray_icon;
@@ -24,6 +25,7 @@ struct NumberDraft {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) dual: dual::State,
     /// Preview playback for the volume tick. The sink is the shared one.
     pub(crate) preview: PreviewState,
     numbers: HashMap<String, NumberDraft>,

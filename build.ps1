@@ -290,7 +290,14 @@ try {
             Copy-PortableApp -SourceExe $builtExe -PortableDir $portableDir -ZipPath $zipPath
 
             Write-Step "Building NSIS installer for $arch"
-            Invoke-Checked -FilePath $makensis -Arguments @(
+            $defines = @()
+            if ($arch -eq 'x64' -and $env:SILENCE_SIGNED_DRIVER) {
+                $driverDir = (Resolve-Path -LiteralPath $env:SILENCE_SIGNED_DRIVER).Path
+                & "$repoRoot\driver\verify-package.ps1" -Package $driverDir
+                & "$repoRoot\driver\build-helper.ps1" -OutputDir "$stagingRoot\driver"
+                $defines = @("/DSILENCE_DRIVER=$driverDir", "/DSILENCE_HELPER=$stagingRoot\driver\SilenceAudioSetup.exe")
+            }
+            Invoke-Checked -FilePath $makensis -Arguments (@(
                 "/V2",
                 "/DVERSION=$($package.Version)",
                 "/DVI_VERSION=$viVersion",
@@ -298,8 +305,8 @@ try {
                 "/DSOURCE_EXE=$builtExe",
                 "/DOUT_FILE=$finalInstallerPath",
                 "/DICON=$(Join-Path $repoRoot 'assets\app.ico')",
-                (Join-Path $repoRoot "installer\silence.nsi")
-            )
+                "/DDRIVER_NOTICE=$repoRoot\driver\MS-PL.txt"
+            ) + $defines + @( (Join-Path $repoRoot "installer\silence.nsi") ))
         }
         catch {
             $failures.Add("${arch}: $($_.Exception.Message)")

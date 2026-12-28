@@ -874,6 +874,7 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     sync_microphone_module(microphone_was_enabled);
     if !hwnd.0.is_null() {
         // Tray process only; the settings process has no OSD.
+        dual_output::sync();
         apply_volume_osd_config(config, osd_was_pinned);
         if handsfree_block_changed {
             queue_bluetooth_handsfree_sync();
@@ -933,6 +934,7 @@ fn sync_microphone_module(was_enabled: bool) {
 }
 
 fn normalize_volume_config(volume: &mut VolumeConfig) {
+    volume.dual.normalize();
     volume.wheel.step_percent = volume.wheel.step_percent.clamp(1, 100);
     volume.tray_icon.custom_color = normalize_hex_color(&volume.tray_icon.custom_color)
         .unwrap_or_else(default_volume_tray_color);

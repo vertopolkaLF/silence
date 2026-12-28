@@ -129,6 +129,7 @@ use windows::{
 mod audio_devices;
 #[cfg(test)]
 mod background_bench;
+mod dual_output;
 mod bt_media;
 mod gpui_overlay;
 mod native_overlay;

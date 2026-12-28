@@ -399,7 +399,7 @@ pub fn set_default_comm_device(device_id: &str) -> Result<()> {
     set_default_roles(device_id, &[eCommunications])
 }
 
-fn set_default_roles(device_id: &str, roles: &[ERole]) -> Result<()> {
+pub(crate) fn set_default_roles(device_id: &str, roles: &[ERole]) -> Result<()> {
     let device_id = crate::wide(device_id);
     unsafe {
         let policy: crate::IPolicyConfig =

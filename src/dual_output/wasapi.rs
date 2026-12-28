@@ -1,0 +1,608 @@
+//! One event-driven MTA for loopback and both render clients. Let shared-mode
+//! WASAPI convert endpoint formats. The mixer always sees stereo float at 48 kHz.
+use super::{
+    Route,
+    calibration::Probe,
+    dsp::{Clock, Frame, History, Limiter, MS, Mix, OUTPUT_LATENCY, RATE},
+};
+use anyhow::{Context, Result, ensure};
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+        Media::Audio::*,
+        System::{
+            Com::CLSCTX_ALL,
+            Threading::{
+                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+                WaitForSingleObject,
+            },
+        },
+    },
+    core::{Interface, PCWSTR, w},
+};
+
+struct Event(HANDLE);
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Optional integration check. Negotiate all the streams concurrently without
+/// starting them, reading any samples, playing sounds or changing device state.
+#[test]
+#[ignore = "requires SILENCE_TEST_OUTPUTS with comma-separated endpoint names, source first"]
+fn negotiate_speaker_pair() -> Result<()> {
+    let _com = crate::ComApartment::join_mta()?;
+    let names = std::env::var("SILENCE_TEST_OUTPUTS")?;
+    let devices = crate::render_devices()?;
+    let event = Event(unsafe { CreateEventW(None, false, false, None)? });
+    let mut outputs = Vec::new();
+    let mut loopback = None;
+    for (i, name) in names.split(',').enumerate() {
+        let device = devices
+            .iter()
+            .find(|d| d.name.contains(name) || d.system_name.contains(name))
+            .with_context(|| format!("missing {name}"))?;
+        let endpoint = render_device(&device.id)?;
+        eprintln!("Negotiating {} ({})", device.name, device.system_name);
+        outputs.push(Render::open(&endpoint, &event).context("open renderer")?);
+        if i == 0 {
+            loopback = Some(
+                Stream::open(&endpoint, AUDCLNT_STREAMFLAGS_LOOPBACK, None)
+                    .context("open loopback")?,
+            );
+        }
+    }
+    ensure!(
+        (2..=3).contains(&outputs.len()),
+        "expected a source and one or two outputs"
+    );
+    assert!(loopback.is_some());
+    Ok(())
+}
+
+struct AudioPriority(Option<HANDLE>);
+impl Drop for AudioPriority {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+        }
+    }
+}
+
+struct Stream(IAudioClient);
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Stop();
+        }
+    }
+}
+
+impl Stream {
+    fn open(device: &IMMDevice, flags: u32, event: Option<&Event>) -> Result<Self> {
+        let format = WAVEFORMATEX {
+            wFormatTag: 3,
+            nChannels: 2,
+            nSamplesPerSec: RATE as u32,
+            nAvgBytesPerSec: RATE as u32 * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        let mut flags =
+            flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if event.is_some() {
+            flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        }
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600_000, 0, &format, None)?;
+            if let Some(event) = event {
+                client.SetEventHandle(event.0)?;
+            }
+            Ok(Self(client))
+        }
+    }
+}
+
+pub(super) struct Capture {
+    reader: IAudioCaptureClient,
+    _stream: Stream,
+}
+
+impl Capture {
+    pub fn open(device: &IMMDevice, loopback: bool) -> Result<Self> {
+        let stream = Stream::open(
+            device,
+            if loopback {
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+            } else {
+                0
+            },
+            None,
+        )?;
+        unsafe {
+            let reader = stream.0.GetService()?;
+            stream.0.Start()?;
+            Ok(Self {
+                reader,
+                _stream: stream,
+            })
+        }
+    }
+
+    pub fn drain(&self, mut push: impl FnMut(Frame)) -> Result<bool> {
+        let mut discontinuity = false;
+        unsafe {
+            while self.reader.GetNextPacketSize()? > 0 {
+                let (mut data, mut n, mut flags) = (std::ptr::null_mut(), 0, 0);
+                self.reader
+                    .GetBuffer(&mut data, &mut n, &mut flags, None, None)?;
+                discontinuity |= flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
+                let silent = data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                for i in 0..n as usize {
+                    // Initialize negotiated exactly two IEEE float samples per frame.
+                    let sample = if silent {
+                        [0.; 2]
+                    } else {
+                        data.cast::<Frame>().add(i).read_unaligned()
+                    };
+                    push(sample.map(|x| if x.is_finite() { x } else { 0. }));
+                }
+                self.reader.ReleaseBuffer(n)?;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(discontinuity)
+    }
+}
+
+pub(super) fn render_device(id: &str) -> Result<IMMDevice> {
+    let enumerator = crate::audio_device_enumerator()?;
+    let wide = crate::wide(id);
+    unsafe {
+        let device = enumerator.GetDevice(PCWSTR(wide.as_ptr()))?;
+        let endpoint: IMMEndpoint = device.cast()?;
+        ensure!(
+            endpoint.GetDataFlow()? == eRender && device.GetState()? == DEVICE_STATE_ACTIVE,
+            "inactive output"
+        );
+        ensure!(
+            crate::endpoint_device_id(&device)?.eq_ignore_ascii_case(id),
+            "unexpected output"
+        );
+        Ok(device)
+    }
+}
+
+struct Render {
+    writer: IAudioRenderClient,
+    stream: Stream,
+    capacity: u32,
+    clock: Clock,
+    mix: Mix,
+    limiter: Limiter,
+}
+
+impl Render {
+    fn open(device: &IMMDevice, event: &Event) -> Result<Self> {
+        let stream = Stream::open(device, 0, Some(event))?;
+        unsafe {
+            let writer = stream.0.GetService()?;
+            let capacity = stream.0.GetBufferSize()?.min((30 * MS) as u32);
+            Ok(Self {
+                writer,
+                stream,
+                capacity,
+                clock: Default::default(),
+                mix: Default::default(),
+                limiter: Default::default(),
+            })
+        }
+    }
+
+    fn write_source(&self, mut signal: Option<&mut dyn FnMut() -> f32>) -> Result<()> {
+        unsafe {
+            let n = self
+                .capacity
+                .saturating_sub(self.stream.0.GetCurrentPadding()?);
+            if n > 0 {
+                let ptr = self.writer.GetBuffer(n)?.cast::<Frame>();
+                if let Some(next) = signal.as_mut() {
+                    for i in 0..n as usize {
+                        ptr.add(i).write_unaligned([next(); 2]);
+                    }
+                    self.writer.ReleaseBuffer(n, 0)?;
+                } else {
+                    self.writer
+                        .ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(
+        &mut self,
+        index: usize,
+        history: &History,
+        route: &Route,
+        master: f32,
+        probe: Option<&Probe>,
+    ) -> Result<()> {
+        let config = &route.config;
+        let speaker = &config.speakers[index];
+        let pending = unsafe { self.stream.0.GetCurrentPadding()? };
+        let frames = self.capacity.saturating_sub(pending);
+        if frames == 0 {
+            return Ok(());
+        }
+        // Sample the clock once per actual render packet, not on every
+        // unrelated event from the other speaker or the virtual client.
+        self.clock.align(
+            history.end,
+            pending as usize,
+            frames as usize,
+            OUTPUT_LATENCY,
+        );
+        self.mix.configure(
+            speaker,
+            config.crossover_hz,
+            super::dsp::delay_frames(config.offset_ms, index),
+        );
+        unsafe {
+            let ptr = self.writer.GetBuffer(frames)?.cast::<Frame>();
+            for i in 0..frames as usize {
+                let at = self.clock.advance();
+                let tone = probe.map(|p| p.sample(index, at));
+                let frame = self.mix.sample(history, at, speaker, master, tone);
+                let muted = master == 0. || (speaker.level == 0 && probe.is_none());
+                ptr.add(i)
+                    .write_unaligned(self.limiter.process(frame, muted));
+            }
+            self.writer.ReleaseBuffer(frames, 0)?;
+        }
+        Ok(())
+    }
+}
+
+// Send the clicks exactly once, to the system mix. The running tray
+// supplies the second copy with the same timing and filters as other audio.
+pub(crate) fn play_clicks(config: &super::Config) -> Result<()> {
+    let _com = crate::ComApartment::join_mta()?;
+    let event = Event(unsafe { CreateEventW(None, false, false, None)? });
+    let output = Render::open(&render_device(&config.source)?, &event)?;
+    let mut cursor = 0;
+    let mut check_at = 0;
+    let start = Instant::now();
+    while cursor < 2700 * MS {
+        if cursor >= check_at {
+            ensure!(
+                super::status(config) == super::Status::Playing,
+                "Playback changed. Try again."
+            );
+            check_at = cursor + 100 * MS;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(4),
+            "Speaker clock stopped."
+        );
+        let first = cursor == 0;
+        output.write_source(Some(&mut || {
+            let t = cursor;
+            cursor += 1;
+            click(t)
+        }))?;
+        if first {
+            unsafe {
+                output.stream.0.Start()?;
+            }
+        }
+        ensure!(
+            unsafe { WaitForSingleObject(event.0, 150) } == WAIT_OBJECT_0,
+            "Speaker clock stopped."
+        );
+    }
+    Ok(())
+}
+
+fn click(t: usize) -> f32 {
+    const SPACING: usize = 650 * MS;
+    let Some(t) = t.checked_sub(120 * MS) else {
+        return 0.;
+    };
+    let i = t % SPACING;
+    if t >= 4 * SPACING || i >= 12 * MS {
+        return 0.;
+    }
+    let phase = std::f32::consts::TAU * i as f32 / RATE as f32;
+    let envelope = (std::f32::consts::PI * i as f32 / (12 * MS) as f32)
+        .sin()
+        .powi(2);
+    0.07 * envelope * ((1100. * phase).sin() + (190. * phase).sin())
+}
+
+#[test]
+fn four_bounded_clicks_have_a_silent_tail_for_both_outputs() {
+    let mut bursts = 0;
+    let mut last = 0;
+    for frame in 0..2700 * MS {
+        let sample = click(frame);
+        assert!(sample.abs() <= 0.14);
+        if sample.abs() > 0.001 {
+            if frame - last > 20 * MS {
+                bursts += 1;
+            }
+            last = frame;
+        }
+    }
+    assert_eq!(bursts, 4);
+    assert!(last + 450 * MS < 2700 * MS);
+}
+
+pub(super) struct Graph {
+    // Drop temporary test levels first, then restore pre-pair volumes.
+    levels: Option<(super::levels::TestLevels, Instant)>,
+    playback: Option<super::levels::PlaybackLevels>,
+    input: Capture,
+    // Keep the Windows mix clock ticking even between tracks.
+    keep_alive: Render,
+    outputs: [Render; 2],
+    event: Event,
+    history: History,
+    last_packet: Instant,
+    quiet_frames: usize,
+    probe: Option<Probe>,
+    completed: bool,
+    _priority: AudioPriority,
+    _com: crate::ComApartment,
+}
+
+impl Graph {
+    // Prove the bus clock and both render clients are alive before changing
+    // any Windows defaults. Discard any frames captured during the check.
+    pub fn prime(&mut self, route: &Route) -> Result<()> {
+        let mut silent = route.clone();
+        silent.master = 0.;
+        let before = self.history.end;
+        let start = Instant::now();
+        while self.history.end - before < 60 * MS {
+            ensure!(
+                start.elapsed() < Duration::from_millis(600),
+                "Software audio clock stalled"
+            );
+            self.pump(&silent)?;
+        }
+        self.history = History::new();
+        for out in self.outputs.iter_mut() {
+            out.clock = Clock::default();
+            out.mix = Mix::default();
+        }
+        Ok(())
+    }
+
+    pub fn open(route: &Route) -> Result<Self> {
+        let com = crate::ComApartment::join_mta()?;
+        let config = &route.config;
+        ensure!(config.valid(), "invalid speaker pair");
+        let event = Event(unsafe { CreateEventW(None, false, false, None)? });
+        let source = render_device(&config.source)?;
+        ensure!(
+            !config.contains(&config.source),
+            "Cannot render into the mix source"
+        );
+        let keep_alive = Render::open(&source, &event)?;
+        let outputs = [
+            Render::open(&render_device(&config.speakers[0].id)?, &event)?,
+            Render::open(&render_device(&config.speakers[1].id)?, &event)?,
+        ];
+        let input = Capture::open(&source, true).context("open system mix")?;
+        // Prime both before starting either so their first audio packet refers
+        // to the same instant, even if one driver takes a while to initialize.
+        for render in outputs.iter().chain([&keep_alive]) {
+            render.write_source(None)?;
+        }
+        let priority =
+            AudioPriority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut 0).ok() });
+        for render in outputs.iter().chain([&keep_alive]) {
+            unsafe {
+                render.stream.0.Start()?;
+            }
+        }
+        Ok(Self {
+            levels: None,
+            playback: None,
+            input,
+            keep_alive,
+            outputs,
+            event,
+            history: History::new(),
+            last_packet: Instant::now(),
+            quiet_frames: 0,
+            probe: None,
+            completed: false,
+            _priority: priority,
+            _com: com,
+        })
+    }
+
+    pub fn bind_levels(&mut self, config: &super::Config) -> Result<()> {
+        self.playback = Some(super::levels::PlaybackLevels::open(config)?);
+        Ok(())
+    }
+
+    pub fn probe(&mut self, config: &super::Config) -> Result<()> {
+        ensure!(self.levels.is_none(), "Calibration already running");
+        // Check again on the rendering thread before touching physical
+        // volumes. New playback can start while the microphone opens.
+        ensure!(
+            self.quiet_frames >= super::levels::DRAIN_FRAMES
+                && self.last_packet.elapsed() < Duration::from_millis(100),
+            "Playback resumed before calibration"
+        );
+        self.levels = Some((super::levels::TestLevels::raise(config)?, Instant::now()));
+        self.completed = false;
+        self.probe = Some(Probe::new(self.history.end, config.offset_ms));
+        Ok(())
+    }
+
+    pub fn probing(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    pub fn probe_completed(&self) -> bool {
+        self.completed
+    }
+
+    pub fn pump(&mut self, route: &Route) -> Result<()> {
+        ensure!(
+            unsafe { WaitForSingleObject(self.event.0, 100) } == WAIT_OBJECT_0,
+            "output clock stalled"
+        );
+        if self.probe.is_none()
+            && let Some(levels) = &mut self.playback
+        {
+            levels.apply(&route.config)?;
+        }
+        self.keep_alive.write_source(None)?;
+        let before = self.history.end;
+        let mut peak = 0.0_f32;
+        let gap = self.input.drain(|frame| {
+            peak = peak.max(frame[0].abs()).max(frame[1].abs());
+            self.history.push(frame);
+        })?;
+        if gap || peak >= super::levels::QUIET {
+            self.quiet_frames = 0;
+        } else {
+            self.quiet_frames = self.quiet_frames.saturating_add(self.history.end - before);
+        }
+        // New playback mid-test: release the physical levels immediately.
+        if self
+            .levels
+            .as_ref()
+            .is_some_and(|(levels, _)| gap || peak >= super::levels::QUIET || levels.interrupted())
+        {
+            self.levels = None;
+            self.probe = None;
+            return Ok(());
+        }
+        // The last sweep ends at 2.45s plus up to 300 ms of correction. Restore while the mixer is still
+        // emitting silence, before releasing the regular playback path.
+        if self
+            .levels
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(2900))
+            || route.master == 0.
+        {
+            self.levels = None;
+        }
+        if before != self.history.end {
+            self.last_packet = Instant::now();
+        }
+        ensure!(
+            self.last_packet.elapsed() < Duration::from_secs(1),
+            "no loopback packets"
+        );
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|p| p.finished(self.history.end))
+        {
+            self.levels = None;
+            self.probe = None;
+            self.completed = true;
+            return Ok(());
+        }
+        for (i, output) in self.outputs.iter_mut().enumerate() {
+            output.fill(i, &self.history, route, route.master, self.probe.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires an idle virtual output and two speakers in SILENCE_TEST_OUTPUTS"]
+fn silent_pair_clock() -> Result<()> {
+    let _com = crate::ComApartment::join_mta()?;
+    let mut config = super::Config::default();
+    let devices = crate::render_devices()?;
+    let names = std::env::var("SILENCE_TEST_OUTPUTS")?;
+    let ids = names
+        .split(',')
+        .map(|name| {
+            devices
+                .iter()
+                .find(|d| d.name.contains(name) || d.system_name.contains(name))
+                .map(|d| d.id.clone())
+                .context("missing endpoint")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(ids.len() == 3, "expected three endpoints");
+    config.source = ids[0].clone();
+    config.speakers[0].id = ids[1].clone();
+    config.speakers[1].id = ids[2].clone();
+    config.enabled = true;
+    config.managed = true;
+    if super::bridge::check(&config)? {
+        ensure!(!super::bridge::mixer_running(), "Mixer is running");
+    }
+    let route = Route {
+        config,
+        current: String::new(),
+        master: 0.,
+    };
+    let mut graph = Graph::open(&route)?;
+    graph.prime(&route)?;
+    // Feed a low-level marker only to the virtual device. Both physical
+    // renderers stay at zero gain. Verify samples as well as the bus clock.
+    let source = render_device(&route.config.source)?;
+    let marker = Render::open(&source, &graph.event)?;
+    let mut n = 0usize;
+    let mut signal = || {
+        n += 1;
+        if n < RATE / 3 {
+            0.002 * (std::f32::consts::TAU * 997. * n as f32 / RATE as f32).sin()
+        } else {
+            0.
+        }
+    };
+    marker.write_source(Some(&mut signal))?;
+    unsafe {
+        marker.stream.0.Start()?;
+    }
+    let before = graph.history.end;
+    let start = Instant::now();
+    let mut projection = [0f64; 2];
+    while start.elapsed() < Duration::from_millis(1300) {
+        marker.write_source(Some(&mut signal))?;
+        let from = graph.history.end;
+        graph.pump(&route)?;
+        for i in from..graph.history.end {
+            let x = graph.history.read((i - 1) as f64)[0] as f64;
+            let (sin, cos) =
+                (std::f64::consts::TAU * 997. * (i - before) as f64 / RATE as f64).sin_cos();
+            projection[0] += x * sin;
+            projection[1] += x * cos;
+        }
+    }
+    let amplitude = projection[0].hypot(projection[1]) * 6. / RATE as f64;
+    eprintln!(
+        "Virtual endpoint marker amplitude {amplitude:.6}, captured {} frames",
+        graph.history.end - before
+    );
+    ensure!(amplitude > 0.00001, "No marker in virtual loopback");
+    ensure!(
+        graph.history.end > before + RATE,
+        "Insufficient loopback frames"
+    );
+    Ok(())
+}
