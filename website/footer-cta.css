@@ -231,8 +231,18 @@
     justify-content: center;
 }
 
-.cta-main .btn {
+.cta-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 16px;
+    width: 100%;
     margin-bottom: 24px;
+}
+
+.cta-actions .donate-link svg {
+    color: #fca5c8;
+    flex: none;
 }
 
 .cta-animate {
@@ -305,6 +315,12 @@
 }
 
 @media (max-width: 500px) {
+    .cta-actions .btn {
+        justify-content: center;
+        width: 100%;
+        padding-inline: 12px;
+    }
+
     .cta-box .cta-main h2 {
         font-size: 2.5rem;
     }
