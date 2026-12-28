@@ -96,6 +96,7 @@
     <link rel="stylesheet" href="../footer-cta.css?v=7">
     <link rel="stylesheet" href="../navigation.css">
     <link rel="stylesheet" href="../article.css">
+    <link rel="stylesheet" href="../comparison-table.css">
     <link rel="stylesheet" href="guide.css">
 </head>
 
@@ -140,28 +141,134 @@
                 <p>On Windows 11, press <span class="keys"><kbd>Win</kbd> + <kbd>Ctrl</kbd> + <kbd>V</kbd></span>. In the <a href="https://support.microsoft.com/en-us/servicing/os/configuration-updates/2023/08/september-26-2023-windows-configuration-update">Quick Settings mixer</a>, lower the game’s slider and leave Discord alone. If you do this twice a month, that shortcut might be the only thing you need from this article.</p>
             </aside>
 
-            <h2 id="picks">What do you keep reaching for?</h2>
-            <div class="choice-table">
-                <table aria-labelledby="picks">
-                    <thead><tr><th scope="col">I want to…</th><th scope="col">Try first</th></tr></thead>
+            <h2 id="picks">Windows volume apps at a glance</h2>
+            <p>Pick an app to read the full breakdown. “Per app” means you can scroll over a taskbar button to change just that app’s volume.</p>
+            <div class="compare-bleed" role="region" aria-labelledby="picks" tabindex="0">
+                <table class="compare-table" aria-labelledby="picks">
+                    <thead>
+                        <tr>
+                            <th scope="col">App</th>
+                            <th scope="col">Price</th>
+                            <th scope="col">Mixer</th>
+                            <th scope="col">Hotkeys</th>
+                            <th scope="col">Taskbar wheel</th>
+                            <th scope="col">Windows</th>
+                            <th scope="col">Also</th>
+                        </tr>
+                    </thead>
                     <tbody>
-                        <tr><td>Find the noisy app and move it to another output</td><th scope="row"><a href="#eartrumpet">EarTrumpet</a></th></tr>
-                        <tr><td>Choose where the mouse wheel works and schedule volume changes</td><th scope="row"><a href="#volume2">Volume²</a></th></tr>
-                        <tr><td>Turn down a background app without leaving a game</td><th scope="row"><a href="#volumey">Volumey</a></th></tr>
-                        <tr><td>Scroll over taskbar buttons on Windows 11</td><th scope="row"><a href="#windhawk">Windhawk mod</a></th></tr>
-                        <tr><td>Switch the mic and headphones when a game opens</td><th scope="row"><a href="#soundswitch">SoundSwitch</a></th></tr>
-                        <tr><td>Hear a different mix from the one my stream gets</td><th scope="row"><a href="#voicemeeter">Voicemeeter Banana</a></th></tr>
-                        <tr><td>Control the mic, volume and music from a gamepad</td><th scope="row"><a href="#silence">silence! 3.0</a></th></tr>
+                    <tr class="is-featured">
+                        <th scope="row"><a class="app-name" href="#silence">silence!</a></th>
+                        <td><span class="pill pill-free">Free</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-yes">Per app</span></td>
+                        <td>10 / 11</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-orange">Mic mute</span>
+                                <span class="chip chip-purple">Gamepad</span>
+                                <span class="chip chip-blue">Themes</span>
+                                <span class="chip chip-green">Media</span>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><a class="app-name" href="#eartrumpet">EarTrumpet</a></th>
+                        <td><span class="pill pill-free">Free</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-mid">Tray icon</span></td>
+                        <td>10 / 11</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-blue">App routing</span>
+                                <span class="chip chip-green">Level meters</span>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><a class="app-name" href="#volume2">Volume²</a></th>
+                        <td><span class="pill pill-free">Free</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-yes">Per app¹</span></td>
+                        <td>10 / 11</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-orange">Screen edges</span>
+                                <span class="chip chip-purple">Skins</span>
+                                <span class="chip chip-blue">Scheduler</span>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><a class="app-name" href="#volumey">Volumey</a></th>
+                        <td><span class="pill pill-free">Free</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-mid">Tray icon</span></td>
+                        <td>10 / 11</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-green">Volume lock</span>
+                                <span class="chip chip-purple">App hotkeys</span>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><a class="app-name" href="#windhawk">Windhawk mod</a></th>
+                        <td><span class="pill pill-free">Free</span></td>
+                        <td><span class="mark mark-no">No</span></td>
+                        <td><span class="mark mark-no">No</span></td>
+                        <td><span class="mark mark-yes">Per app</span></td>
+                        <td>11 only</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-orange">Middle-click mute</span>
+                                <span class="chip chip-blue">Tooltip</span>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><a class="app-name" href="#soundswitch">SoundSwitch</a></th>
+                        <td><span class="pill pill-free">Free</span></td>
+                        <td><span class="mark mark-no">No</span></td>
+                        <td><span class="mark mark-yes">Yes</span></td>
+                        <td><span class="mark mark-no">No</span></td>
+                        <td>10 / 11</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-blue">Device profiles</span>
+                                <span class="chip chip-purple">App triggers</span>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><a class="app-name" href="#voicemeeter">Voicemeeter Banana</a></th>
+                        <td><span class="pill mark-mid">Donationware</span></td>
+                        <td><span class="mark mark-mid">Channels</span></td>
+                        <td><span class="mark mark-mid">Macros</span></td>
+                        <td><span class="mark mark-no">No</span></td>
+                        <td>10 / 11</td>
+                        <td>
+                            <div class="chip-row">
+                                <span class="chip chip-pink">Virtual inputs</span>
+                                <span class="chip chip-orange">5 buses</span>
+                                <span class="chip chip-green">EQ</span>
+                            </div>
+                        </td>
+                    </tr>
                     </tbody>
                 </table>
             </div>
-            <p class="cost">Six are free and Voicemeeter Banana is donationware. The Windhawk option needs both the host app and the mod.</p>
+            <p class="cost">¹ Volume² supports per-app scrolling on Windows 11. “Tray icon” means the wheel changes device volume. Hotkeys include mixer and device shortcuts. “No” means I found no built-in option in the docs. For Windhawk, I’m comparing the Per-App mod alone.</p>
 
             <section id="eartrumpet">
                 <h2>EarTrumpet for the mystery noise</h2>
                 <p>Something is playing through the speakers. You’ve got two browsers, a game, a chat client and a very plausible theory about which one is responsible. Open <a href="https://eartrumpet.app/">EarTrumpet</a> from the tray and watch the level meters. The moving one gives you a much better lead.</p>
                 <p>You can lower that app, mute it or <a href="https://github.com/File-New-Project/EarTrumpet#features">move it to a different playback device</a>. That last option is the reason I’d pick it for a desk with speakers and headphones. Put music on the speakers and keep the call in your headphones.</p>
-                <p>There’s a limit to what the meter tells you. If it points to your browser, you still get to play “which of my 47 tabs is this?”</p>
+                <p>You can also <a href="https://github.com/File-New-Project/EarTrumpet/discussions/1625">scroll over the tray icon</a> to adjust device volume. There’s a limit to what the meter tells you. If it points to your browser, you still get to play “which of my 47 tabs is this?”</p>
             </section>
 
             <section id="volume2">
@@ -194,7 +301,7 @@
             <section id="voicemeeter">
                 <h2>Voicemeeter Banana for two different mixes</h2>
                 <p>Say you want to hear your game, a voice call and music in your headphones, while the recording gets just the game and your mic. Turning down the music in a normal mixer also turns it down for you.</p>
-                <p><a href="https://vb-audio.com/Voicemeeter/banana.htm">Voicemeeter Banana</a> gives you three hardware inputs, two virtual inputs and five output buses. A bus is a destination where you combine sounds. You can send the game to both your headphones and a recording bus, then send the call and music only to your headphones.</p>
+                <p><a href="https://vb-audio.com/Voicemeeter/banana.htm">Voicemeeter Banana</a> gives you three hardware inputs, two virtual inputs and five output buses. A bus is a destination where you combine sounds. You can send the game to both your headphones and a recording bus, then send the call and music only to your headphones. For keyboard shortcuts, use the included <a href="https://vb-audio.com/Voicemeeter/VoicemeeterBanana_UserManual.pdf#page=52">MacroButtons utility</a>.</p>
                 <p>The catch is setup. You have to route sounds you want to separate to different inputs in the first place. If you send everything into the same input, you’ve already mixed it. The developer offers Banana as donationware. After 30 days, a reminder lets you buy a license or continue evaluating it.</p>
             </section>
 

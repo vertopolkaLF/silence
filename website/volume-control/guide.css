@@ -1,4 +1,4 @@
-﻿.guide {
+.guide {
     --inset: clamp(16px, 3vw, 28px);
     padding-inline: clamp(16px, 4vw, 24px);
     overflow-wrap: anywhere;
@@ -53,28 +53,33 @@ kbd {
     font-weight: 700;
 }
 
-.choice-table {
-    margin: 22px 0 12px;
-    background: var(--surface);
-    border-radius: 22px;
-    overflow: hidden;
+/* Keep the row label in view when the table scrolls horizontally. */
+.compare-bleed {
+    margin-bottom: 16px;
+    scrollbar-color: #7b6455 var(--surface);
+    scrollbar-width: thin;
+    scroll-padding-inline-start: 10rem;
 }
-.choice-table table {
-    border-collapse: collapse;
-    width: 100%;
-    text-align: left;
-    font-size: clamp(.87rem, 2.2vw, 1rem);
-    line-height: 1.5;
+.compare-table {
+    min-width: 1080px;
+    overflow-wrap: normal;
 }
-.choice-table th, .choice-table td {
-    padding: 15px clamp(10px, 2.6vw, 22px);
+.compare-table thead th, .compare-table td:nth-child(6) { white-space: nowrap; }
+.compare-table tr > :first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    width: 15%;
+    background-color: #141210;
 }
-.choice-table thead { background: #39291e; }
-.choice-table thead th { color: #ffd9b5; font-size: .9rem; }
-.choice-table tbody tr + tr { border-top: 1px solid #ffffff13; }
-.choice-table tbody tr:is(:hover, :focus-within) { background: #ffffff07; }
-.choice-table tbody th { width: 31%; min-width: 8.3em; }
-.choice-table tbody td { color: #ded9d5; }
+.compare-table thead tr > :first-child { background-color: #1b1917; }
+.compare-table tr.is-featured > :first-child { background: linear-gradient(90deg, #392718, #31201b); }
+.compare-table tbody th { padding-block: 10px; }
+.compare-table .app-name { display: inline-block; vertical-align: middle; line-height: 1.2; }
+.compare-table :is(th, td):not(:first-child, :last-child) { padding-inline: 14px; }
+.compare-table .app-name:is(:hover, :focus-visible) { text-decoration: underline; }
+.compare-table .mark-no { color: var(--text-dim); }
+.compare-table .chip-row { min-width: 246px; }
 
 .guide figure {
     margin: 28px auto;
