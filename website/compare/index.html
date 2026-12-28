@@ -19,13 +19,13 @@
     <meta property="og:image" content="https://silencemute.fun/ogimage.png">
     <meta property="og:image:width" content="2160">
     <meta property="og:image:height" content="1214">
-    <meta property="og:image:alt" content="silence! microphone hotkeys and mute indicator for Windows">
+    <meta property="og:image:alt" content="silence! 3.0 hotkeys for microphone, volume and playback">
 
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="Windows mic mute apps compared (every alternative)">
     <meta name="twitter:description" content="Giant table of Windows mic mute apps: overlay, gamepad, hold-to-mute, price, and whether the project is still alive.">
     <meta name="twitter:image" content="https://silencemute.fun/ogimage.png">
-    <meta name="twitter:image:alt" content="silence! microphone hotkeys and mute indicator for Windows">
+    <meta name="twitter:image:alt" content="silence! 3.0 hotkeys for microphone, volume and playback">
 
     <link rel="icon" href="../favicon.ico" sizes="any">
     <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
@@ -39,7 +39,7 @@
             "headline": "Windows mic mute apps compared",
             "description": "Comparison of dedicated Windows microphone mute apps, built-in shortcuts, and adjacent tools.",
             "datePublished": "2026-11-09",
-            "dateModified": "2026-11-09",
+            "dateModified": "2026-12-28",
             "author": {
                 "@type": "Person",
                 "name": "vertopolkaLF",
@@ -423,11 +423,11 @@
             <span>Compare</span>
         </nav>
 
-        <p class="updated">Updated 9 November 2026 · public docs, not a lab bake-off</p>
+        <p class="updated">Updated 28 December 2026 · Based on public documentation</p>
 
         <h1>Every Windows <span class="highlight">mic mute</span> app</h1>
         <p>People search “mic mute” and land on a pile of tools that do not do the same job. Some mute the Windows microphone. Some mute one call app. Some switch headphones. Some are dead. This is the messy map.</p>
-        <p>silence! is in the table, highlighted, because this is our site. The other rows are still honest: SoundSwitch is better if you mostly switch devices. MuteDeck is better if you live in Zoom/Teams with a Stream Deck. AutoHotkey MicMute is a feature monster that some games will hate.</p>
+        <p>I make silence!, so I’ve highlighted it below. In 3.0 you can <a href="../mic-mute/index.html#auto-mute">mute after a pause in speech</a>, check your mic through headphones or adjust game volume with a controller. I’d still pick SoundSwitch for automatic device switching and MuteDeck for meeting controls on a Stream Deck.</p>
         <p>Trying to turn down a game while keeping your call audible? See <a href="../volume-control/index.html">six Windows volume control apps compared</a>.</p>
     </article>
 
@@ -488,8 +488,8 @@
                     <td><span class="chip chip-green">Active</span></td>
                     <td>
                         <div class="chip-row">
-                            <span class="chip chip-orange">Auto-mute</span>
-                            <span class="chip chip-purple">Rust</span>
+                            <span class="chip chip-orange">Speech timer</span>
+                            <span class="chip chip-purple">Mic monitoring</span>
                             <span class="chip chip-blue">Per-app volume</span>
                         </div>
                     </td>
@@ -961,11 +961,11 @@
             </article>
             <article class="pick">
                 <h3>See the mute state</h3>
-                <p>Anything with a real overlay: silence!, MicControl, AHK MicMute, YouAreMuted, MuteDeck.</p>
+                <p>MicControl, YouAreMuted and silence! all have overlays. In silence! you can <a href="../index.html#overlays">style the mic and volume indicators separately</a>.</p>
             </article>
             <article class="pick">
                 <h3>Games + controller</h3>
-                <p>silence! is the one that actually binds a gamepad. Skip AutoHotkey if the game’s anti-cheat is spicy.</p>
+                <p>In silence! 3.0, bind one controller combo to mute your mic and another to switch from speakers to headphones. You can also skip tracks or turn down the game.</p>
             </article>
             <article class="pick">
                 <h3>Meetings all day</h3>
@@ -973,9 +973,10 @@
             </article>
         </div>
 
-        <h3>Mute your mic with silence!</h3>
+        <h3>Bluetooth headphones and a separate mic?</h3>
         <div class="product">
-            <p>silence! mutes the selected microphone — or every active one — at the Windows device level. Overlay and tray show the state. Hold-to-mute covers coughs. Gamepad covers the raid where the keyboard is a continent away.</p>
+            <p>If music drops to mono when you join a call, Windows may have switched your headset to Hands-Free mode. In silence! 3.0, open <strong>Devices</strong> and look under <strong>Advanced</strong> for <strong>Keep Bluetooth headphones in high quality</strong>.</p>
+            <p>On supported headsets, silence! disables Hands-Free audio and checks again each time you reconnect. <strong>Leave this off if you need the headset’s mic.</strong> Disabling Hands-Free also disables that mic.</p>
             <div class="product-actions">
                 <a class="btn btn-primary" href="https://github.com/vertopolkaLF/silence/releases/latest" data-download-link>Get silence! for Windows</a>
                 <a class="btn btn-secondary" href="../mic-mute/">How to mute on Windows</a>
@@ -1069,8 +1070,8 @@
             </div>
             <div class="cta-content-wrapper has-footer">
                 <div class="cta-main">
-                    <h2 class="cta-animate cta-delay-1">Drop the janky scripts.</h2>
-                    <p class="cta-animate cta-delay-2">One clean utility. Zero bloat. Total control.</p>
+                    <h2 class="cta-animate cta-delay-1">Get silence! 3.0 for Windows.</h2>
+                    <p class="cta-animate cta-delay-2">Use mic controls, volume controls or both.</p>
                     <div class="cta-actions cta-animate cta-delay-3">
                         <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" data-download-link>
                             Download silence!

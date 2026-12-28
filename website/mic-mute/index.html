@@ -19,13 +19,13 @@
     <meta property="og:image" content="https://silencemute.fun/ogimage.png">
     <meta property="og:image:width" content="2160">
     <meta property="og:image:height" content="1214">
-    <meta property="og:image:alt" content="silence! microphone hotkeys and mute indicator for Windows">
+    <meta property="og:image:alt" content="silence! 3.0 hotkeys for microphone, volume and playback">
 
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="How to mute your mic on Windows (every app)">
     <meta name="twitter:description" content="Win + Alt + K only works in supported call apps. Here is how to mute the microphone itself for Discord, Teams, games, and the browser.">
     <meta name="twitter:image" content="https://silencemute.fun/ogimage.png">
-    <meta name="twitter:image:alt" content="silence! microphone hotkeys and mute indicator for Windows">
+    <meta name="twitter:image:alt" content="silence! 3.0 hotkeys for microphone, volume and playback">
 
     <link rel="icon" href="../favicon.ico" sizes="any">
     <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32x32.png">
@@ -39,7 +39,7 @@
             "headline": "How to mute your mic on Windows",
             "description": "How to mute your microphone in every Windows app: built-in shortcuts, Sound settings, hardware keys, and a global hotkey mic mute.",
             "datePublished": "2026-11-09",
-            "dateModified": "2026-11-09",
+            "dateModified": "2026-12-28",
             "author": {
                 "@type": "Person",
                 "name": "vertopolkaLF",
@@ -478,7 +478,7 @@
             <span>How to mute your mic</span>
         </nav>
 
-        <p class="updated">Updated 9 November 2026 · Windows 10 and 11</p>
+        <p class="updated">Updated 28 December 2026 · Windows 10 and 11</p>
 
         <h1>How to mute your <span class="highlight">mic</span> on Windows</h1>
         <p class="lead">People type “mic mute” because they need the microphone off <em>now</em>, in whatever app is currently listening. Windows has several mute switches. They do not all mute the same thing.</p>
@@ -572,8 +572,8 @@
         <h2>PowerToys Video Conference Mute is gone</h2>
         <p>Microsoft removed Video Conference Mute from PowerToys 0.88.0 in January 2025. Older guides still recommend <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd>. That shortcut is not in current PowerToys. Do not chase it.</p>
 
-        <h2>Global hotkey: one mic mute for every app</h2>
-        <p>A global hotkey flips the same Windows mute used in Sound settings. One key, every app, from any window. That is what people actually want when they search “mic mute”.</p>
+        <h2>One mic mute hotkey for every app</h2>
+        <p>A global shortcut can flip the same switch you’d use in Windows Sound settings. If you have a desk mic and a headset, check which input your call uses. Muting the desk mic won’t help if the headset is doing the talking.</p>
         <p>Free options exist. They are not identical.</p>
         <div class="compare-bleed">
             <table class="compare-table">
@@ -599,8 +599,8 @@
                         <td>
                             <div class="chip-row">
                                 <span class="chip chip-orange">All mics</span>
-                                <span class="chip chip-purple">Sounds</span>
-                                <span class="chip chip-blue">Devices</span>
+                                <span class="chip chip-purple">Speech timer</span>
+                                <span class="chip chip-blue">Mic monitoring</span>
                                 <span class="chip chip-green">Per-app volume</span>
                             </div>
                         </td>
@@ -650,9 +650,14 @@
         </div>
         <p>If you only need “one key, mute the default mic”, SoundSwitch or a tiny tray app is enough. If you want to see the mute state, bind a mouse side button, mute every microphone at once, or use a controller, that is the gap silence! was built for. The <a href="../compare/">full comparison</a> is the giant table: every dedicated mute app, plus the built-in shortcuts, the dead PowerToys utility, and the tools that are not actually mute apps.</p>
 
-        <h3>Mute your mic with silence!</h3>
+        <h2 id="auto-mute">Mute after you stop talking</h2>
+        <p>You’ve finished talking, but you’re still typing meeting notes. Every keystroke resets the inactivity timer. A speech timer can mute the mic while you keep typing.</p>
+        <p>In silence! 3.0, open <strong>Microphone</strong> and select <strong>Auto mute</strong>. Turn on <strong>Mute all microphones after silence</strong> and set <strong>Time without speech</strong> to 8 seconds as a starting point. You can choose anywhere from 1 to 120 seconds.</p>
+        <p>The timer mutes <strong>all microphones</strong>. It detects speech locally on the <strong>Windows default microphone</strong>, so make sure your call uses that input. Detection is off by default. Once enabled, it runs only while another app uses that mic unless you turn off that restriction.</p>
+
+        <h3>Check your mic before a call</h3>
         <div class="product">
-            <p>silence! mutes the selected microphone — or every active one — at the Windows device level. The overlay and tray icon show the state so you are not guessing. Hold-to-mute covers coughs. Gamepad bindings cover the “keyboard is a continent away during a raid” problem.</p>
+            <p>Put on headphones and assign <strong>Hold to listen to mic</strong> in Hotkeys. Hold the key to hear yourself and release it to stop monitoring. You can also <a href="../index.html#overlays">preview all 21 overlay themes</a> and give the mic indicator its own look, separate from the volume bar.</p>
             <img class="shot" src="../screenshots/overlay.png" width="1084" height="892" alt="silence! overlay settings for an on-screen Windows mic mute indicator">
             <div class="product-actions">
                 <a class="btn btn-primary" href="https://github.com/vertopolkaLF/silence/releases/latest" data-download-link>Get silence! for Windows</a>
@@ -681,8 +686,8 @@
             </div>
             <div class="cta-content-wrapper has-footer">
                 <div class="cta-main">
-                    <h2 class="cta-animate cta-delay-1">Drop the janky scripts.</h2>
-                    <p class="cta-animate cta-delay-2">One clean utility. Zero bloat. Total control.</p>
+                    <h2 class="cta-animate cta-delay-1">Get silence! 3.0 for Windows.</h2>
+                    <p class="cta-animate cta-delay-2">Use mic controls, volume controls or both.</p>
                     <div class="cta-actions cta-animate cta-delay-3">
                         <a href="https://github.com/vertopolkaLF/silence/releases/latest" class="btn btn-primary" data-download-link>
                             Download silence!
