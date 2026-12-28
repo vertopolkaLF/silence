@@ -102,10 +102,15 @@ fn get_dwm_interval() -> Result<Duration> {
     // Check for interval values that are impossibly low. A 29 microsecond
     // interval was seen (from a qpcRefreshPeriod of 60).
     if interval < VSYNC_INTERVAL_THRESHOLD {
-        Ok(retrieve_duration(
+        let fallback = retrieve_duration(
             timing_info.rateRefresh.uiDenominator as u64,
             timing_info.rateRefresh.uiNumerator as u64,
-        ))
+        );
+        Ok(if fallback < VSYNC_INTERVAL_THRESHOLD {
+            DEFAULT_VSYNC_INTERVAL
+        } else {
+            fallback
+        })
     } else {
         Ok(interval)
     }
@@ -113,13 +118,23 @@ fn get_dwm_interval() -> Result<Duration> {
 
 #[inline]
 fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
-    let ticks_per_microsecond = ticks_per_second / 1_000_000;
-    Duration::from_micros(counts / ticks_per_microsecond)
+    // rateRefresh can be 60/1, well below one tick per microsecond.
+    // Compute the ratio before conversion, including fractional refresh rates.
+    Duration::try_from_secs_f64(counts as f64 / ticks_per_second as f64)
+        .unwrap_or(DEFAULT_VSYNC_INTERVAL)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_frequency_and_missing_refresh_rates_are_safe() {
+        assert_eq!(retrieve_duration(1, 60).as_micros(), 16_666);
+        assert_eq!(retrieve_duration(1001, 60_000).as_micros(), 16_683);
+        assert_eq!(retrieve_duration(100_000, 10_000_000), Duration::from_millis(10));
+        assert_eq!(retrieve_duration(0, 0), DEFAULT_VSYNC_INTERVAL);
+    }
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {

@@ -304,8 +304,72 @@ unsafe extern "system" fn settings_window_proc(
 }
 
 struct AudioEngine {
-    cached_sounds: HashMap<String, SamplesBuffer>,
+    cached_sounds: Vec<(String, SamplesBuffer)>,
     preview_sink: Option<ActiveSink>,
+}
+
+#[cfg(test)]
+mod sound_cache_tests {
+    use super::*;
+
+    fn clip(samples: usize) -> SamplesBuffer {
+        SamplesBuffer::new(2.try_into().unwrap(), 48000.try_into().unwrap(), vec![0.25; samples])
+    }
+
+    #[test]
+    fn hit_refreshes_lru_without_reading_or_advancing_other_cursors() {
+        let mut engine = AudioEngine::new().unwrap();
+        for i in 0..8 {
+            engine.cache_sound(i.to_string(), clip(96));
+        }
+        let mut active = engine.decoded_sound("0".into(), || -> Result<Vec<u8>> {
+            panic!("cache hit read the asset")
+        }).unwrap();
+        assert_eq!(active.next(), Some(0.25));
+        engine.cache_sound("8".into(), clip(96));
+        assert_eq!(engine.cached_sounds[0].0, "2");
+        let cached = &engine.cached_sounds[6].1;
+        assert_eq!(cached.len(), 96);
+        assert_eq!(cached.channels().get(), 2);
+        assert_eq!(cached.sample_rate().get(), 48000);
+        assert_eq!(cached.total_duration(), Some(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn replacement_releases_old_version_but_active_cursor_survives() {
+        let mut engine = AudioEngine::new().unwrap();
+        let mut active = clip(96000);
+        engine.cache_sound("custom:C:/a:8:1".into(), active.clone());
+        engine.cache_sound("custom:C:/b:8:1".into(), clip(96));
+        engine.cache_sound("custom:C:/a:8:2".into(), clip(48));
+        assert_eq!(engine.cached_sounds.len(), 2);
+        assert_eq!(engine.cached_sounds[0].0, "custom:C:/b:8:1");
+        assert_eq!(engine.cached_sounds[1].1.len(), 48);
+        assert_eq!(active.next(), Some(0.25));
+        assert_eq!(active.len(), 95999);
+    }
+
+    #[test]
+    fn stress_preview_churn_preserves_three_large_cues_and_bounds_pcm() {
+        let mut engine = AudioEngine::new().unwrap();
+        for i in 0..16 {
+            engine.cache_sound(format!("large{i}"), clip(262144));
+        }
+        for i in 0..512 {
+            engine.cache_sound(i.to_string(), clip(65536));
+        }
+        let bytes = engine.cached_sounds.iter()
+            .map(|(_, sound)| sound.len() * std::mem::size_of::<rodio::Sample>())
+            .sum::<usize>();
+        assert_eq!(engine.cached_sounds.len(), 11);
+        for key in ["large13", "large14", "large15"].into_iter().cycle().take(9) {
+            engine.decoded_sound(key.into(), || -> Result<Vec<u8>> {
+                panic!("reread an active microphone or volume sound")
+            }).unwrap();
+        }
+        assert_eq!(bytes, 5 * 1024 * 1024);
+        eprintln!("528 clips, 144 MiB decoded, {bytes} PCM bytes retained");
+    }
 }
 
 struct ActiveSink {
@@ -383,31 +447,50 @@ fn run_sound_playback_worker(rx: flume::Receiver<(SamplesBuffer, f32)>) {
 impl AudioEngine {
     fn new() -> Result<Self> {
         Ok(Self {
-            cached_sounds: HashMap::new(),
+            cached_sounds: Vec::new(),
             preview_sink: None,
         })
     }
 
-    fn decoded_sound(&mut self, cache_key: &str, path: &Path) -> Result<SamplesBuffer> {
-        if let Some(sound) = self.cached_sounds.get(cache_key) {
-            return Ok(sound.clone());
+    fn decoded_sound<T: AsRef<[u8]> + Send + Sync + 'static>(
+        &mut self,
+        key: String,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<SamplesBuffer> {
+        if let Some(index) = self.cached_sounds.iter().position(|(k, _)| k == &key) {
+            // rodio shares PCM via Arc. Only the playback cursor is independent.
+            self.cached_sounds[index..].rotate_left(1);
+            return Ok(self.cached_sounds.last().unwrap().1.clone());
         }
 
-        let bytes =
-            fs::read(path).with_context(|| format!("read sound asset {}", path.display()))?;
-        self.decoded_sound_bytes(cache_key, bytes)
+        let decoder = Decoder::try_from(Cursor::new(read()?)).context("decode sound asset")?;
+        let sound = decoder.record();
+        self.cache_sound(key, sound.clone());
+        Ok(sound)
     }
 
-    fn decoded_sound_bytes(&mut self, cache_key: &str, bytes: Vec<u8>) -> Result<SamplesBuffer> {
-        if let Some(sound) = self.cached_sounds.get(cache_key) {
-            return Ok(sound.clone());
+    fn cache_sound(&mut self, key: String, sound: SamplesBuffer) {
+        // Keep up to 2 MiB of short cues and room for three long custom
+        // sounds (mute, unmute, volume tick) without decoding them on every use.
+        fn large(sound: &SamplesBuffer) -> bool {
+            sound.len() * std::mem::size_of::<rodio::Sample>() > 256 * 1024
         }
 
-        let decoder = Decoder::try_from(Cursor::new(bytes)).context("decode sound asset")?;
-        let sound = decoder.record();
-        self.cached_sounds
-            .insert(cache_key.to_string(), sound.clone());
-        Ok(sound)
+        // Custom keys end in :size:mtime. Paths can contain drive letters.
+        if key.starts_with("custom:") {
+            let path = key.rsplitn(3, ':').nth(2);
+            self.cached_sounds.retain(|(old, _)| old.rsplitn(3, ':').nth(2) != path);
+        }
+        let is_large = large(&sound);
+        let limit = if is_large { 3 } else { 8 };
+        let mut matching = self.cached_sounds.iter().enumerate()
+            .filter(|(_, (_, clip))| large(clip) == is_large);
+        if let Some((oldest, _)) = matching.next()
+            && matching.count() + 1 >= limit
+        {
+            self.cached_sounds.remove(oldest);
+        }
+        self.cached_sounds.push((key, sound));
     }
 
     fn play_preview_sound(&mut self, sound: SamplesBuffer, volume: f32) -> Result<Duration> {

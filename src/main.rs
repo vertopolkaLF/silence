@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use gilrs::{Button, EventType, Gilrs};
+use gilrs::{Button, EventType, GilrsBuilder};
 use once_cell::sync::Lazy;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Source, buffer::SamplesBuffer};
 use serde::{Deserialize, Serialize};
@@ -127,6 +127,8 @@ use windows::{
 };
 
 mod audio_devices;
+#[cfg(test)]
+mod background_bench;
 mod dual_output;
 mod bt_media;
 mod gpui_overlay;

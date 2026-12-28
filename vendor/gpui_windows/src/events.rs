@@ -1310,13 +1310,16 @@ impl WindowsWindowInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let devices = lparam.0 as *const DirectXDevices;
         let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
-            panic!("Device lost: {err}");
+        let recovered = self.state.renderer.try_borrow_mut()
+            .map_err(anyhow::Error::from)
+            .and_then(|mut renderer| renderer.handle_device_lost(devices));
+        if let Err(err) = recovered {
+            // This callback can run inside a nested message pump. A busy
+            // renderer or failed swap chain can retry on the provider thread.
+            log::error!("Failed to recover window renderer: {err:#}");
+            self.state.invalidate_devices.store(true, std::sync::atomic::Ordering::Release);
+            self.state.frame_demand.request();
+            return Some(0);
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in

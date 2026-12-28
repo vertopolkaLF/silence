@@ -119,15 +119,6 @@ pub(crate) fn prepare(monitor_w: i32, monitor_h: i32) {
     });
 }
 
-/// Warm the cache for the primary monitor so the first OSD already has it.
-pub(crate) fn prewarm() {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    if width > 0 && height > 0 {
-        prepare(width, height);
-    }
-}
-
 /// True while the wallpaper is being blurred in the background.
 pub(crate) fn pending() -> bool {
     *BUSY.lock().unwrap()

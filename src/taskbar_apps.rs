@@ -15,6 +15,7 @@
 //! falls through to the normal wheel zones, or to the taskbar itself.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         OnceLock, RwLock,
@@ -41,7 +42,8 @@ use windows::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
-                UIA_ClassNamePropertyId,
+                IUIAutomationCacheRequest, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+                UIA_ClassNamePropertyId, UIA_NamePropertyId,
             },
             Shell::{
                 KF_FLAG_DEFAULT, PropertiesSystem::{IPropertyStore, PROPERTYKEY, SHGetPropertyStoreForWindow},
@@ -113,7 +115,7 @@ struct Button {
 enum Msg {
     /// The pointer is over a taskbar: re-read the buttons.
     Scan,
-    /// Re-read the taskbar rects now (just enabled).
+    /// Refresh the taskbar rects or release the scanner after disabling.
     Taskbars,
     Wheel { pt: POINT, delta: i16 },
 }
@@ -146,10 +148,16 @@ pub fn configure(enabled: bool, step_percent: u8) {
     STEP.store(step_percent.clamp(1, 100), Ordering::Relaxed);
     let was = ENABLED.swap(enabled, Ordering::Relaxed);
     if enabled && !was {
+        LAST_SCAN_MS.store(0, Ordering::Relaxed);
         let _ = worker().send(Msg::Taskbars);
     } else if !enabled && was {
         if let Ok(mut buttons) = BUTTONS.write() {
             buttons.clear();
+        }
+        // A busy scan can otherwise go straight into an unbounded recv()
+        // with its COM objects still alive. Release them on their own thread.
+        if let Some(sender) = WORKER.get() {
+            let _ = sender.send(Msg::Taskbars);
         }
     }
 }
@@ -166,8 +174,8 @@ pub fn hover(pt: POINT) {
         return;
     }
     drop(taskbars);
-    if now_ms().saturating_sub(LAST_SCAN_MS.load(Ordering::Relaxed))
-        < SCAN_INTERVAL.as_millis() as u64
+    let last = LAST_SCAN_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms().saturating_sub(last) < SCAN_INTERVAL.as_millis() as u64
     {
         return;
     }
@@ -199,29 +207,30 @@ fn run(receiver: mpsc::Receiver<Msg>) {
     let Ok(_com) = crate::ComApartment::join_mta() else {
         return;
     };
-    let automation: Option<IUIAutomation> =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
-    let condition = automation.as_ref().and_then(|automation| unsafe {
-        automation
-            .CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(BUTTON_CLASS))
-            .ok()
-    });
+    let mut scanner = None;
     let mut accumulator = WheelAccumulator::new();
     let mut last_keys: Vec<String> = Vec::new();
     loop {
-        match receiver.recv_timeout(TASKBAR_INTERVAL) {
+        let message = if ENABLED.load(Ordering::Relaxed) {
+            receiver.recv_timeout(TASKBAR_INTERVAL)
+        } else {
+            receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match message {
             Ok(Msg::Scan) => {
-                if ENABLED.load(Ordering::Relaxed)
-                    && let (Some(automation), Some(condition)) = (&automation, &condition)
-                {
-                    scan(automation, condition);
+                if ENABLED.load(Ordering::Relaxed) {
+                    scan(&mut scanner);
                 }
-                LAST_SCAN_MS.store(now_ms(), Ordering::Relaxed);
+                LAST_SCAN_MS.store(now_ms().max(1), Ordering::Relaxed);
                 SCAN_QUEUED.store(false, Ordering::Relaxed);
             }
             Ok(Msg::Taskbars) | Err(RecvTimeoutError::Timeout) => {
                 if ENABLED.load(Ordering::Relaxed) {
                     refresh_taskbars();
+                } else {
+                    scanner = None;
+                    last_keys.clear();
+                    accumulator = WheelAccumulator::new();
                 }
             }
             Ok(Msg::Wheel { pt, delta }) => {
@@ -292,48 +301,102 @@ fn refresh_taskbars() {
     }
 }
 
-/// Lazily read once per scan: only `Appid:` buttons need the window list.
-struct Windows(Option<Vec<(HWND, u32)>>);
+// One scan only. Window overrides take precedence over per-process package IDs.
+type Windows = HashMap<String, Vec<HWND>>;
 
-impl Windows {
-    fn get(&mut self) -> &[(HWND, u32)] {
-        self.0.get_or_insert_with(top_level_windows)
+fn index_windows(
+    windows: Vec<(HWND, u32)>,
+    mut window_id: impl FnMut(HWND) -> Option<String>,
+    mut package_id: impl FnMut(u32) -> Option<String>,
+) -> Windows {
+    let mut packages = HashMap::new();
+    let mut index = Windows::new();
+    for (hwnd, pid) in windows {
+        let explicit = window_id(hwnd);
+        let id = explicit.as_ref().or_else(|| {
+            packages.entry(pid).or_insert_with(|| package_id(pid)).as_ref()
+        });
+        if let Some(id) = id {
+            index.entry(id.to_ascii_lowercase()).or_default().push(hwnd);
+        }
+    }
+    index
+}
+
+/// Only a hover over the taskbar with live audio sessions needs UI Automation.
+/// Build the objects on the worker's COM apartment and reuse them for later scans.
+struct ButtonScanner {
+    automation: IUIAutomation,
+    condition: IUIAutomationCondition,
+    cache: Option<IUIAutomationCacheRequest>,
+}
+
+impl ButtonScanner {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let condition = automation.CreatePropertyCondition(
+                UIA_ClassNamePropertyId, &VARIANT::from(BUTTON_CLASS),
+            )?;
+            let cache = automation.CreateCacheRequest().and_then(|cache| {
+                cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+                cache.AddProperty(UIA_AutomationIdPropertyId)?;
+                cache.AddProperty(UIA_NamePropertyId)?;
+                Ok(cache)
+            }).ok();
+            Ok(Self { automation, condition, cache })
+        }
     }
 }
 
-fn scan(automation: &IUIAutomation, condition: &IUIAutomationCondition) {
+fn scan(scanner: &mut Option<ButtonScanner>) {
     let live = volume_sessions::all_render_app_names();
-    let mut windows = Windows(None);
+    if live.is_empty() {
+        if let Ok(mut cache) = BUTTONS.write() {
+            cache.clear();
+        }
+        return;
+    }
+    if scanner.is_none() {
+        *scanner = ButtonScanner::new().ok();
+    }
+    let Some(ButtonScanner { automation, condition, cache }) = scanner.as_ref() else {
+        return;
+    };
+    let mut windows = None;
     let mut buttons = Vec::new();
     for taskbar in taskbar_windows() {
         let Ok(root) = (unsafe { automation.ElementFromHandle(taskbar) }) else {
             continue;
         };
-        let Ok(found) = (unsafe { root.FindAll(TreeScope_Descendants, condition) }) else {
-            continue;
+        // Batch cross-process reads. Older providers can still use the current properties.
+        let cached = cache.as_ref().and_then(|request| unsafe {
+            root.FindAllBuildCache(TreeScope_Descendants, condition, request).ok()
+        });
+        let found = match cached {
+            Some(found) => found,
+            None => match unsafe { root.FindAll(TreeScope_Descendants, condition) } {
+                Ok(found) => found,
+                Err(_) => continue,
+            },
         };
         let count = unsafe { found.Length() }.unwrap_or(0);
         for index in 0..count {
             let Ok(element) = (unsafe { found.GetElement(index) }) else {
                 continue;
             };
-            let Some(rect) = unsafe { element.CurrentBoundingRectangle() }
-                .ok()
-                .and_then(Rect::from_raw)
-            else {
+            let Some(rect) = unsafe {
+                element.CachedBoundingRectangle().or_else(|_| element.CurrentBoundingRectangle())
+            }.ok().and_then(Rect::from_raw) else {
                 continue;
             };
-            let id = unsafe { element.CurrentAutomationId() }
+            let id = unsafe { element.CachedAutomationId().or_else(|_| element.CurrentAutomationId()) }
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            let name = unsafe { element.CurrentName() }
+            let name = unsafe { element.CachedName().or_else(|_| element.CurrentName()) }
                 .map(|name| name.to_string())
                 .unwrap_or_default();
-            let keys = if live.is_empty() {
-                Vec::new()
-            } else {
-                button_keys(&id, &name, &live, &mut windows)
-            };
+            let keys = button_keys(&id, &name, &live, &mut windows);
             let previews = running_windows(&name).clamp(1, 8);
             buttons.push(Button {
                 rect,
@@ -342,7 +405,9 @@ fn scan(automation: &IUIAutomation, condition: &IUIAutomationCondition) {
             });
         }
     }
-    if let Ok(mut cache) = BUTTONS.write() {
+    if let Ok(mut cache) = BUTTONS.write()
+        && ENABLED.load(Ordering::Relaxed)
+    {
         *cache = buttons;
     }
 }
@@ -352,7 +417,7 @@ fn button_keys(
     id: &str,
     name: &str,
     live: &[(String, String)],
-    windows: &mut Windows,
+    windows: &mut Option<Windows>,
 ) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     let by_id = if let Some(hex) = id.strip_prefix("Window: ") {
@@ -366,13 +431,11 @@ fn button_keys(
         if app_id.contains('\\') {
             paths.extend(expand_known_folder(app_id));
         } else {
-            for &(hwnd, pid) in windows.get() {
-                let matches = window_app_id(hwnd)
-                    .or_else(|| package_app_id(pid))
-                    .is_some_and(|window_id| window_id.eq_ignore_ascii_case(app_id));
-                if matches {
-                    paths.extend(window_exe(hwnd));
-                }
+            let index = windows.get_or_insert_with(|| {
+                index_windows(top_level_windows(), window_app_id, package_app_id)
+            });
+            if let Some(handles) = index.get(&app_id.to_ascii_lowercase()) {
+                paths.extend(handles.iter().copied().filter_map(window_exe));
             }
         }
         false
@@ -574,6 +637,55 @@ fn package_app_id(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{button_app_name, match_live_keys, running_windows};
+
+    #[test]
+    fn background_cost_window_ids_override_packages_and_cache_misses() {
+        use super::{HWND, index_windows};
+        let windows = (1..=5).map(|n| (HWND(n as *mut _), n / 3)).collect();
+        let mut packages = Vec::new();
+        let index = index_windows(
+            windows,
+            |hwnd| (hwnd.0 as usize == 3).then(|| "Custom".into()),
+            |pid| {
+                packages.push(pid);
+                (pid == 1).then(|| "Package".into())
+            },
+        );
+        assert_eq!(packages, [0, 1]);
+        assert_eq!(index["custom"], [HWND(3 as *mut _)]);
+        assert_eq!(index["package"], [HWND(4 as *mut _), HWND(5 as *mut _)]);
+    }
+
+    #[test]
+    fn background_cost_synthetic_app_id_scan() {
+        use super::{HWND, Instant, index_windows};
+        use std::hint::black_box;
+
+        let windows: Vec<_> = (0..128).map(|n| (HWND::default(), n / 2)).collect();
+        let ids: Vec<_> = (0..32).map(|n| format!("app.{n}")).collect();
+        let lookup = |pid| format!("App.{}", pid % 32);
+        let start = Instant::now();
+        let mut old_hits = 0;
+        for _ in 0..100 {
+            for id in &ids {
+                for &(_, pid) in black_box(&windows) {
+                    old_hits += usize::from(lookup(pid).eq_ignore_ascii_case(id));
+                }
+            }
+        }
+        let old = start.elapsed();
+        let start = Instant::now();
+        let mut hits = 0;
+        for _ in 0..100 {
+            let index = index_windows(black_box(windows.clone()), |_| None, |pid| Some(lookup(pid)));
+            for id in &ids {
+                hits += index[&id.to_ascii_lowercase()].len();
+            }
+        }
+        eprintln!("synthetic AppID, 100 scans: nested {old:?}, indexed {:?}", start.elapsed());
+        assert_eq!(hits, old_hits);
+        assert_eq!(hits, 12800);
+    }
 
     #[test]
     fn window_count_from_button_label() {

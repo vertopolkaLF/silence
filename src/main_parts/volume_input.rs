@@ -136,7 +136,11 @@ fn sync_volume_input_runtime() {
     }
 
     if module_on {
-        prime_sound_assets(&volume_sound);
+        // The debounced tick only plays mute_theme. Loading both sides can
+        // evict an active microphone sound when all three cues are large.
+        if volume_sound.enabled && let Err(error) = load_configured_sound(&volume_sound, true) {
+            eprintln!("failed to preload volume tick: {error:#}");
+        }
     } else {
         cancel_volume_change_sound();
     }

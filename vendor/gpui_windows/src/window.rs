@@ -559,16 +559,23 @@ impl WindowsWindow {
             draw_coordinator,
             parent_hwnd,
         };
+        // A hidden overlay gets its measured bounds from the host before
+        // presentation. CW_USEDEFAULT with WS_OVERLAPPED would first size it
+        // to most of the desktop, allocating an unused full-size swap chain.
+        let deferred_popup = cfg!(feature = "small-overlay")
+            && params.kind == WindowKind::PopUp && !params.show;
+        let origin = if deferred_popup { 0 } else { CW_USEDEFAULT };
+        let extent = if deferred_popup { 1 } else { CW_USEDEFAULT };
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
                 WINDOW_CLASS_NAME,
                 &window_name,
-                dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                if deferred_popup { WS_POPUP } else { dwstyle },
+                origin,
+                origin,
+                extent,
+                extent,
                 parent_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -649,9 +656,12 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
         self.0.dialog_owner.close();
-        // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
-        // resulting visibility report has nothing to notify.
+        // GPUI has already removed this window. DestroyWindow synchronously
+        // delivers WM_SHOWWINDOW and WM_DESTROY while App is still borrowed.
+        // Calling GPUI's close callback here would try to remove it a second
+        // time and panic across the Win32 callback boundary.
         self.0.state.callbacks.visibility_change.take();
+        self.0.state.callbacks.close.take();
         let handle = self.0.hwnd;
         if self.0.state.destroyed.get() || !unsafe { IsWindow(Some(handle)).as_bool() } {
             return;
@@ -1082,7 +1092,9 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // gpui is a dependency, so this crate's cfg(test) alone does not turn
+    // on the corresponding PlatformWindow method.
+    #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state
             .renderer

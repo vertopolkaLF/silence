@@ -4,8 +4,49 @@ fn current_mute_state() -> Result<bool> {
 }
 
 fn current_mic_in_use() -> Result<bool> {
-    let ignored_apps = STATE.lock().unwrap().tray_icon.mic_in_use_ignored_apps.clone();
-    Ok(!mic_using_apps_filtered(&ignored_apps)?.is_empty())
+    // Finish enumerating every endpoint first so a later COM failure still propagates.
+    let pids = active_capture_session_process_ids()?;
+    if pids.is_empty() {
+        return Ok(false);
+    }
+    let ignored = STATE.lock().unwrap().tray_icon.mic_in_use_ignored_apps.clone();
+    Ok(any_capture_app(pids, &ignored, process_image))
+}
+
+fn any_capture_app(
+    pids: Vec<u32>,
+    ignored: &[String],
+    mut lookup: impl FnMut(u32) -> ProcessImage,
+) -> bool {
+    pids.into_iter().any(|pid| {
+        let exe = lookup(pid).exe_name.unwrap_or_else(|| unknown_process_name(pid));
+        capture_app_visible(&exe, ignored)
+    })
+}
+
+fn capture_app_visible(exe: &str, ignored: &[String]) -> bool {
+    !is_own_executable_name(exe) && !is_process_image_ignored(exe, ignored)
+}
+
+#[test]
+fn background_cost_capture_filter_short_circuits_after_first_visible_app() {
+    let own = std::env::current_exe().unwrap();
+    let ignored = vec!["Ignored.EXE".into(), unknown_process_name(3)];
+    let mut calls = 0;
+    let mut lookup = |pid| {
+        calls += 1;
+        ProcessImage {
+            exe_name: match pid {
+                1 => Some(own.file_name().unwrap().to_string_lossy().into_owned()),
+                2 => Some("ignored.exe".into()),
+                _ => None,
+            },
+            image_path: None,
+        }
+    };
+    assert!(!any_capture_app(vec![1, 2, 3], &ignored, &mut lookup));
+    assert!(any_capture_app(vec![4, 5], &ignored, &mut lookup));
+    assert_eq!(calls, 4);
 }
 
 fn active_capture_session_process_ids() -> Result<Vec<u32>> {
@@ -100,16 +141,22 @@ fn is_own_executable_name(exe_name: &str) -> bool {
 }
 
 fn mic_using_apps_filtered(ignored_apps: &[String]) -> Result<Vec<MicUsingApp>> {
-    let mut apps = active_capture_session_process_ids()?
-        .into_iter()
+    Ok(capture_app_list(active_capture_session_process_ids()?, ignored_apps, process_image))
+}
+
+fn capture_app_list(
+    pids: Vec<u32>,
+    ignored_apps: &[String],
+    mut lookup: impl FnMut(u32) -> ProcessImage,
+) -> Vec<MicUsingApp> {
+    let mut apps = pids.into_iter()
         .filter_map(|pid| {
-            let process_image = process_image(pid);
+            let process_image = lookup(pid);
             let exe_name = process_image
                 .exe_name
                 .clone()
                 .unwrap_or_else(|| unknown_process_name(pid));
-            if is_own_executable_name(&exe_name) || is_process_image_ignored(&exe_name, ignored_apps)
-            {
+            if !capture_app_visible(&exe_name, ignored_apps) {
                 return None;
             }
             Some(MicUsingApp {
@@ -126,7 +173,27 @@ fn mic_using_apps_filtered(ignored_apps: &[String]) -> Result<Vec<MicUsingApp>> 
             .cmp(&right.name.to_ascii_lowercase())
             .then_with(|| left.pid.cmp(&right.pid))
     });
-    Ok(apps)
+    apps
+}
+
+#[test]
+fn background_cost_synthetic_capture_scan() {
+    use std::hint::black_box;
+    let pids: Vec<_> = (1..=32).rev().collect();
+    let lookup = |pid| ProcessImage {
+        exe_name: Some(format!("Synthetic{pid}.exe")),
+        image_path: None,
+    };
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert!(!black_box(capture_app_list(pids.clone(), &[], lookup)).is_empty());
+    }
+    let old = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert!(black_box(any_capture_app(pids.clone(), &[], lookup)));
+    }
+    eprintln!("synthetic capture, 1000 scans: list {old:?}, any {:?}", start.elapsed());
 }
 
 pub fn current_mic_using_apps() -> Vec<MicUsingApp> {
@@ -1164,7 +1231,9 @@ fn load_decoded_sound(cache_key: String, path: &Path) -> Result<SamplesBuffer> {
     }
 
     let engine = audio.as_mut().expect("audio engine initialized");
-    engine.decoded_sound(&cache_key, path)
+    engine.decoded_sound(cache_key, || {
+        fs::read(path).with_context(|| format!("read sound asset {}", path.display()))
+    })
 }
 
 fn load_decoded_sound_bytes(cache_key: String, bytes: &'static [u8]) -> Result<SamplesBuffer> {
@@ -1174,7 +1243,7 @@ fn load_decoded_sound_bytes(cache_key: String, bytes: &'static [u8]) -> Result<S
     }
 
     let engine = audio.as_mut().expect("audio engine initialized");
-    engine.decoded_sound_bytes(&cache_key, bytes.to_vec())
+    engine.decoded_sound(cache_key, || Ok(bytes))
 }
 
 fn play_theme_sound(theme: &str, muted: bool, volume: u8) -> Result<()> {

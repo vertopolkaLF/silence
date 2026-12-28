@@ -46,11 +46,22 @@ pub(crate) struct DirectXDevices {
 
 impl DirectXDevices {
     pub(crate) fn new() -> Result<Self> {
+        Self::with_warp_preference(false)
+    }
+
+    pub(crate) fn is_software(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+        unsafe { self.adapter.GetDesc1() }
+            .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+    }
+
+    pub(crate) fn with_warp_preference(prefer_warp: bool) -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
         let (adapter, device, device_context, feature_level) =
-            get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+            get_adapter(&dxgi_factory, debug_layer_available, prefer_warp)
+                .context("Getting DXGI adapter")?;
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
                 log::info!("Created device with Direct3D 11.1 feature level.")
@@ -107,14 +118,29 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
     debug_layer_available: bool,
+    prefer_warp: bool,
 ) -> Result<(
     IDXGIAdapter1,
     ID3D11Device,
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
 )> {
-    for adapter_index in 0.. {
-        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+    // Small transient flyouts can avoid loading a discrete GPU driver on
+    // every wake. Fall through to the normal adapter list on any WARP failure.
+    let mut warp = if prefer_warp {
+        unsafe { dxgi_factory.EnumWarpAdapter::<IDXGIAdapter1>() }.ok()
+    } else {
+        None
+    };
+    let mut adapter_index = 0;
+    loop {
+        let adapter: IDXGIAdapter1 = if let Some(adapter) = warp.take() {
+            adapter
+        } else {
+            let adapter = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+            adapter_index += 1;
+            adapter
+        };
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
@@ -136,8 +162,6 @@ fn get_adapter(
             return Ok((adapter, device, context.unwrap(), feature_level));
         }
     }
-
-    unreachable!()
 }
 
 #[inline]

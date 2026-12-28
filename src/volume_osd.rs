@@ -1,10 +1,8 @@
 //! Output-volume on-screen display.
 //!
-//! This is a second topmost click-through window on its own GPUI thread
-//! (`silence-gpui-volume-osd`), not a second surface on `silence-gpui-overlay`.
-//! The mic overlay thread exits when that overlay is disabled and it tears the
-//! whole platform down to swap fonts. A volume flyout has to appear while the
-//! mic overlay is off, and a mouse-wheel burst must not rebuild a window.
+//! The mixer and both overlay windows share a single GPUI platform. Only a
+//! presentation request starts the renderer, so media and settings updates
+//! can keep running while it sleeps.
 //!
 //! Theme ids match `gpui_overlay::theme::THEMES`. `display` uses the same
 //! monitor ids as the mic overlay (`Primary`, `Monitor2`, …) plus `cursor`
@@ -15,22 +13,23 @@
 //! flag restyle the OSD before it exits. The flag is handled before the
 //! single-instance mutex, so a running tray process is left alone.
 
+use crate::gpui_overlay::displays::{forget_monitors, monitor_rects, monitor_under_cursor, selected_monitor};
 use anyhow::{Context as _, Result};
 use flume::Sender;
 use once_cell::sync::Lazy;
 use std::{
     mem::size_of,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, AtomicIsize, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::Duration,
 };
 
 use windows::{
     Win32::{
-        Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED,
@@ -39,14 +38,10 @@ use windows::{
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
                 DwmSetWindowAttribute,
             },
-            Gdi::{
-                BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
-            },
+            Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT},
         },
         UI::{
             Controls::MARGINS,
-            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::*,
         },
     },
@@ -58,18 +53,11 @@ const ID_TOPMOST_TIMER: usize = 41;
 const TOPMOST_INTERVAL_MS: u32 = 1_000;
 
 static OSD: Lazy<Mutex<Option<NativeOsd>>> = Lazy::new(|| Mutex::new(None));
-static RUNTIME: Lazy<Mutex<Option<Runtime>>> = Lazy::new(|| Mutex::new(None));
 static READY: Lazy<Mutex<Option<Sender<()>>>> = Lazy::new(|| Mutex::new(None));
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// The card is entering or on screen (not fading out). Only then does a click
 /// on it count.
 static CARD_SHOWN: AtomicBool = AtomicBool::new(false);
-
-struct Runtime {
-    sender: Sender<Command>,
-    thread: Option<JoinHandle<()>>,
-    stopping: Arc<AtomicBool>,
-}
 
 pub(crate) enum Command {
     Show {
@@ -85,7 +73,8 @@ pub(crate) enum Command {
     Positioning(bool),
     /// The playing track changed; the meter's now-playing strip re-reads it.
     Media,
-    Shutdown,
+    /// Only the standalone demo waits for a window before its first show.
+    Prepare,
 }
 
 /// Where the flyout sits, and how long it stays after the latest change.
@@ -249,54 +238,6 @@ pub enum DeviceKind {
     Other,
 }
 
-/// Start the volume OSD thread. Later calls are free.
-pub fn volume_osd_init() -> Result<()> {
-    let mut runtime = RUNTIME.lock().unwrap();
-    if runtime.as_ref().is_some_and(|runtime| {
-        runtime.thread.as_ref().is_some_and(|thread| !thread.is_finished())
-    }) {
-        return Ok(());
-    }
-    // A stopped renderer must not leave a permanently dead sender behind.
-    runtime.take();
-    let stopping = Arc::new(AtomicBool::new(false));
-    let thread_stopping = stopping.clone();
-    let (sender, receiver) = flume::unbounded();
-    prepare(sender.clone())?;
-    let thread = thread::Builder::new()
-        .name("silence-gpui-volume-osd".into())
-        .spawn(move || {
-            while !thread_stopping.load(Ordering::Acquire) {
-                let surface_receiver = receiver.clone();
-                // Fresh thread per attempt also releases COM/driver TLS after failure.
-                let result = thread::Builder::new()
-                    .name("silence-gpui-volume-surface".into())
-                    .spawn(move || crate::gpui_overlay::volume::run(surface_receiver))
-                    .context("start volume OSD surface thread")
-                    .and_then(|thread| {
-                        thread.join().unwrap_or_else(|panic| {
-                            Err(crate::gpui_overlay::surface_panic(panic))
-                        })
-                    });
-                detach();
-                match result {
-                    Ok(()) => break,
-                    Err(error) => {
-                        crate::gpui_overlay::report_failure("volume OSD", &error);
-                        thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
-        })
-        .context("start volume OSD thread")?;
-    *runtime = Some(Runtime {
-        sender,
-        thread: Some(thread),
-        stopping,
-    });
-    Ok(())
-}
-
 pub fn volume_osd_show(content: VolumeOsdContent, style: &VolumeOsdStyle) {
     *AVOID.lock().unwrap() = match &content {
         VolumeOsdContent::App { avoid, .. } => *avoid,
@@ -310,17 +251,13 @@ pub fn volume_osd_show(content: VolumeOsdContent, style: &VolumeOsdStyle) {
 
 /// Restyle a visible flyout without restarting its content. Also restarts the hide timer.
 pub fn volume_osd_apply_style(style: &VolumeOsdStyle) {
-    send_if_running(Command::Style(style.clone()));
+    send(Command::Style(style.clone()));
 }
 
 /// "Move OSD": keep the flyout up and let the mouse drag it. The new spot is
 /// posted to the tray as `WM_VOLUME_OSD_MOVED` when a drag ends.
 pub fn volume_osd_set_positioning(active: bool) {
-    if active {
-        send(Command::Positioning(true));
-    } else {
-        send_if_running(Command::Positioning(false));
-    }
+    send(Command::Positioning(active));
 }
 
 /// Where the last drag left the card: (display id, x %, y %).
@@ -389,32 +326,20 @@ pub(crate) fn set_positioning_native(active: bool) {
 /// The media watcher read a different track or state. A running OSD updates
 /// its now-playing strip in place.
 pub(crate) fn media_changed() {
-    send_if_running(Command::Media);
+    send(Command::Media);
 }
 
 /// No-op when the OSD thread was never started.
 pub fn volume_osd_hide() {
-    send_if_running(Command::Hide);
+    send(Command::Hide);
 }
 
-/// Popup commands share the OSD thread. Showing starts it; the rest only
-/// matter while it already runs.
 pub(crate) fn send_popup(command: crate::volume_popup::PopupCommand) {
-    if matches!(
-        command,
-        crate::volume_popup::PopupCommand::Show { .. } | crate::volume_popup::PopupCommand::Prewarm
-    ) {
-        send(Command::Popup(command));
-    } else {
-        send_if_running(Command::Popup(command));
-    }
+    send(Command::Popup(command));
 }
 
-/// Restyle/hide must not spin up a GPUI thread for an OSD nobody has shown.
-fn send_if_running(command: Command) {
-    if let Some(runtime) = RUNTIME.lock().unwrap().as_ref() {
-        let _ = runtime.sender.send(command);
-    }
+fn send(command: Command) {
+    crate::gpui_overlay::runtime::volume_command(command);
 }
 
 /// Hidden CLI: cycle levels, mute, and a device change, then exit.
@@ -425,7 +350,7 @@ pub fn run_demo() -> Result<()> {
         .collect();
     let (ready_tx, ready_rx) = flume::bounded(1);
     *READY.lock().unwrap() = Some(ready_tx);
-    volume_osd_init()?;
+    send(Command::Prepare);
     let _ = ready_rx.recv_timeout(Duration::from_secs(10));
     // The HWND exists. Give the first off-screen warmup paint a moment.
     thread::sleep(Duration::from_millis(250));
@@ -483,29 +408,8 @@ pub fn run_demo() -> Result<()> {
     Ok(())
 }
 
-fn send(command: Command) {
-    if let Err(error) = volume_osd_init() {
-        eprintln!("volume OSD: {error:#}");
-        return;
-    }
-    if let Some(runtime) = RUNTIME.lock().unwrap().as_ref() {
-        let _ = runtime.sender.send(command);
-    }
-}
-
 fn shutdown() {
-    let thread = {
-        let mut runtime = RUNTIME.lock().unwrap();
-        let Some(runtime) = runtime.as_mut() else {
-            return;
-        };
-        runtime.stopping.store(true, Ordering::Release);
-        let _ = runtime.sender.send(Command::Shutdown);
-        runtime.thread.take()
-    };
-    if let Some(thread) = thread {
-        let _ = thread.join();
-    }
+    crate::gpui_overlay::runtime::shutdown();
 }
 
 pub(crate) fn resolve_display(requested: &str) -> String {
@@ -600,7 +504,13 @@ pub(crate) fn present(visible: bool) {
 }
 
 pub(crate) fn set_card_shown(shown: bool) {
-    CARD_SHOWN.store(shown, Ordering::Relaxed);
+    if CARD_SHOWN.swap(shown, Ordering::Relaxed) && !shown {
+        crate::gpui_overlay::runtime::check_idle();
+    }
+}
+
+pub(crate) fn card_shown() -> bool {
+    CARD_SHOWN.load(Ordering::Relaxed)
 }
 
 /// The window stays click-through, so the tray's mouse hook asks this. Only
@@ -678,10 +588,9 @@ pub(crate) fn monitor_scale() -> f32 {
         .unwrap_or(1.0)
 }
 
-fn prepare(sender: Sender<Command>) -> Result<()> {
+fn prepare() {
     *OSD.lock().unwrap() = Some(NativeOsd {
         hwnd: HWND::default(),
-        sender,
         display: crate::OVERLAY_DISPLAY_PRIMARY.to_string(),
         position_x: 50.0,
         position_y: 92.0,
@@ -701,10 +610,10 @@ fn prepare(sender: Sender<Command>) -> Result<()> {
         positioning: false,
         dragging: false,
     });
-    Ok(())
 }
 
 pub(crate) fn attach(hwnd: HWND) -> Result<()> {
+    prepare();
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
         let decorations =
@@ -755,12 +664,9 @@ pub(crate) fn attach(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-fn detach() {
-    if let Some(osd) = OSD.lock().unwrap().as_mut() {
-        osd.hwnd = HWND::default();
-        osd.presented = false;
-        osd.last_surface = None;
-    }
+pub(crate) fn detach() {
+    CARD_SHOWN.store(false, Ordering::Relaxed);
+    OSD.lock().unwrap().take();
 }
 
 pub(crate) fn apply_frame(hwnd: HWND) {
@@ -819,7 +725,6 @@ pub(crate) fn apply_frame(hwnd: HWND) {
 
 struct NativeOsd {
     hwnd: HWND,
-    sender: Sender<Command>,
     display: String,
     position_x: f32,
     position_y: f32,
@@ -924,132 +829,13 @@ impl NativeOsd {
     }
 
     fn dpi_scale(&self) -> f32 {
-        let monitor = selected_monitor(&self.display);
-        if !monitor.handle.0.is_null() {
-            return monitor_dpi_scale(monitor.handle);
-        }
-        if self.hwnd.0.is_null() {
-            return 1.0;
-        }
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
-        dpi as f32 / 96.0
+        selected_monitor(&self.display).scale(self.hwnd) as f32
     }
 }
 
 fn percent_to_axis(percent: f32, screen: i32, size: i32) -> i32 {
     let available = (screen - size).max(0) as f32;
     (available * percent.clamp(0.0, 100.0) / 100.0).round() as i32
-}
-
-fn selected_monitor(display: &str) -> MonitorRect {
-    let monitors = monitor_rects();
-    let primary_index = monitors
-        .iter()
-        .position(|monitor| monitor.primary)
-        .unwrap_or(0);
-    if display == crate::OVERLAY_DISPLAY_PRIMARY || display.is_empty() {
-        return monitors.into_iter().nth(primary_index).unwrap_or_default();
-    }
-    if let Some(monitor) = monitors.iter().find(|monitor| monitor.id == display) {
-        return monitor.clone();
-    }
-    monitors.into_iter().nth(primary_index).unwrap_or_default()
-}
-
-fn monitor_under_cursor() -> String {
-    let mut cursor = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cursor);
-    }
-    let handle = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
-    let monitors = monitor_rects();
-    monitors
-        .into_iter()
-        .find(|monitor| monitor.handle == handle)
-        .map(|monitor| {
-            if monitor.primary {
-                crate::OVERLAY_DISPLAY_PRIMARY.to_string()
-            } else {
-                monitor.id
-            }
-        })
-        .unwrap_or_else(|| crate::OVERLAY_DISPLAY_PRIMARY.to_string())
-}
-
-/// Monitors as last enumerated. Layout asks several times per animation
-/// frame; display changes clear it, and it expires on its own as a backstop.
-static MONITORS: Lazy<Mutex<Option<(std::time::Instant, Vec<MonitorRect>)>>> =
-    Lazy::new(|| Mutex::new(None));
-const MONITORS_TTL: Duration = Duration::from_secs(2);
-
-fn forget_monitors() {
-    *MONITORS.lock().unwrap() = None;
-}
-
-fn monitor_rects() -> Vec<MonitorRect> {
-    if let Some((at, monitors)) = MONITORS.lock().unwrap().as_ref()
-        && at.elapsed() < MONITORS_TTL
-    {
-        return monitors.clone();
-    }
-    let monitors = enumerate_monitors();
-    *MONITORS.lock().unwrap() = Some((std::time::Instant::now(), monitors.clone()));
-    monitors
-}
-
-fn enumerate_monitors() -> Vec<MonitorRect> {
-    let mut monitors = Vec::<MonitorRect>::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            HDC::default(),
-            None,
-            Some(collect_monitor_rect),
-            LPARAM(&mut monitors as *mut _ as isize),
-        );
-    }
-    monitors
-}
-
-#[derive(Clone, Default)]
-struct MonitorRect {
-    handle: HMONITOR,
-    id: String,
-    rect: RECT,
-    primary: bool,
-}
-
-// HMONITOR is a plain handle value, valid on any thread.
-unsafe impl Send for MonitorRect {}
-
-unsafe extern "system" fn collect_monitor_rect(
-    monitor: HMONITOR,
-    _hdc: HDC,
-    _rect: *mut RECT,
-    data: LPARAM,
-) -> BOOL {
-    let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorRect>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        monitors.push(MonitorRect {
-            handle: monitor,
-            id: format!("Monitor{}", monitors.len() + 1),
-            rect: info.rcMonitor,
-            primary: (info.dwFlags & 1) != 0,
-        });
-    }
-    true.into()
-}
-
-fn monitor_dpi_scale(monitor: HMONITOR) -> f32 {
-    let mut dpi_x = 96u32;
-    let mut dpi_y = 96u32;
-    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_err() {
-        return 1.0;
-    }
-    dpi_x.max(dpi_y).max(96) as f32 / 96.0
 }
 
 /// Turn the dropped window position into a monitor and percentages, store it
@@ -1089,11 +875,7 @@ fn finish_drag(hwnd: HWND) {
         let y = ((card_top - rect.top) as f32 / span_y * 100.0).clamp(0.0, 100.0);
         // "Monitor under cursor" stays that way; a fixed monitor follows the drop.
         if !osd.display.eq_ignore_ascii_case(crate::VOLUME_OSD_DISPLAY_CURSOR) {
-            osd.display = if monitor.primary {
-                crate::OVERLAY_DISPLAY_PRIMARY.to_string()
-            } else {
-                monitor.id.clone()
-            };
+            osd.display = monitor.display_id();
         }
         osd.position_x = x;
         osd.position_y = y;
@@ -1152,7 +934,7 @@ unsafe extern "system" fn volume_wnd_proc(
             } else if let Some(osd) = OSD.lock().unwrap().as_mut() {
                 if osd.awaiting_first_paint && osd.presented {
                     osd.awaiting_first_paint = false;
-                    let _ = osd.sender.send(Command::SurfaceReady);
+                    send(Command::SurfaceReady);
                 }
             }
             result
@@ -1197,6 +979,8 @@ unsafe extern "system" fn volume_wnd_proc(
                     },
                 );
                 if visible {
+                    // Ensure even an off-screen warmup gets its first paint.
+                    let _ = InvalidateRect(hwnd, None, false);
                     restore_topmost(hwnd);
                     if SetTimer(hwnd, ID_TOPMOST_TIMER, TOPMOST_INTERVAL_MS, None) == 0 {
                         eprintln!("volume OSD: failed to start topmost timer");

@@ -691,10 +691,6 @@ fn show_volume_osd(content: volume_osd::VolumeOsdContent) {
     if !enabled {
         return;
     }
-    if let Err(err) = volume_osd::volume_osd_init() {
-        eprintln!("failed to start volume OSD: {err:?}");
-        return;
-    }
     volume_osd::volume_osd_show(content, &style);
 }
 
@@ -716,15 +712,6 @@ pub(crate) fn show_app_volume_osd(app: volume_sessions::AppVolume, preview: Opti
 
 /// App icons in the OSD are drawn from this many pixels, enough for 2x scale.
 const APP_OSD_ICON_PX: u32 = 64;
-
-/// Start the OSD thread (and the popup window on it) and the wallpaper blur
-/// now, so the first volume change or click shows them without a delay.
-pub(crate) fn prewarm_volume_ui() {
-    crate::gpui_overlay::mica::prewarm();
-    if let Err(err) = volume_osd::volume_osd_init() {
-        eprintln!("failed to start volume OSD: {err:?}");
-    }
-}
 
 static OSD_POSITIONING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -788,10 +775,6 @@ pub(crate) fn show_now_playing_osd(
         let app = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         music_osd_style(&app.volume)
     };
-    if let Err(err) = volume_osd::volume_osd_init() {
-        eprintln!("failed to start volume OSD: {err:?}");
-        return;
-    }
     let action = if playing {
         volume_osd::MediaAction::Play
     } else {
@@ -819,10 +802,6 @@ pub(crate) fn show_music_osd(
         }
         music_osd_style(&app.volume)
     };
-    if let Err(err) = volume_osd::volume_osd_init() {
-        eprintln!("failed to start volume OSD: {err:?}");
-        return;
-    }
     volume_osd::volume_osd_show(volume_osd::VolumeOsdContent::Media { track, action }, &style);
 }
 
@@ -851,10 +830,6 @@ pub(crate) fn preview_volume_osd() {
 /// "while muted" mode) appears without waiting for the next volume change.
 pub(crate) fn apply_volume_osd_config(config: &Config, was_pinned: bool) {
     let style = volume_osd_style(&config.volume);
-    if config.modules.volume {
-        // Turning the module on warms the OSD and popup like a fresh start.
-        let _ = volume_osd::volume_osd_init();
-    }
     if volume_popup::volume_popup_open() {
         volume_popup::volume_popup_update(popup_state(&output_volume_state()));
     }

@@ -1,52 +1,51 @@
-//! A GPU-composited overlay on its own Windows UI thread.
-//! Dioxus settings and the existing audio/tray message loop remain independent.
+//! The microphone, volume flyout and mixer share a demand-driven GPUI renderer.
+//! Settings and the tray's Win32 message loop stay independent.
 // Rounded decoration clipping also handles coincident arc endpoints at full pill radius.
 mod clip;
 mod details;
+pub(crate) mod displays;
 pub(crate) mod fonts;
 pub(crate) mod backdrop;
+mod images;
 pub(crate) mod mica;
 mod motion;
 pub(crate) mod preview;
+pub(crate) mod runtime;
 mod sticker;
 pub(crate) mod theme;
 pub(crate) mod volume;
 mod volume_popup;
 
 use crate::{OverlayConfig, native_overlay};
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{
     App, AssetSource, Bounds, BoxShadow, Context, FontWeight, IntoElement, Render, SharedString,
     Task, TextRun, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    WindowingRequest, div, font, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
+    WindowHandle, div, font, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
     size, svg,
 };
 use motion::Motion;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     borrow::Cow,
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, Mutex},
-    thread,
     time::{Duration, Instant},
 };
 use theme::{Look, Shadow, System, color_alpha};
 use windows::Win32::Foundation::HWND;
 
-/// Ambient theme details redraw at ~30 fps; transitions still follow vsync.
-const AMBIENT_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Moving detail gets ~30 fps. Neon's only ambient change is the opacity
+/// of a blurred halo, with 32 updates per four-second cycle. Transitions
+/// still use vsync, including changes to the icon and the card's position.
+fn ambient_interval(halo_only: bool) -> Duration {
+    Duration::from_millis(if halo_only { 125 } else { 33 })
+}
 /// "Fade on hover": the windows are click-through, so the pointer is polled.
 pub(crate) const HOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Opacity of an OSD under the pointer with "fade on hover" on.
 pub(crate) const HOVER_ALPHA: f32 = 0.15;
 pub(crate) const HOVER_FADE_MS: u64 = 180;
 
-pub(super) enum Command {
-    Refresh,
-    SurfaceReady,
-    Shutdown,
-}
+pub(crate) use runtime::Command;
 
 #[derive(Clone)]
 pub(super) struct Snapshot {
@@ -65,6 +64,9 @@ impl AssetSource for OverlayAssets {
                 "../../assets/icons/solar-danger-triangle-linear.svg"
             ))));
         }
+        if let Some(svg) = volume::icon_svg(path) {
+            return Ok(Some(Cow::Borrowed(svg.as_bytes())));
+        }
         let Some((pair, state)) = path.split_once('/') else {
             return Ok(None);
         };
@@ -77,202 +79,54 @@ impl AssetSource for OverlayAssets {
     }
 }
 
-pub(super) fn start(muted: bool, settings: OverlayConfig) -> Result<()> {
-    let (sender, receiver) = flume::unbounded();
-    native_overlay::prepare(muted, settings, sender.clone())?;
-    thread::Builder::new()
-        .name("silence-gpui-overlay".into())
-        .spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let checkpoint = Arc::new(Mutex::new(None));
-                'surfaces: loop {
-                    // An enabled overlay stays warm between visibility changes.
-                    // Only disabling it releases the platform/DirectX resources;
-                    // rebuilding them on every show delays the first pixels.
-                    let Some(snapshot) = native_overlay::snapshot() else {
-                        break;
-                    };
-                    if !snapshot.visible && !snapshot.settings.enabled {
-                        match receiver.recv() {
-                            Ok(Command::Refresh) => continue,
-                            _ => break,
-                        }
-                    }
-                    let resumed = checkpoint.lock().unwrap().take();
-                    let surface_checkpoint = checkpoint.clone();
-                    let surface_sender = sender.clone();
-                    let surface_receiver = receiver.clone();
-                    // Finish the OS thread too: COM/DirectWrite/driver TLS caches
-                    // must not survive into the next theme's renderer.
-                    let surface = thread::Builder::new()
-                        .name("silence-gpui-surface".into())
-                        .spawn(move || {
-                            run_surface(
-                                snapshot,
-                                resumed,
-                                surface_checkpoint,
-                                surface_sender,
-                                surface_receiver,
-                            )
-                        })
-                        .context("start GPUI surface thread")
-                        .and_then(|thread| {
-                            thread.join().unwrap_or_else(|panic| Err(surface_panic(panic)))
-                        });
-                    native_overlay::suspend_surface();
-                    release_unused_heap_pages();
-                    if let Err(error) = surface {
-                        report_failure("microphone overlay", &error);
-                        // Keep the latest native state and retry on a fresh OS thread:
-                        // a failed COM/DirectX initialization must not kill the overlay.
-                        let retry_at = Instant::now() + Duration::from_secs(1);
-                        loop {
-                            match receiver.recv_timeout(retry_at.saturating_duration_since(Instant::now())) {
-                                Ok(Command::Shutdown) | Err(flume::RecvTimeoutError::Disconnected) => {
-                                    break 'surfaces;
-                                }
-                                Err(flume::RecvTimeoutError::Timeout) => break,
-                                Ok(_) => {}
-                            }
-                        }
-                        continue;
-                    }
-                    if checkpoint.lock().unwrap().is_none() {
-                        break;
-                    }
+fn open_mic(initial: Snapshot, cx: &mut App) -> Result<WindowHandle<OverlayView>> {
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(100.), px(100.)),
+                size(px(72.), px(72.)),
+            ))),
+            titlebar: None,
+            inactive_frame_interval: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        |window, cx| cx.new(|_| OverlayView::new(initial, window)),
+    )?;
+    let attached = handle.update(cx, |view, window, cx| -> Result<()> {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)?.as_raw() else {
+            anyhow::bail!("GPUI overlay requires a Windows window");
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        native_overlay::attach(hwnd)?;
+        view.backdrop_hwnd = Some(hwnd);
+        window.on_window_should_close(cx, |_, _| false);
+        // Some display/driver combinations never send the first WM_PAINT.
+        // This task is tied to this view, not its replacement after idle.
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let _ = view.update(cx, |view, cx| {
+                if !view.surface_ready && view.state.visible {
+                    view.surface_ready = true;
+                    view.accept(view.state.clone());
+                    cx.notify();
                 }
-                checkpoint.lock().unwrap().take();
-                sticker::clear_cache();
-            }));
-            if outcome.is_err() {
-                eprintln!("GPUI overlay initialization panicked; see stderr");
-            }
-            native_overlay::detach();
-        })
-        .context("start GPUI overlay UI thread")?;
-    Ok(())
-}
-
-fn run_surface(
-    initial: Snapshot,
-    resumed: Option<ResumeState>,
-    checkpoint: Arc<Mutex<Option<ResumeState>>>,
-    sender: flume::Sender<Command>,
-    receiver: flume::Receiver<Command>,
-) -> Result<()> {
-    let startup_error = Rc::new(RefCell::new(None));
-    let app_error = startup_error.clone();
-    // Dropping this task cancels its pending recv before the next platform starts.
-    // A detached receiver could otherwise steal commands from the new surface.
-    let commands = Rc::new(RefCell::new(None));
-    let app_commands = commands.clone();
-    let platform = Rc::new(
-        gpui_windows::WindowsPlatform::new(false).context("initialize GPUI Windows platform")?,
-    );
-    gpui::Application::with_platform(platform)
-        .with_quit_mode(gpui::QuitMode::Explicit)
-        .with_assets(OverlayAssets)
-        .run(move |cx: &mut App| {
-            let opened = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(100.), px(100.)),
-                        size(px(72.), px(72.)),
-                    ))),
-                    titlebar: None,
-                    inactive_frame_interval: None,
-                    focus: false,
-                    show: false,
-                    kind: WindowKind::PopUp,
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    cx.new(|_| {
-                        let mut view =
-                            OverlayView::new(initial.clone(), window, checkpoint.clone());
-                        if let Some(resumed) = resumed {
-                            view.state = resumed.state;
-                            view.layers = resumed.layers;
-                            view.width = resumed.width;
-                            view.height = resumed.height;
-                            view.visibility = resumed.visibility;
-                            view.slide = resumed.slide;
-                            view.measured = resumed.measured;
-                            view.detail_epoch = resumed.detail_epoch;
-                        }
-                        view.accept(initial.clone());
-                        view.recycle_requested = false;
-                        view.needs_measure = true;
-                        view
-                    })
-                },
-            );
-            let result = opened.and_then(|handle| {
-                handle.update(cx, |view, window, _| -> Result<()> {
-                    let RawWindowHandle::Win32(raw) =
-                        HasWindowHandle::window_handle(window)?.as_raw()
-                    else {
-                        anyhow::bail!("GPUI overlay requires a Windows window");
-                    };
-                    let hwnd = HWND(raw.hwnd.get() as *mut _);
-                    native_overlay::attach(hwnd, initial.muted, initial.settings, sender.clone())?;
-                    view.backdrop_hwnd = Some(hwnd);
-                    // A hidden GPUI window may not receive its first paint. Present
-                    // the native surface before requesting the initial render.
-                    if native_overlay::snapshot().is_some_and(|snapshot| snapshot.visible) {
-                        native_overlay::present(true);
-                    }
-                    let _ = sender.send(Command::Refresh);
-                    Ok(())
-                })??;
-                *app_commands.borrow_mut() = Some(cx.spawn(async move |cx| {
-                    while let Ok(command) = receiver.recv_async().await {
-                        let mut surface_ready = matches!(command, Command::SurfaceReady);
-                        let mut shutdown = matches!(command, Command::Shutdown);
-                        while let Ok(command) = receiver.try_recv() {
-                            shutdown |= matches!(command, Command::Shutdown);
-                            surface_ready |= matches!(command, Command::SurfaceReady);
-                        }
-                        if shutdown {
-                            checkpoint.lock().unwrap().take();
-                            let _ = cx.update(|cx| cx.quit());
-                            break;
-                        }
-                        let Some(snapshot) = native_overlay::snapshot() else {
-                            break;
-                        };
-                        if snapshot.visible {
-                            native_overlay::present(true);
-                        }
-                        if handle
-                            .update(cx, |view, _, cx| {
-                                view.surface_ready |= surface_ready;
-                                view.accept(snapshot);
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }));
-                Ok(())
             });
-            if let Err(error) = result {
-                *app_error.borrow_mut() = Some(error);
-                cx.quit();
-            }
-        });
-    commands.borrow_mut().take();
-    let error = startup_error.borrow_mut().take();
-    match error {
-        Some(error) => Err(error),
-        None => Ok(()),
+        }).detach();
+        Ok(())
+    })?;
+    if let Err(error) = attached {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        native_overlay::suspend_surface();
+        return Err(error);
     }
+    Ok(handle)
 }
 
 pub(crate) fn surface_panic(panic: Box<dyn std::any::Any + Send>) -> anyhow::Error {
@@ -312,9 +166,8 @@ fn release_unused_heap_pages() {
             },
         },
     };
-    // Return genuinely freed LFH allocations after destroying a renderer/font
-    // collection. This decommits unused heap pages; it does not trim the working
-    // set or page out live resources to make Task Manager look smaller.
+    // Return genuinely freed LFH allocations after closing the last renderer.
+    // This decommits unused heap pages without trimming live working sets.
     let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
         Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
         Flags: 0,
@@ -335,21 +188,7 @@ struct ContentLayer {
     opacity: Motion,
 }
 
-struct ResumeState {
-    state: Snapshot,
-    layers: Vec<ContentLayer>,
-    width: Motion,
-    height: Motion,
-    visibility: Motion,
-    slide: Motion,
-    measured: bool,
-    detail_epoch: Instant,
-}
-
 struct OverlayView {
-    checkpoint: Arc<Mutex<Option<ResumeState>>>,
-    loaded_fonts: fonts::Loaded,
-    recycle_requested: bool,
     surface_ready: bool,
     state: Snapshot,
     layers: Vec<ContentLayer>,
@@ -376,11 +215,8 @@ struct OverlayView {
 }
 
 impl OverlayView {
-    fn new(state: Snapshot, window: &Window, checkpoint: Arc<Mutex<Option<ResumeState>>>) -> Self {
+    fn new(state: Snapshot, window: &Window) -> Self {
         Self {
-            checkpoint,
-            loaded_fonts: Default::default(),
-            recycle_requested: false,
             surface_ready: false,
             layers: vec![ContentLayer {
                 state: state.clone(),
@@ -616,7 +452,7 @@ impl Render for OverlayView {
         for layer in &self.layers {
             let look = Look::resolve(&layer.state, self.system);
             if let Some(family) = required_font(&look) {
-                self.loaded_fonts.ensure(&family, cx.text_system());
+                fonts::ensure(&family, cx);
             }
         }
         let look = Look::resolve(&self.state, self.system);
@@ -629,6 +465,7 @@ impl Render for OverlayView {
                     hwnd,
                     backdrop::glass_luminosity(self.system.light),
                     backdrop::Material::Acrylic,
+                    cx,
                 ) {
                     Ok(brush) => Some(brush),
                     Err(error) => {
@@ -702,8 +539,9 @@ impl Render for OverlayView {
         } else if detail_animating && self.ambient_frame.is_none() {
             // Ambient details loop forever: cap them instead of drawing every vsync,
             // which costs a CPU core's worth of frames on high-refresh displays.
+            let interval = ambient_interval(self.state.settings.theme == "Neon");
             self.ambient_frame = Some(cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(AMBIENT_FRAME_INTERVAL).await;
+                cx.background_executor().timer(interval).await;
                 let _ = view.update(cx, |view, cx| {
                     view.ambient_frame = None;
                     cx.notify();
@@ -780,8 +618,6 @@ impl Render for OverlayView {
         } else {
             false
         };
-        // A hidden, enabled surface stays ready for its next entrance. A disabled
-        // overlay can retire as soon as its exit stops contributing pixels.
         let settled = !should_present
             || (!self.width.active(now)
                 && !self.height.active(now)
@@ -796,40 +632,6 @@ impl Render for OverlayView {
             });
             if !sticker_active {
                 sticker::clear_cache();
-            }
-            // Only retire the GPUI surface once the overlay is disabled and hidden;
-            // recycling on theme/font changes destroys the live window and blinks.
-            if !self.recycle_requested && !should_present && !self.state.settings.enabled {
-                self.recycle_requested = true;
-                cx.defer_in(window, |view, window, cx| {
-                    *view.checkpoint.lock().unwrap() = Some(ResumeState {
-                        state: view.state.clone(),
-                        layers: view.layers.clone(),
-                        width: view.width.clone(),
-                        height: view.height.clone(),
-                        visibility: view.visibility.clone(),
-                        slide: view.slide.clone(),
-                        measured: view.measured,
-                        detail_epoch: view.detail_epoch,
-                    });
-                    // WindowsWindow::drop schedules RevokeDragDrop/DestroyWindow
-                    // on GPUI's executor. Keep pumping it before quitting; quitting
-                    // first strands the HWND and its renderer behind COM references.
-                    view.backdrop = None;
-                    window.remove_window();
-                    cx.defer(|cx| {
-                        cx.spawn(async move |cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(100))
-                                .await;
-                            let _ = cx.update(|cx| {
-                                cx.request_windowing(WindowingRequest::Headless).detach();
-                                cx.quit();
-                            });
-                        })
-                        .detach();
-                    });
-                });
             }
         }
 

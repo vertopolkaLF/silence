@@ -38,7 +38,7 @@ fn start_xinput_monitor(enable_hotkeys: bool) {
                 previous_analog_levels.fill(Default::default());
                 previous_left_trigger.fill(false);
                 previous_right_trigger.fill(false);
-                thread::sleep(Duration::from_millis(GAMEPAD_INACTIVE_POLL_MS));
+                wait_for_gamepad_monitoring(enable_hotkeys);
                 continue;
             }
 
@@ -258,7 +258,7 @@ fn run_background_app() -> Result<()> {
     register_class(instance.into())?;
     let hwnd = create_message_window(instance.into())?;
     let muted = indicator_mute_state().ok();
-    let mic_in_use = if microphone_module_enabled() {
+    let mic_in_use = if mic_usage_polling_enabled() {
         current_mic_in_use().unwrap_or(false)
     } else {
         false
@@ -293,9 +293,6 @@ fn run_background_app() -> Result<()> {
     queue_bluetooth_handsfree_sync();
     // Seed the default microphone so the first real switch shows the OSD.
     on_capture_endpoints_changed();
-    if volume_module_enabled() {
-        prewarm_volume_ui();
-    }
     add_tray_icon(hwnd)?;
     add_volume_tray_icon(hwnd);
     if !STATE.lock().unwrap().welcome_completed {
@@ -463,28 +460,26 @@ fn start_gamepad_monitor(enable_hotkeys: bool) {
     if GILRS_MONITOR_STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    thread::spawn(move || {
-        let Ok(mut gilrs) = Gilrs::new() else {
+    thread::spawn(move || loop {
+        wait_for_gamepad_monitoring(enable_hotkeys);
+        // Input only. gilrs 0.11's optional force-feedback server outlives
+        // its handle, so starting it on each recording would leak a thread.
+        let Ok(mut gilrs) = GilrsBuilder::new().with_force_feedback(false).build() else {
+            GILRS_MONITOR_STARTED.store(false, Ordering::Relaxed);
             eprintln!("failed to initialize gamepad input");
             return;
         };
         let mut connected_gamepads = gilrs.gamepads().count();
         let mut analog_levels = HashMap::new();
 
-        loop {
-            if !gamepad_monitoring_needed(enable_hotkeys) {
-                reset_gamepad_backend(false, enable_hotkeys);
-                analog_levels.clear();
-                thread::sleep(Duration::from_millis(GAMEPAD_INACTIVE_POLL_MS));
-                continue;
-            }
-
+        while gamepad_monitoring_needed(enable_hotkeys) {
             let timeout = if connected_gamepads == 0 {
                 Duration::from_millis(GAMEPAD_INACTIVE_POLL_MS)
             } else {
                 Duration::from_millis(GILRS_ACTIVE_POLL_MS)
             };
 
+            let check_at = Instant::now() + Duration::from_millis(GILRS_ACTIVE_POLL_MS);
             while let Some(event) = gilrs.next_event_blocking(Some(timeout)) {
                 let analog = match event.event {
                     EventType::Connected => {
@@ -527,17 +522,35 @@ fn start_gamepad_monitor(enable_hotkeys: bool) {
                 }
                 handle_gamepad_event(GamepadSource::Gilrs(event.id), event.event, enable_hotkeys);
 
-                if connected_gamepads == 0 {
+                // Continuous axis events must not starve the disable check.
+                if connected_gamepads == 0 || Instant::now() >= check_at {
                     break;
                 }
             }
         }
+        reset_gamepad_backend(false, enable_hotkeys);
+        // Drop Gilrs before parking: its WGI thread polls even with no controllers
+        // and would otherwise queue button presses throughout the pause.
     });
+}
+
+// Both activation paths (settings recording and live config) call ensure.
+// Recheck under the same mutex as notify to avoid losing a concurrent activation.
+static GAMEPAD_WAIT: Mutex<()> = Mutex::new(());
+static GAMEPAD_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn wait_for_gamepad_monitoring(enable_hotkeys: bool) {
+    let mut guard = GAMEPAD_WAIT.lock().unwrap();
+    while !gamepad_monitoring_needed(enable_hotkeys) {
+        guard = GAMEPAD_WAKE.wait(guard).unwrap();
+    }
 }
 
 fn ensure_gamepad_monitors(enable_hotkeys: bool) {
     start_gamepad_monitor(enable_hotkeys);
     start_xinput_monitor(enable_hotkeys);
+    let _guard = GAMEPAD_WAIT.lock().unwrap();
+    GAMEPAD_WAKE.notify_all();
 }
 
 fn gamepad_monitoring_needed(enable_hotkeys: bool) -> bool {
@@ -550,7 +563,27 @@ fn gamepad_monitoring_needed(enable_hotkeys: bool) -> bool {
     }
     let state = STATE.lock().unwrap();
     (state.modules.microphone && auto_mute_monitoring_enabled(&state.auto_mute))
-        || state.hotkeys.iter().any(|hotkey| hotkey.gamepad.is_some())
+        || state.hotkeys.iter().any(|hotkey| {
+            hotkey.gamepad.is_some() && gamepad_module_enabled(hotkey.action.module(), &state.modules)
+        })
+}
+
+fn gamepad_module_enabled(module: HotkeyModule, modules: &ModulesConfig) -> bool {
+    match module {
+        HotkeyModule::Microphone => modules.microphone,
+        HotkeyModule::Volume => modules.volume,
+        HotkeyModule::System => true,
+    }
+}
+
+#[test]
+fn background_cost_gamepad_system_bindings_survive_disabled_modules() {
+    let mut modules = ModulesConfig { microphone: false, volume: false };
+    assert!(gamepad_module_enabled(HotkeyModule::System, &modules));
+    assert!(!gamepad_module_enabled(HotkeyModule::Microphone, &modules));
+    assert!(!gamepad_module_enabled(HotkeyModule::Volume, &modules));
+    modules.volume = true;
+    assert!(gamepad_module_enabled(HotkeyModule::Volume, &modules));
 }
 
 fn reset_gamepad_backend(xinput: bool, enable_hotkeys: bool) {

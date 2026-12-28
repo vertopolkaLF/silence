@@ -11,6 +11,8 @@ so the crate builds independently of the Zed workspace.
 Silence enables the `small-overlay` feature for its small, fixed-size overlay:
 
 - Create shader/instance pipelines only when their primitive is first uploaded.
+- Defer the two path textures until a scene actually draws paths. Release their
+  views on resize and restore the rasterizer state when drawing a sibling window.
 - Create color-glyph GPU resources only when rendering a color glyph.
 - Load the system font collection on first font lookup/enumeration.
 - Start sprite atlases at 128x128 and allocate larger pages when necessary.
@@ -18,6 +20,21 @@ Silence enables the `small-overlay` feature for its small, fixed-size overlay:
   device thread safety. This trades driver parallelism for memory and is intended
   for the tiny overlay, not arbitrary large GPUI applications.
 - Clear bound D3D11 state and flush once at renderer teardown.
+- Start hidden popups with a 1 by 1 client area. Silence supplies their
+  measured bounds before display. Drop the close callback before calling
+  `DestroyWindow` for a window already removed by GPUI.
+
+The tray can request WARP for a short interaction, with normal adapter selection
+as a fallback. During continuous animation (48 or more frames in two seconds,
+with no gap over 80 ms), a worker prepares a hardware device while the current
+one continues drawing. The platform reuses its device recovery path to switch
+all live windows. If a window cannot switch, the provider restores the software
+device. Settings keep their default hardware preference.
+
+Every windowed session gets its own stop flag, frame demand and device-loss
+signal. The UI thread checks the session before installing replacement devices
+and snapshots the list of windows before sending synchronous messages. A
+retired provider cannot take a new session's wake-up or replace its devices.
 
 Independently of that feature, `WM_ENDSESSION` no longer quits GPUI and calls
 `std::process::exit` from the overlay thread. That ran DLL detach for every

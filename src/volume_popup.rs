@@ -41,16 +41,96 @@ pub struct VolumePopupState {
 
 pub(crate) enum PopupCommand {
     Show {
+        request: ShowRequest,
         anchor: RECT,
         state: VolumePopupState,
     },
-    Update(VolumePopupState),
-    Close,
-    /// Create the hidden window ahead of the first click.
-    Prewarm,
+    Update(u64, VolumePopupState),
+    Close(u64),
 }
 
-static OPEN: AtomicBool = AtomicBool::new(false);
+// The tray owns the requested generation. The renderer claims it only when
+// it actually consumes Show, so teardown cannot cancel a queued successor.
+#[derive(Default)]
+struct Lifecycle {
+    next: u64,
+    requested: Option<u64>,
+    claimed: Option<u64>,
+}
+
+impl Lifecycle {
+    fn show(&mut self) -> u64 {
+        self.next += 1;
+        self.requested = Some(self.next);
+        self.next
+    }
+
+    fn claim(&mut self, id: u64) -> bool {
+        if self.requested != Some(id) {
+            return false;
+        }
+        self.claimed = Some(id);
+        true
+    }
+
+    fn close(&mut self, id: u64) -> bool {
+        if self.requested != Some(id) {
+            return false;
+        }
+        self.requested = None;
+        true
+    }
+
+    fn stop(&mut self) -> bool {
+        self.claimed.take().is_some_and(|id| self.close(id))
+    }
+}
+
+static LIFE: Lazy<Mutex<Lifecycle>> = Lazy::new(|| Mutex::new(Lifecycle::default()));
+
+pub(crate) struct ShowRequest(u64);
+
+impl ShowRequest {
+    pub(crate) fn is_current(&self) -> bool {
+        current(self.0)
+    }
+
+    pub(crate) fn claim(self) -> Option<u64> {
+        let claimed = LIFE.lock().unwrap().claim(self.0);
+        claimed.then_some(self.0)
+    }
+}
+
+impl Drop for ShowRequest {
+    fn drop(&mut self) {
+        // Failed send or renderer startup. The runtime may hold its mailbox
+        // lock while dropping commands, so never call back into it here.
+        let mut life = LIFE.lock().unwrap();
+        if life.claimed != Some(self.0) {
+            life.close(self.0);
+        }
+    }
+}
+
+pub(crate) fn renderer_stopped() {
+    if LIFE.lock().unwrap().stop() {
+        crate::gpui_overlay::runtime::check_idle();
+    }
+}
+
+pub(crate) fn current(id: u64) -> bool {
+    LIFE.lock().unwrap().requested == Some(id)
+}
+
+pub(crate) fn finish(id: u64, deactivated: bool) {
+    if LIFE.lock().unwrap().close(id) {
+        if deactivated {
+            CLOSED_AT_MS.store(now_ms(), Ordering::Release);
+        }
+        crate::gpui_overlay::runtime::check_idle();
+    }
+}
+
 static CLOSED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static CLOSED_BY_PRESS: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -65,7 +145,7 @@ fn now_ms() -> u64 {
 }
 
 pub fn volume_popup_open() -> bool {
-    OPEN.load(Ordering::Acquire)
+    LIFE.lock().unwrap().requested.is_some()
 }
 
 /// Pressing the tray icon while the popup is open deactivates (and closes)
@@ -75,21 +155,15 @@ pub fn volume_popup_open() -> bool {
 /// next click opens the popup again.
 pub fn volume_popup_note_press() {
     // The popup's thread may or may not have seen the deactivation yet.
-    let closed = volume_popup_open()
-        || now_ms().saturating_sub(CLOSED_AT_MS.load(Ordering::Acquire)) < 150;
+    let recent = now_ms().saturating_sub(CLOSED_AT_MS.swap(0, Ordering::AcqRel)) < 150;
+    let closed = volume_popup_open() || recent;
     CLOSED_BY_PRESS.store(closed, Ordering::Release);
 }
 
 /// Whether the current press already closed the popup. Reads once.
 pub fn volume_popup_just_closed() -> bool {
+    CLOSED_AT_MS.store(0, Ordering::Release);
     CLOSED_BY_PRESS.swap(false, Ordering::AcqRel)
-}
-
-pub(crate) fn mark_open(open: bool) {
-    OPEN.store(open, Ordering::Release);
-    if !open {
-        CLOSED_AT_MS.store(now_ms(), Ordering::Release);
-    }
 }
 
 pub fn volume_popup_show(anchor: RECT, state: VolumePopupState) {
@@ -103,18 +177,35 @@ pub fn volume_popup_show(anchor: RECT, state: VolumePopupState) {
             .map(|_| bar)
     };
     *ANCHOR.lock().unwrap() = (anchor, tray);
-    crate::volume_osd::send_popup(PopupCommand::Show { anchor, state });
+    let request = ShowRequest(LIFE.lock().unwrap().show());
+    crate::volume_osd::send_popup(PopupCommand::Show { request, anchor, state });
 }
 
 pub fn volume_popup_update(state: VolumePopupState) {
-    if volume_popup_open() {
-        crate::volume_osd::send_popup(PopupCommand::Update(state));
+    let requested = LIFE.lock().unwrap().requested;
+    if let Some(id) = requested {
+        crate::volume_osd::send_popup(PopupCommand::Update(id, state));
     }
 }
 
 pub fn volume_popup_close() {
-    if volume_popup_open() {
-        crate::volume_osd::send_popup(PopupCommand::Close);
+    let requested = LIFE.lock().unwrap().requested;
+    if let Some(id) = requested {
+        request_close(id);
+    }
+}
+
+pub(crate) fn request_close(id: u64) {
+    if LIFE.lock().unwrap().close(id) {
+        crate::volume_osd::send_popup(PopupCommand::Close(id));
+        crate::gpui_overlay::runtime::check_idle();
+    }
+}
+
+pub(crate) fn owns_window(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindow(hwnd).as_bool()
+            && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) as isize == popup_wnd_proc as *const () as isize
     }
 }
 
@@ -336,6 +427,44 @@ pub(crate) fn max_card_height(anchor: RECT) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn popup_lifecycle_cancel_before_start() {
+        let mut life = Lifecycle::default();
+        let first = life.show();
+        assert_eq!(life.requested, Some(first));
+        assert!(life.close(first));
+        assert!(!life.claim(first));
+        assert_eq!(life.requested, None);
+    }
+
+    #[test]
+    fn popup_lifecycle_restart_preserves_queued_show() {
+        let mut life = Lifecycle::default();
+        let first = life.show();
+        assert!(life.claim(first));
+        assert!(life.close(first));
+        let next = life.show();
+        assert!(!life.stop());
+        assert!(!life.claim(first));
+        assert!(!life.close(first));
+        assert_eq!(life.requested, Some(next));
+        assert!(life.claim(next));
+        assert!(life.stop());
+        assert_eq!(life.requested, None);
+    }
+
+    #[test]
+    fn popup_lifecycle_failed_open_can_retry() {
+        let mut life = Lifecycle::default();
+        let first = life.show();
+        assert!(life.claim(first));
+        assert!(life.close(first));
+        let retry = life.show();
+        assert!(life.claim(retry));
+        assert!(!life.close(first));
+        assert_eq!(life.requested, Some(retry));
+    }
+
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
     }
@@ -397,6 +526,13 @@ unsafe extern "system" fn popup_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_NCCALCSIZE => LRESULT(0),
+        WM_CLOSE => {
+            let claimed = LIFE.lock().unwrap().claimed;
+            if let Some(id) = claimed {
+                request_close(id);
+            }
+            LRESULT(0)
+        }
         _ => {
             let previous = ORIGINAL_WNDPROC.load(Ordering::Acquire);
             if previous == 0 {

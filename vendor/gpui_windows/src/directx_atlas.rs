@@ -403,13 +403,20 @@ mod tests {
             return;
         };
 
+        // Both tiles must fit one sheet, but a second large tile must not.
+        // The minimum atlas is 128 px for overlays and 1024 px otherwise.
+        let (keeper, large) = if cfg!(feature = "small-overlay") {
+            (16, 96)
+        } else {
+            (64, 700)
+        };
         let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
+            width: DevicePixels(keeper),
+            height: DevicePixels(keeper),
         };
         let big = Size {
-            width: DevicePixels(700),
-            height: DevicePixels(700),
+            width: DevicePixels(large),
+            height: DevicePixels(large),
         };
 
         let keeper_key = make_image_key(1);
@@ -424,5 +431,23 @@ mod tests {
 
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn removing_the_last_image_releases_an_oversize_texture() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(1280),
+            height: DevicePixels(96),
+        };
+        let key = make_image_key(1);
+        let tile = insert_tile(&atlas, key.clone(), size);
+        assert!(atlas.get_texture_view(tile.texture_id).is_some());
+        atlas.remove(&key);
+        assert!(atlas.get_texture_view(tile.texture_id).is_none());
+        let replacement = insert_tile(&atlas, make_image_key(2), size);
+        assert_eq!(replacement.texture_id, tile.texture_id);
     }
 }

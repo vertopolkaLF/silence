@@ -74,6 +74,7 @@ pub fn render_volume_icon_rgba(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">{body}</svg>"#
         ),
         size_px,
+        style.skin,
     )
 }
 
@@ -147,10 +148,8 @@ pub struct VolumeIconCache {
 #[cfg(not(feature = "volume_icon_raster_only"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct VolumeIconKey {
-    skin: VolumeTraySkin,
-    accent: [u8; 3],
-    light_taskbar: bool,
-    level: u8,
+    style: VolumeIconStyle,
+    mark: u32,
     muted: bool,
     size_px: u32,
 }
@@ -180,10 +179,12 @@ impl VolumeIconCache {
         size_px: u32,
     ) -> windows::core::Result<HICON> {
         let key = VolumeIconKey {
-            skin: style.skin,
-            accent: style.accent,
-            light_taskbar: style.light_taskbar,
-            level: level_percent.min(100),
+            style: *style,
+            mark: match style.skin {
+                VolumeTraySkin::Speaker => speaker_glyph(level_percent, muted),
+                VolumeTraySkin::Bar => bar_count(level_percent.min(100)),
+                _ => u32::from(level_percent.min(100)),
+            },
             muted,
             size_px,
         };
@@ -312,8 +313,12 @@ fn digits_svg(ink: &Ink, level: u8) -> String {
 }
 
 /// Four rising bars, like a signal meter, filled up to the level.
+fn bar_count(level: u8) -> u32 {
+    u32::from(level).div_ceil(25)
+}
+
 fn bars_svg(ink: &Ink, level: u8) -> String {
-    let filled = (u32::from(level) + 24) / 25;
+    let filled = bar_count(level);
     let width = 2.4_f32;
     let gap = 1.3_f32;
     let mut out = String::new();
@@ -335,8 +340,8 @@ fn bars_svg(ink: &Ink, level: u8) -> String {
 
 /// Windows' own volume glyphs from Segoe Fluent Icons (MDL2 on Windows 10),
 /// so this skin looks exactly like the system volume icon.
-fn speaker_svg(ink: &Ink, level: u8) -> String {
-    let glyph: u32 = if ink.muted {
+fn speaker_glyph(level: u8, muted: bool) -> u32 {
+    if muted {
         0xE74F
     } else {
         match level {
@@ -345,51 +350,58 @@ fn speaker_svg(ink: &Ink, level: u8) -> String {
             34..=66 => 0xE994,
             _ => 0xE995,
         }
-    };
+    }
+}
+
+fn speaker_svg(ink: &Ink, level: u8) -> String {
+    let glyph = speaker_glyph(level, ink.muted);
     format!(
         r#"<text x="0.5" y="15.5" font-family="{}" font-size="15" fill="{}">&#x{glyph:X};</text>"#,
-        icon_font_family(),
+        SPEAKER_FONT.1,
         ink.level,
     )
 }
 
 const DIGIT_FONT: &str = "Segoe UI";
 
-fn icon_font_family() -> &'static str {
-    if FONTS.1 {
-        "Segoe Fluent Icons"
-    } else {
-        "Segoe MDL2 Assets"
-    }
+type FontDb = std::sync::Arc<resvg::usvg::fontdb::Database>;
+
+fn system_font(file: &str) -> FontDb {
+    let dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let mut db = resvg::usvg::fontdb::Database::new();
+    let _ = db.load_font_file(dir.join(file));
+    std::sync::Arc::new(db)
 }
 
-/// Font database with just the system fonts the skins use. Loaded once.
-/// `.1` is true when Segoe Fluent Icons (Windows 11) is present.
-static FONTS: once_cell::sync::Lazy<(std::sync::Arc<resvg::usvg::fontdb::Database>, bool)> =
+static DIGITS_FONT: once_cell::sync::Lazy<FontDb> =
+    once_cell::sync::Lazy::new(|| system_font("seguisb.ttf"));
+
+static SPEAKER_FONT: once_cell::sync::Lazy<(FontDb, &'static str)> =
     once_cell::sync::Lazy::new(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        let dir = std::env::var_os("WINDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
-            .join("Fonts");
-        let has_fluent = dir.join("SegoeIcons.ttf").exists();
-        for file in ["SegoeIcons.ttf", "segmdl2.ttf", "seguisb.ttf"] {
-            let _ = db.load_font_file(dir.join(file));
+        let fluent = system_font("SegoeIcons.ttf");
+        if fluent.faces().any(|face| face.families.iter().any(|(name, _)| name == "Segoe Fluent Icons")) {
+            (fluent, "Segoe Fluent Icons")
+        } else {
+            (system_font("segmdl2.ttf"), "Segoe MDL2 Assets")
         }
-        (std::sync::Arc::new(db), has_fluent)
     });
 
-fn raster_svg(svg: &str, size: u32) -> Vec<u8> {
+fn raster_svg(svg: &str, size: u32, skin: VolumeTraySkin) -> Vec<u8> {
     let empty = vec![0u8; (size as usize) * (size as usize) * 4];
     let factor = if size <= 48 { 4 } else { 2 };
     let big = size.saturating_mul(factor);
     let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(big, big) else {
         return empty;
     };
-    let options = resvg::usvg::Options {
-        fontdb: FONTS.0.clone(),
-        ..Default::default()
-    };
+    let mut options = resvg::usvg::Options::default();
+    match skin {
+        VolumeTraySkin::Digits => options.fontdb = DIGITS_FONT.clone(),
+        VolumeTraySkin::Speaker => options.fontdb = SPEAKER_FONT.0.clone(),
+        VolumeTraySkin::Bar | VolumeTraySkin::Rings => {}
+    }
     let Ok(tree) = resvg::usvg::Tree::from_str(svg, &options) else {
         return empty;
     };
@@ -921,6 +933,38 @@ mod volume_icon_preview_tests {
         write_volume_icon_preview(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    }
+
+    #[test]
+    fn tray_volume_cache_matches_pixels() {
+        for (skin, expected) in [(VolumeTraySkin::Speaker, 5), (VolumeTraySkin::Bar, 10)] {
+            let style = VolumeIconStyle::new(skin, [0, 120, 215], false);
+            let mut cache = VolumeIconCache::new();
+            let mut images = HashMap::new();
+            for muted in [false, true] {
+                for level in 0..=100 {
+                    let icon = cache.hicon(&style, level, muted, 20).unwrap();
+                    let pixels = render_volume_icon_rgba(&style, level, muted, 20);
+                    assert!(pixels.chunks_exact(4).any(|px| px[3] > 0));
+                    assert_eq!(images.entry(icon.0).or_insert_with(|| pixels.clone()), &pixels);
+                }
+            }
+            assert_eq!(cache.icons.len(), expected);
+        }
+    }
+
+    #[test]
+    fn tray_volume_cache_preserves_style() {
+        let mut style = VolumeIconStyle::new(VolumeTraySkin::Rings, [0, 120, 215], false);
+        let mut cache = VolumeIconCache::new();
+        cache.hicon(&style, 30, false, 16).unwrap();
+        style.monochrome = true;
+        cache.hicon(&style, 30, false, 16).unwrap();
+        style.ring_clockwise = false;
+        cache.hicon(&style, 30, false, 16).unwrap();
+        style.ring_from_bottom = true;
+        cache.hicon(&style, 30, false, 16).unwrap();
+        assert_eq!(cache.icons.len(), 4);
     }
 
     #[test]
