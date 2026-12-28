@@ -1,35 +1,70 @@
 # silence! v3.0.0
 
-Ever turned down the entire PC because your browser was too loud? You can now scroll over the browser's taskbar button to turn down just that app. Your call in Discord stays at the same volume.
+I didn’t realize how much I used Volume² until I uninstalled it.
 
-## Volume and media
+I’d used it for years and loved it. Then an update came along and it started using more resources in the background than I was happy with, at least on my PC. I got rid of it. I missed the volume controls almost immediately.
 
-- Pick microphone controls, volume controls, or both. Each module has its own tray controls.
-- Scroll the taskbar to adjust system volume, or hover over an app button to change just that app. The mixer also works with apps routed to a different output device.
-- See the track, artist and cover art in the volume overlay. Switch outputs, skip a track or bring up Now Playing with a hotkey.
-- Set shortcuts to mute an app, lower output volume while you hold a key, or mute everything except the active app.
+I already had a little app sitting in the tray that could mute my mic. How hard could it be to add volume control?
 
-## Microphone
+Anyway, **silence! 3.0** now has a full volume mixer, media controls and animated overlays for both the mic and whatever’s playing.
 
-- Hold a key to hear your own mic through your headphones. Release it to stop monitoring.
-- Optionally mute all mics after 1–120 seconds without speech. Detection runs locally on the Windows default input. By default it only runs while another app is using that input.
-- Improved mute handling for slow devices and Bluetooth headsets. You can also keep supported headsets out of hands-free mode.
+## Scroll over an app on the taskbar
 
-## Make it yours
+If a game is drowning out my friends on Discord, I scroll down a couple of notches over the game’s taskbar icon. The game gets quieter. Discord stays exactly where it was.
 
-- Browse overlay themes and font pairs with live previews. Adjust colors, size and position for mic and volume separately.
-- Find actions in the searchable hotkey picker, combine several actions on one shortcut and undo accidental removals.
-- The device panel now includes balance, enhancements and spatial audio where supported.
+I didn’t expect to use this so much. I spent all this time building a mixer and then gave myself a way to almost never open it.
 
-## Updating
+When I do open it, I can adjust individual apps and switch from speakers to headphones right there. For my setup, that covers what I used Volume² and EarTrumpet for. The mixer feels snappier to me, I like how it looks, and on my PC I’ve seen silence! use less RAM than EarTrumpet.
 
-Use the in-app updater from 2.5.1 or any 3.0 beta or RC. Both paths take you straight to stable. Your current v3 settings stay in place. On a first upgrade from v2, silence! backs up the v2 configuration.
+Thanks to [Veri7ion’s suggestion](https://github.com/vertopolkaLF/silence/issues/81), this also works with apps routed to other outputs, including virtual audio cables.
 
-For a new install, pick the **setup.exe** for your Windows architecture (usually **x64**). The **portable.zip** works without installation. Both are available for x64, ARM64 and x86.
+## One for the couch
 
-Thanks to everyone who tested the betas and release candidates, especially those who helped track down Bluetooth issues and the Windows startup crash.
+You’ve picked up the controller, put your headphones on, sat back down… and the game is still coming out of the speakers.
+
+Now I just press a combo on the controller to switch outputs. You can also bind volume, mic switching, playback, track skipping and hold-to-dim to a gamepad, keyboard or mouse.
+
+## I’m using Neon now
+
+There are **21 overlay themes**. My favorite thing about the new theme system is the color picker. I liked Neon well enough before, but once I could pick my own colors, I stopped switching themes. It looks damn good.
+
+You can style the mic and volume overlays separately. I especially like how the cover art, title and artist slide into view when the track changes. Try skipping a few songs with the volume overlay up.
+
+## And then there’s Bluetooth
+
+My headphones would say “connected” and I’d sit there waiting another five or ten seconds for sound. Sometimes I’d join a call and everything would suddenly sound like a phone call from 1998. I’d disable Hands-Free in Windows, reconnect a couple of times or reboot, and there it was again. Lovely.
+
+Under **Devices**, open **Advanced** and turn on **Keep Bluetooth headphones in high quality**. On supported headsets, silence! disables the Hands-Free audio devices and checks again on reconnect.
+
+**You’ll need a separate mic for calls.** The headset’s own Hands-Free mic is disabled too. Turn the option off and silence! restores the devices it disabled. Anything you’d already disabled yourself stays that way.
+
+## Still here for the mute button?
+
+You can leave the volume module off. You can also run just the volume controls if you’ve already got your mic sorted.
+
+- **Hold to listen to mic** lets you hear yourself in your headphones until you release the key.
+- **Auto-mute after silence** can mute all mics after 1–120 seconds without speech, even while you’re typing. It’s off by default. Detection runs locally on your default Windows mic. Unless you change the setting, it only runs while another app is using that mic.
+- **Devices** now gives you quick access to balance, enhancements and spatial audio where your hardware supports them.
+
+## Thank you
+
+I kept 3.0 in beta for a while because I wanted to get it right.
+
+Thanks to everyone who installed a beta and came back to check a fix. Special thanks to [mxkrunalpatel](https://github.com/mxkrunalpatel) for speech-based auto-mute and the Bluetooth mute fixes, and to [Oddity-Official](https://github.com/Oddity-Official) for helping track down a crash that stopped the app from starting at all.
+
+I’m really proud of this one. I hope you enjoy it.
+
+## Getting 3.0
+
+Already on **2.5.1 or a 3.0 beta or RC**? Use the in-app updater to go straight to stable. Your v3 settings stay in place. On a first upgrade from v2, silence! backs up your old config.
+
+If you’re coming from Volume², the setup screens can import supported settings when silence! detects it.
+
+For a fresh install, grab the **x64 setup.exe** on most Windows PCs. There are also ARM64 and x86 builds, plus a **portable.zip** for each architecture.
 
 [Full changelog](https://github.com/vertopolkaLF/silence/compare/v2.5.1...v3.0.0)
+
+P.S. silence! is free and open source. If you’d like to support my work, [I’m on Boosty](https://vertopolkalf.ru/donate). Thanks!
 
 --
 
