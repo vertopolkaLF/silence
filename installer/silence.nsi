@@ -8,35 +8,6 @@ Unicode true
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
-!include "WinVer.nsh"
-
-; The release build only defines SILENCE_DRIVER after verifying the signed
-; catalog. Extract the x64 helper from this installer, not the user directory.
-!ifdef SILENCE_DRIVER
-!macro AudioEndpoint ACTION
-    ${If} ${AtLeastBuild} 22000
-        InitPluginsDir
-        File "/oname=$PLUGINSDIR\SilenceAudioSetup.exe" "${SILENCE_HELPER}"
-        !if "${ACTION}" == "install"
-            File "/oname=$PLUGINSDIR\SilenceAudio.inf" "${SILENCE_DRIVER}\SilenceAudio.inf"
-            File "/oname=$PLUGINSDIR\SilenceAudio.sys" "${SILENCE_DRIVER}\SilenceAudio.sys"
-            File "/oname=$PLUGINSDIR\SilenceAudio.cat" "${SILENCE_DRIVER}\SilenceAudio.cat"
-            File "/oname=SilenceAudio-license.txt" "${DRIVER_NOTICE}"
-        !endif
-        ClearErrors
-        StrCpy $0 1
-        ExecShellWait "runas" "$PLUGINSDIR\SilenceAudioSetup.exe" "${ACTION}" SW_HIDE $0
-        ${If} ${Errors}
-        ${OrIf} $0 != 0
-            ${If} $0 == 3010
-                SetRebootFlag true
-            ${Else}
-                MessageBox MB_ICONEXCLAMATION|MB_OK "Could not ${ACTION} the Silence Dual Output device. Windows returned $0." /SD IDOK
-            ${EndIf}
-        ${EndIf}
-    ${EndIf}
-!macroend
-!endif
 
 !ifndef VERSION
   !error "VERSION is required"
@@ -132,9 +103,6 @@ Section "Install"
     RMDir /r "$INSTDIR\assets"
     File "/oname=silence.exe" "${SOURCE_EXE}"
     File "/oname=app.ico" "${ICON}"
-    !ifdef SILENCE_DRIVER
-        !insertmacro AudioEndpoint "install"
-    !endif
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -194,9 +162,6 @@ FunctionEnd
 Section "Uninstall"
     !insertmacro RemoveLegacyStartupTask
     !insertmacro StopSilence
-    !ifdef SILENCE_DRIVER
-        !insertmacro AudioEndpoint "remove"
-    !endif
     IfFileExists "$INSTDIR\silence.exe" 0 +2
         nsExec::ExecToLog '"$INSTDIR\silence.exe" --restore-handsfree'
     RMDir /r "$INSTDIR"

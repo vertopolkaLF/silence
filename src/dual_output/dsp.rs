@@ -5,6 +5,22 @@ pub(super) const RATE: usize = 48_000;
 pub(super) const MS: usize = RATE / 1000;
 // 30 ms render queue plus room for a VAIO burst and scheduling jitter.
 pub(super) const OUTPUT_LATENCY: usize = 65 * MS;
+// Timestamped playback includes the engine and hardware queues, which
+// the padding-only fallback cannot see.
+const PRESENTATION_DELAY: f64 = (90 * MS) as f64;
+
+pub(super) fn read_target(end: usize, pending: usize, presentation_lead: Option<f64>) -> f64 {
+    let fallback = (end + pending - OUTPUT_LATENCY) as f64;
+    // Reject invalid driver timestamps, including a late capture packet.
+    // Leave room for the 30 ms client buffer and for interpolation.
+    match presentation_lead {
+        Some(lead) if (0.0..=(55 * MS) as f64).contains(&lead) => {
+            end as f64 + lead - PRESENTATION_DELAY
+        }
+        _ => fallback,
+    }
+}
+
 // Keep enough samples for the maximum per-output delay and drift correction.
 const SIZE: usize = 65536;
 
@@ -53,8 +69,7 @@ pub(super) struct Clock {
 }
 
 impl Clock {
-    pub fn align(&mut self, end: usize, pending: usize, frames: usize, latency: usize) {
-        let target = (end + pending - latency) as f64;
+    pub fn align(&mut self, end: usize, frames: usize, target: f64) {
         let delta = target - self.position;
         // VAIO can deliver 20 ms bursts while USB consumes 10 ms packets.
         // A change in observed queue depth is not a seek. Only re-prime
@@ -405,7 +420,7 @@ mod tests {
                 4 => 1440,
                 _ => 480,
             };
-            clock.align(captured, 960, 480, OUTPUT_LATENCY);
+            clock.align(captured, 480, read_target(captured, 960, None));
             for _ in 0..480 {
                 let position = clock.advance();
                 if previous != 0. {
@@ -418,12 +433,38 @@ mod tests {
     }
 
     #[test]
+    fn render_start_phase_does_not_change_the_saved_offset() {
+        for start in [0, 2, 5, 9, 17] {
+            let end = SIZE + 80 * MS;
+            let at_a = read_target(end, 960, Some(35. * MS as f64));
+            // B consumes an earlier capture packet, with a different presentation time.
+            let at_b = read_target(end - 10 * MS, 960, Some(((45 + start % 10) * MS) as f64));
+            let skew = ((start % 10) * MS) as f64;
+            for delay in [41, -16, 0] {
+                let a = at_a - delay_frames(delay, 0) as f64;
+                let b = at_b - delay_frames(delay, 1) as f64;
+                assert_eq!(a - b + skew, f64::from(delay) * MS as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_timestamps_use_safe_packet_clock() {
+        for lead in [f64::NAN, -4., 100_000.] {
+            assert_eq!(
+                read_target(SIZE, 960, Some(lead)),
+                read_target(SIZE, 960, None)
+            );
+        }
+    }
+
+    #[test]
     fn corrects_drift_without_whole_packet_slips() {
         for ppm in [-250., 250.] {
             let mut clock = Clock::default();
             for i in 0..12000 {
                 let end = SIZE + (i as f64 * 480. * (1. + ppm * 1e-6)) as usize;
-                clock.align(end, 480, 480, 40 * MS);
+                clock.align(end, 480, (end + 480 - 40 * MS) as f64);
                 if i > 1000 {
                     assert!((clock.position + (30 * MS) as f64 - end as f64).abs() < 20.);
                 }

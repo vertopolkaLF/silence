@@ -108,6 +108,7 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                             .map(|open| open.id.as_str()),
                     );
                     app.refresh_devices(cx);
+                    super::sections::volume::dual::devices_changed(app, cx);
                 }
                 if events.iter().any(|event| {
                     matches!(event, LiveEvent::MuteChanged | LiveEvent::EndpointsChanged)
@@ -130,7 +131,7 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<SettingsApp>) -> [Task
                     let changed = app.sections.volume.dual.master != master;
                     app.sections.volume.dual.master = master;
                     if app.sections.devices.refresh_open_properties()
-                        || (changed && app.nav.displayed_tab == super::shell::nav::SettingsTab::VolumeWheel)
+                        || (changed && app.nav.displayed_tab == super::shell::nav::SettingsTab::DualOutput)
                     {
                         cx.notify();
                     }

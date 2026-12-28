@@ -13,7 +13,7 @@ use gpui::{
 };
 
 const ITEM_INSET: f32 = 16.;
-const CHILD_H: f32 = 30.;
+const CHILD_H: f32 = 28.;
 const CHILD_GAP: f32 = 2.;
 const OUTLINE_PAD: f32 = 4.;
 const GROUP: Transition = Transition::new(260, Easing::EaseInOut);
@@ -44,7 +44,7 @@ pub(crate) fn render(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(3.))
         .pt(px(62.))
         .px(px(12.))
         .pb(px(12.))
@@ -159,7 +159,7 @@ pub(crate) fn render(
                     div()
                         .absolute()
                         .left(px(9.))
-                        .top(px(7.))
+                        .top(px((CHILD_H - 16.) * 0.5))
                         .w(px(3.))
                         .h(px(16.))
                         .rounded_full()
@@ -210,7 +210,7 @@ fn nav_item(
             .top(px(1. * press))
             .flex()
             .items_center()
-            .flex_shrink_0()
+            .min_h(px(36.))
             .gap(px(10.))
             .w_full()
             .h(px(42.))

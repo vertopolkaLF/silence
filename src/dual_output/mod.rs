@@ -244,13 +244,15 @@ pub(crate) fn sync() {
         .then(|| config.for_output(&source.device_id))
         .flatten()
         .map(|config| Route {
-            config,
             current: source.device_id.clone(),
-            master: if source.muted {
+            // The notification binding can still point at speaker A or B
+            // while the default is being switched. Wait for VAIO's reading.
+            master: if source.muted || !source.device_id.eq_ignore_ascii_case(&config.source) {
                 0.
             } else {
                 source.level.clamp(0., 1.)
             },
+            config,
         });
     drop(app);
     if route.is_none() && WORKER.get().is_none() {
@@ -373,8 +375,8 @@ fn worker(rx: flume::Receiver<Command>) {
         let result = (|| -> anyhow::Result<()> {
             if graph.is_none() {
                 MIXER.store(false, Ordering::Release);
-                let vm = bridge::check(&route.config)?;
-                if vm && bridge::mixer_running() {
+                bridge::check(&route.config)?;
+                if bridge::mixer_running() {
                     MIXER.store(true, Ordering::Release);
                     anyhow::bail!("Close the Voicemeeter mixer to avoid duplicate output");
                 }
@@ -384,7 +386,7 @@ fn worker(rx: flume::Receiver<Command>) {
                 // Switch the default away from the physical device before
                 // raising it, and restore its volume before handing it back.
                 opened.bind_levels(&route.config)?;
-                WATCH_VM.store(vm, Ordering::Release);
+                WATCH_VM.store(true, Ordering::Release);
                 graph = Some(opened);
             }
             graph.as_mut().unwrap().pump(route)
@@ -539,11 +541,16 @@ mod tests {
             ("usb", "GS517 USB Speaker"),
             ("realtek", "Realtek(R) Audio"),
             ("other", "Third party software audio"),
-            ("pair", "Silence Dual Output"),
+            ("pair", "VB-Audio Voicemeeter VAIO"),
         ]
         .map(|(id, system)| crate::AudioDevice {
             id: id.into(),
-            name: "Speakers".into(),
+            name: if id == "pair" {
+                "Voicemeeter Input"
+            } else {
+                "Speakers"
+            }
+            .into(),
             system_name: system.into(),
             is_default: id == "usb",
             form_factor: crate::audio_devices::EndpointFormFactorKind::Speakers,

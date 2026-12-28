@@ -24,6 +24,7 @@ pub(crate) enum SettingsTab {
     TrayIcon,
     About,
     VolumeWheel,
+    DualOutput,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,7 @@ impl SettingsTab {
         Self::Devices,
         Self::MicMuting,
         Self::VolumeWheel,
+        Self::DualOutput,
         Self::Overlay,
         Self::Sounds,
         Self::TrayIcon,
@@ -68,6 +70,7 @@ impl SettingsTab {
             Self::TrayIcon => "Tray icons",
             Self::About => "About",
             Self::VolumeWheel => "Volume",
+            Self::DualOutput => "Dual output",
         }
     }
 
@@ -83,6 +86,7 @@ impl SettingsTab {
             Self::TrayIcon => "widget-linear",
             Self::About => "info-circle-linear",
             Self::VolumeWheel => "volume-loud-linear",
+            Self::DualOutput => "boombox-linear",
         }
     }
 
@@ -98,6 +102,7 @@ impl SettingsTab {
             Self::TrayIcon => "widget-bold",
             Self::About => "info-circle-bold",
             Self::VolumeWheel => "volume-loud-bold",
+            Self::DualOutput => "boombox-bold",
         }
     }
 
@@ -139,8 +144,8 @@ impl SettingsTab {
                 s!("volume-wheel", "Scroll wheel"),
                 s!("volume-clicks", "Tray icon clicks"),
                 s!("volume-popup", "Slider popup"),
-                s!("volume-dual", "Dual output"),
             ],
+            Self::DualOutput => &[s!("dual-output", "Dual output")],
         }
     }
 
@@ -317,5 +322,19 @@ impl Nav {
                 / TAB_TRANSITION_DURATION.as_secs_f32();
             (transition, t.min(1.))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsTab;
+
+    #[test]
+    fn dual_output_is_next_to_volume_and_has_its_own_page() {
+        let tab = SettingsTab::DualOutput;
+        assert_eq!(SettingsTab::ALL[SettingsTab::VolumeWheel.order() + 1], tab);
+        assert!(SettingsTab::VolumeWheel.sections().iter().all(|s| s.label != tab.label()));
+        assert_eq!(tab.first_section_id(), "dual-output");
+        assert!(tab.outline().is_empty());
     }
 }

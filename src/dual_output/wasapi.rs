@@ -3,7 +3,7 @@
 use super::{
     Route,
     calibration::Probe,
-    dsp::{Clock, Frame, History, Limiter, MS, Mix, OUTPUT_LATENCY, RATE},
+    dsp::{Clock, Frame, History, Limiter, MS, Mix, RATE, read_target},
 };
 use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
@@ -114,6 +114,7 @@ impl Stream {
 
 pub(super) struct Capture {
     reader: IAudioCaptureClient,
+    end_time: std::cell::Cell<Option<f64>>,
     _stream: Stream,
 }
 
@@ -133,6 +134,7 @@ impl Capture {
             stream.0.Start()?;
             Ok(Self {
                 reader,
+                end_time: Default::default(),
                 _stream: stream,
             })
         }
@@ -143,8 +145,13 @@ impl Capture {
         unsafe {
             while self.reader.GetNextPacketSize()? > 0 {
                 let (mut data, mut n, mut flags) = (std::ptr::null_mut(), 0, 0);
+                let mut stamp = 0;
                 self.reader
-                    .GetBuffer(&mut data, &mut n, &mut flags, None, None)?;
+                    .GetBuffer(&mut data, &mut n, &mut flags, None, Some(&mut stamp))?;
+                self.end_time.set(
+                    (stamp != 0 && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+                        .then(|| qpc_frames(stamp) + f64::from(n)),
+                );
                 discontinuity |= flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
                 let silent = data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                 for i in 0..n as usize {
@@ -184,8 +191,43 @@ pub(super) fn render_device(id: &str) -> Result<IMMDevice> {
     }
 }
 
+// Convert WASAPI's correlated performance counter (100 ns units) to
+// frames on one common clock. Device position uses GetFrequency units.
+fn qpc_frames(stamp: u64) -> f64 {
+    stamp as f64 * RATE as f64 / 10_000_000.
+}
+
+struct RenderClock {
+    device: IAudioClock,
+    frames_per_tick: f64,
+}
+
+impl RenderClock {
+    fn new(client: &IAudioClient) -> Option<Self> {
+        let device: IAudioClock = unsafe { client.GetService().ok()? };
+        let frequency = unsafe { device.GetFrequency().ok()? };
+        (frequency > 0).then(|| Self {
+            device,
+            frames_per_tick: RATE as f64 / frequency as f64,
+        })
+    }
+
+    fn presentation(&self, submitted: u64) -> Option<f64> {
+        let (mut played, mut stamp) = (0, 0);
+        unsafe {
+            self.device
+                .GetPosition(&mut played, Some(&mut stamp))
+                .ok()?;
+        }
+        let queued = submitted as f64 - played as f64 * self.frames_per_tick;
+        (stamp != 0 && played != 0 && queued >= 0.).then(|| qpc_frames(stamp) + queued)
+    }
+}
+
 struct Render {
     writer: IAudioRenderClient,
+    timeline: Option<RenderClock>,
+    submitted: u64,
     stream: Stream,
     capacity: u32,
     clock: Clock,
@@ -201,6 +243,8 @@ impl Render {
             let capacity = stream.0.GetBufferSize()?.min((30 * MS) as u32);
             Ok(Self {
                 writer,
+                timeline: RenderClock::new(&stream.0),
+                submitted: 0,
                 stream,
                 capacity,
                 clock: Default::default(),
@@ -210,7 +254,7 @@ impl Render {
         }
     }
 
-    fn write_source(&self, mut signal: Option<&mut dyn FnMut() -> f32>) -> Result<()> {
+    fn write_source(&mut self, mut signal: Option<&mut dyn FnMut() -> f32>) -> Result<()> {
         unsafe {
             let n = self
                 .capacity
@@ -226,6 +270,7 @@ impl Render {
                     self.writer
                         .ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
                 }
+                self.submitted += u64::from(n);
             }
         }
         Ok(())
@@ -235,6 +280,7 @@ impl Render {
         &mut self,
         index: usize,
         history: &History,
+        capture_end: Option<f64>,
         route: &Route,
         master: f32,
         probe: Option<&Probe>,
@@ -248,12 +294,12 @@ impl Render {
         }
         // Sample the clock once per actual render packet, not on every
         // unrelated event from the other speaker or the virtual client.
-        self.clock.align(
-            history.end,
-            pending as usize,
-            frames as usize,
-            OUTPUT_LATENCY,
-        );
+        let lead = self
+            .timeline
+            .as_ref()
+            .and_then(|clock| Some(clock.presentation(self.submitted)? - capture_end?));
+        let target = read_target(history.end, pending as usize, lead);
+        self.clock.align(history.end, frames as usize, target);
         self.mix.configure(
             speaker,
             config.crossover_hz,
@@ -270,6 +316,7 @@ impl Render {
                     .write_unaligned(self.limiter.process(frame, muted));
             }
             self.writer.ReleaseBuffer(frames, 0)?;
+            self.submitted += u64::from(frames);
         }
         Ok(())
     }
@@ -280,7 +327,7 @@ impl Render {
 pub(crate) fn play_clicks(config: &super::Config) -> Result<()> {
     let _com = crate::ComApartment::join_mta()?;
     let event = Event(unsafe { CreateEventW(None, false, false, None)? });
-    let output = Render::open(&render_device(&config.source)?, &event)?;
+    let mut output = Render::open(&render_device(&config.source)?, &event)?;
     let mut cursor = 0;
     let mut check_at = 0;
     let start = Instant::now();
@@ -400,15 +447,15 @@ impl Graph {
             !config.contains(&config.source),
             "Cannot render into the mix source"
         );
-        let keep_alive = Render::open(&source, &event)?;
-        let outputs = [
+        let mut keep_alive = Render::open(&source, &event)?;
+        let mut outputs = [
             Render::open(&render_device(&config.speakers[0].id)?, &event)?,
             Render::open(&render_device(&config.speakers[1].id)?, &event)?,
         ];
         let input = Capture::open(&source, true).context("open system mix")?;
         // Prime both before starting either so their first audio packet refers
         // to the same instant, even if one driver takes a while to initialize.
-        for render in outputs.iter().chain([&keep_alive]) {
+        for render in outputs.iter_mut().chain([&mut keep_alive]) {
             render.write_source(None)?;
         }
         let priority =
@@ -523,7 +570,14 @@ impl Graph {
             return Ok(());
         }
         for (i, output) in self.outputs.iter_mut().enumerate() {
-            output.fill(i, &self.history, route, route.master, self.probe.as_ref())?;
+            output.fill(
+                i,
+                &self.history,
+                self.input.end_time.get(),
+                route,
+                route.master,
+                self.probe.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -552,9 +606,8 @@ fn silent_pair_clock() -> Result<()> {
     config.speakers[1].id = ids[2].clone();
     config.enabled = true;
     config.managed = true;
-    if super::bridge::check(&config)? {
-        ensure!(!super::bridge::mixer_running(), "Mixer is running");
-    }
+    super::bridge::check(&config)?;
+    ensure!(!super::bridge::mixer_running(), "Mixer is running");
     let route = Route {
         config,
         current: String::new(),
@@ -565,7 +618,7 @@ fn silent_pair_clock() -> Result<()> {
     // Feed a low-level marker only to the virtual device. Both physical
     // renderers stay at zero gain. Verify samples as well as the bus clock.
     let source = render_device(&route.config.source)?;
-    let marker = Render::open(&source, &graph.event)?;
+    let mut marker = Render::open(&source, &graph.event)?;
     let mut n = 0usize;
     let mut signal = || {
         n += 1;
@@ -604,5 +657,68 @@ fn silent_pair_clock() -> Result<()> {
         graph.history.end > before + RATE,
         "Insufficient loopback frames"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only timing check, silent render clients on current pair"]
+fn restart_alignment() -> Result<()> {
+    let _com = crate::ComApartment::join_mta()?;
+    let config = crate::load_config()?.volume.dual;
+    super::bridge::check(&config)?;
+    let route = Route {
+        config,
+        current: String::new(),
+        master: 0.,
+    };
+    // No Windows default/volume changes, no test signal or microphone.
+    for attempt in 0..6 {
+        let mut graph = Graph::open(&route)?;
+        graph.prime(&route)?;
+        let start = Instant::now();
+        let mut skew = Vec::new();
+        let mut observed = [Vec::new(), Vec::new()];
+        let mut previous = [0; 2];
+        while start.elapsed() < Duration::from_millis(750) {
+            graph.pump(&route)?;
+            let Some(captured) = graph.input.end_time.get() else {
+                continue;
+            };
+            let mut origins = [0.; 2];
+            for (i, out) in graph.outputs.iter().enumerate() {
+                let next = out
+                    .timeline
+                    .as_ref()
+                    .and_then(|c| c.presentation(out.submitted))
+                    .context("No clock position")?;
+                if previous[i] != out.submitted {
+                    observed[i].push((next - captured - 480.) / MS as f64);
+                    previous[i] = out.submitted;
+                }
+                origins[i] = next - out.clock.position;
+            }
+            if start.elapsed() > Duration::from_millis(80) {
+                skew.push((origins[1] - origins[0]) / MS as f64);
+            }
+        }
+        ensure!(skew.len() > 10, "Clock stalled");
+        skew.sort_by(f64::total_cmp);
+        let median = skew[skew.len() / 2];
+        for v in &mut observed {
+            v.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "Start {attempt}: relative timing error {:.2} ms (p10 {:.2}, p90 {:.2}), presentation leads {:?}",
+            median,
+            skew[skew.len() / 10],
+            skew[skew.len() * 9 / 10],
+            observed.each_ref().map(|v| [
+                v[0].round(),
+                v[v.len() / 2].round(),
+                v[v.len() - 1].round()
+            ])
+        );
+        ensure!(median.abs() < 2.0, "Output timing unstable");
+    }
     Ok(())
 }

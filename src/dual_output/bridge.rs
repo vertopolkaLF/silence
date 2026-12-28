@@ -7,8 +7,6 @@ use windows::Win32::{
     System::Com::CLSCTX_ALL,
 };
 
-const ENDPOINT: &str = "Silence Dual Output";
-
 const VAIO: &str = "VB-Audio Voicemeeter VAIO";
 const VM_INPUT: &str = "Voicemeeter Input";
 
@@ -17,11 +15,11 @@ pub(crate) fn is_vaio_input(name: &str, system: &str) -> bool {
 }
 
 pub(crate) fn is_bridge(device: &crate::AudioDevice) -> bool {
-    device.system_name == ENDPOINT || is_vaio_input(&device.name, &device.system_name)
+    is_vaio_input(&device.name, &device.system_name)
 }
 
 pub(crate) fn is_speaker(device: &crate::AudioDevice) -> bool {
-    !is_bridge(device)
+    device.system_name != "Silence Dual Output"
         && !device
             .system_name
             .to_ascii_lowercase()
@@ -32,7 +30,7 @@ pub(crate) fn preferred(devices: &[crate::AudioDevice]) -> Option<&crate::AudioD
     devices
         .iter()
         .filter(|d| is_bridge(d))
-        .min_by_key(|d| (!d.is_default, d.system_name != ENDPOINT))
+        .min_by_key(|d| !d.is_default)
 }
 
 // Only the VAIO driver is required. An active Voicemeeter mixer could
@@ -77,9 +75,9 @@ fn default_id(role: ERole) -> Result<String> {
     }
 }
 
-pub(super) fn check(config: &super::Config) -> Result<bool> {
+pub(super) fn check(config: &super::Config) -> Result<()> {
     let devices = crate::render_devices()?;
-    let bus = devices
+    devices
         .iter()
         .find(|d| d.id == config.source && is_bridge(d))
         .ok_or_else(|| anyhow::anyhow!("Virtual playback device unavailable"))?;
@@ -90,15 +88,18 @@ pub(super) fn check(config: &super::Config) -> Result<bool> {
             .all(|s| devices.iter().any(|d| d.id == s.id && is_speaker(d))),
         "Select two available speakers"
     );
-    Ok(is_vaio_input(&bus.name, &bus.system_name))
+    Ok(())
 }
 
 pub(super) struct Bridge {
     pub id: String,
     previous: Vec<(ERole, String)>,
-    volume: IAudioEndpointVolume,
-    original: (f32, bool),
-    assigned: (f32, bool),
+}
+
+// Windows remembers the virtual endpoint's volume and mute separately
+// from the physical speaker presets. Never promote a preset to master.
+fn handoff(bus: (f32, bool), outgoing: (f32, bool)) -> (f32, bool) {
+    (bus.0.min(outgoing.0), bus.1 || outgoing.1)
 }
 
 impl Bridge {
@@ -127,7 +128,7 @@ impl Bridge {
             )
         };
         let current = crate::output_volume()?;
-        let assigned = unsafe {
+        let outgoing = unsafe {
             (
                 current.GetMasterVolumeLevelScalar()?,
                 current.GetMute()?.as_bool(),
@@ -136,16 +137,15 @@ impl Bridge {
         let mut this = Self {
             id: id.clone(),
             previous: vec![],
-            volume,
-            original,
-            assigned,
         };
-        // A dormant software endpoint often has its volume left at 100%.
-        // Carry over the listener's level before sending any audio to it.
+        let (level, muted) = handoff(original, outgoing);
         unsafe {
-            this.volume
-                .SetMasterVolumeLevelScalar(assigned.0, std::ptr::null())?;
-            this.volume.SetMute(assigned.1, std::ptr::null())?;
+            if muted != original.1 {
+                volume.SetMute(muted, std::ptr::null())?;
+            }
+            if level != original.0 {
+                volume.SetMasterVolumeLevelScalar(level, std::ptr::null())?;
+            }
         }
         ensure!(
             default_id(eConsole)? == console,
@@ -178,23 +178,14 @@ impl Drop for Bridge {
                 let _ = crate::audio_devices::set_default_roles(&old, &[role]);
             }
         }
-        unsafe {
-            if self
-                .volume
-                .GetMasterVolumeLevelScalar()
-                .is_ok_and(|v| (v - self.assigned.0).abs() < 0.001)
-            {
-                let _ = self
-                    .volume
-                    .SetMasterVolumeLevelScalar(self.original.0, std::ptr::null());
-            }
-            if self
-                .volume
-                .GetMute()
-                .is_ok_and(|v| v.as_bool() == self.assigned.1)
-            {
-                let _ = self.volume.SetMute(self.original.1, std::ptr::null());
-            }
-        }
+        // Leave the virtual endpoint at the listener's most recent setting.
     }
+}
+
+#[test]
+fn handoff_cannot_raise_the_master_or_clear_mute() {
+    assert_eq!(handoff((0.44, false), (1., false)), (0.44, false));
+    assert_eq!(handoff((0.44, true), (1., false)), (0.44, true));
+    assert_eq!(handoff((1., false), (0.35, true)), (0.35, true));
+    assert_eq!(handoff((0., false), (1., false)), (0., false));
 }

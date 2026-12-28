@@ -11,6 +11,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use std::time::Duration;
+mod setup;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -21,7 +22,18 @@ pub(crate) struct State {
     result: Option<(Config, String)>,
     playback_notice: Option<std::time::Instant>,
     clicking: bool,
-    setup_error: Option<String>,
+    setup: setup::Setup,
+}
+
+pub(crate) fn devices_changed(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
+    let setup = &mut app.sections.volume.dual.setup;
+    if setup.busy.is_none() {
+        setup.access = setup::Access::Checking;
+        setup.error = None;
+        if app.nav.displayed_tab == SettingsTab::DualOutput {
+            cx.notify();
+        }
+    }
 }
 
 fn live_pair(app: &SettingsApp) -> Option<Config> {
@@ -37,10 +49,23 @@ pub(crate) fn watch(cx: &mut Context<SettingsApp>) -> Task<()> {
             cx.background_executor()
                 .timer(Duration::from_millis(450))
                 .await;
-            let Ok(config) = this.read_with(cx, |app, _| {
-                (app.nav.displayed_tab == SettingsTab::VolumeWheel)
-                    .then(|| live_pair(app))
-                    .flatten()
+            let Ok(config) = this.update(cx, |app, cx| {
+                if app.nav.displayed_tab != SettingsTab::DualOutput {
+                    return None;
+                }
+                let missing = dual_output::preferred(&app.snapshot.output_devices).is_none();
+                let setup = &mut app.sections.volume.dual.setup;
+                if missing
+                    && setup.busy.is_none()
+                    && matches!(setup.access, setup::Access::Checking | setup::Access::Ready)
+                {
+                    setup.access = setup::Access::Checking;
+                    setup::start(app, setup::Action::Check, cx);
+                } else if !missing && setup.busy.is_none() {
+                    setup.access = setup::Access::Ready;
+                    setup.error = None;
+                }
+                live_pair(app)
             }) else {
                 break;
             };
@@ -79,7 +104,6 @@ pub(crate) fn watch(cx: &mut Context<SettingsApp>) -> Task<()> {
 fn change(app: &mut SettingsApp, cx: &mut Context<SettingsApp>, f: impl FnOnce(&mut Config)) {
     app.sections.volume.dual.result = None;
     app.sections.volume.dual.playback_notice = None;
-    app.sections.volume.dual.setup_error = None;
     let live = live_pair(app);
     app.update_config(cx, |cfg| {
         if let Some(c) = live {
@@ -187,34 +211,7 @@ fn set_delay(app: &mut SettingsApp, cx: &mut Context<SettingsApp>, offset: i16) 
     change(app, cx, |c| c.offset_ms = offset.clamp(-300, 300));
 }
 
-// Only the explicit setup action can enable a Windows endpoint. Other VAIO
-// inputs, recording devices and unrelated disabled speakers stay untouched.
 fn connect_bus(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
-    if dual_output::preferred(&app.snapshot.output_devices).is_none() {
-        let device = crate::audio_devices::list_devices(false, true, false)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|d| {
-                d.state == crate::audio_devices::DeviceState::Disabled
-                    && dual_output::is_vaio_input(&d.name, &d.system_name)
-            });
-        if let Some(device) = device {
-            if crate::audio_devices::set_device_enabled(&device.id, true).is_err() {
-                app.sections.volume.dual.setup_error = Some(
-                    "Could not enable Voicemeeter Input. Check Windows sound settings.".into(),
-                );
-                cx.notify();
-                return;
-            }
-        } else {
-            app.sections.volume.dual.setup_error = Some(
-                "Voicemeeter Input was not found. Install Voicemeeter and restart Windows.".into(),
-            );
-            cx.notify();
-            return;
-        }
-    }
-    app.refresh_devices(cx);
     let devices = app.snapshot.output_devices.clone();
     change(app, cx, |c| c.prepare_pair(&devices));
     cx.notify();
@@ -319,7 +316,10 @@ fn speaker_picker(
     controls::select(
         format!("dual-device-{index}"),
         speaker.id.clone(),
-        SelectOptions::new(choices).row(["Speaker A", "Speaker B"][index]),
+        SelectOptions {
+            trigger_height: Some(58.),
+            ..SelectOptions::new(choices)
+        },
         app,
         window,
         cx,
@@ -345,14 +345,17 @@ fn speaker_card(
 ) -> AnyElement {
     let speaker = &config.speakers[index];
     let picker = speaker_picker(index, config, app, window, cx);
-    let level = form::int_slider(
+    let level = controls::range(
         ("dual-level", index),
-        "Device volume",
         speaker.level as f64,
-        0.,
-        100.,
-        1.,
-        "%",
+        RangeOptions {
+            label: "Volume".into(),
+            min: 0.,
+            max: 100.,
+            step: 1.,
+            value_label: format!("{}%", speaker.level).into(),
+            icon: Some("volume-loud-linear".into()),
+        },
         window,
         cx,
         move |app, value, _, cx| change(app, cx, |c| c.speakers[index].level = value as u8),
@@ -371,12 +374,15 @@ fn speaker_card(
             Band::Bass => "bass",
             Band::High => "high",
         },
-        SelectOptions::new(vec![
-            SelectOption::new("full", "Full range"),
-            SelectOption::new("bass", "Bass only").detail("Below the crossover frequency"),
-            SelectOption::new("high", "Mids and highs").detail("Above the crossover frequency"),
-        ])
-        .row("Frequencies"),
+        SelectOptions {
+            show_current_detail: false,
+            ..SelectOptions::new(vec![
+                SelectOption::new("full", "Full range"),
+                SelectOption::new("bass", "Bass only").detail("Below the crossover frequency"),
+                SelectOption::new("high", "Mids and highs").detail("Above the crossover frequency"),
+            ])
+            .row("Band")
+        },
         app,
         window,
         cx,
@@ -392,28 +398,31 @@ fn speaker_card(
     );
     let rows = form::rows(
         vec![
-            level.into_any_element(),
+            div()
+                .px(px(12.))
+                .py(px(10.))
+                .child(level)
+                .into_any_element(),
             band.into_any_element(),
-            form::setting_row(
-                "Mono",
-                Some("Mix left and right for a central speaker."),
-                channels,
-                window,
-                cx,
-            )
-            .into_any_element(),
+            form::setting_row("Mono", None, channels, window, cx).into_any_element(),
         ],
         cx,
     );
-    form::card(cx)
-        .row(picker)
-        .reveal(
-            ["dual-a-options", "dual-b-options"][index],
-            !speaker.id.is_empty(),
-            rows,
-            window,
-            cx,
-        )
+    let card = form::card(cx).row(picker).reveal(
+        ["dual-a-options", "dual-b-options"][index],
+        !speaker.id.is_empty(),
+        rows,
+        window,
+        cx,
+    );
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(form::TILE_GAP))
+        .child(form::section_heading(["Speaker A", "Speaker B"][index], cx))
+        .child(card)
         .into_any_element()
 }
 
@@ -492,7 +501,7 @@ fn timing(
     } else if !connected || app.snapshot.devices.is_empty() {
         "Connect a microphone and select it above."
     } else if !ready {
-        "Connect both speakers and the virtual input before calibrating."
+        "Turn on Dual output and connect both speakers to calibrate."
     } else if let Some((_, text)) = state.result.as_ref().filter(|(c, _)| c == config) {
         text.as_str()
     } else {
@@ -546,19 +555,21 @@ fn timing(
     )
     .min_w(action_width)
     .when(!can_play, |button| button.opacity(0.6));
-    let check = form::setting_row(
-        "Check timing",
-        Some("Listen for four single clicks. A double click means the speakers are out of sync."),
-        clicks,
-        window,
-        cx,
-    );
-    let hint = "Move left to delay A or right to delay B. Reset clears the delay on both speakers.";
-    form::block()
-        .pt(px(form::SECTION_GAP))
+    let heading = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .pr(px(form::ROW_PAD))
         .child(form::section_heading("Speaker timing", cx))
-        .child(form::card(cx).row(mic).row(measure).row(check).row(slider))
-        .child(form::footnote(hint, cx))
+        .child(clicks);
+    form::block()
+        .pt(px(18.))
+        .child(heading)
+        .child(form::card(cx).row(mic).row(measure).row(slider))
+        .child(form::footnote(
+            "Move left to delay A or right to delay B. Listen for four single clicks.",
+            cx,
+        ))
 }
 
 pub(crate) fn render(
@@ -594,7 +605,9 @@ pub(crate) fn render(
         .output_devices
         .iter()
         .any(|d| d.is_default && (config.contains(&d.id) || dual_output::is_bridge(d)));
-    let setup_needed = config.enabled
+    let setup_needed = bus.is_some()
+        && app.snapshot.config.modules.volume
+        && config.enabled
         && config.valid()
         && can_connect
         && (!config.managed
@@ -613,18 +626,15 @@ pub(crate) fn render(
         .filter(|(c, _)| c.same_devices(&config))
         .map(|(_, s)| *s)
         .unwrap_or_default();
-    let note = if !config.enabled {
-        "Choose a second speaker, then turn on dual output."
-    } else if !app.snapshot.config.modules.volume {
-        "Turn on the Volume module to start playback."
+    let needs_driver = bus.is_none() || app.sections.volume.dual.setup.busy.is_some();
+    let note = if needs_driver || !app.snapshot.config.modules.volume {
+        ""
     } else if !config.valid() {
-        "Choose two different speakers."
+        "Choose two speakers to play the same audio on both."
+    } else if !config.enabled {
+        "Turn on Dual output to play through both speakers."
     } else if setup_needed {
-        app.sections.volume.dual.setup_error.as_deref().unwrap_or(if bus.is_some() {
-            "Connect both speakers through the virtual output for independent timing and levels."
-        } else {
-            "Enable Voicemeeter Input to play through both speakers. Keep the Voicemeeter mixer closed."
-        })
+        "Connect your speakers through Voicemeeter Input."
     } else if !connected {
         "Another device is playing. Select either speaker in the tray to resume."
     } else if config
@@ -682,28 +692,23 @@ pub(crate) fn render(
             });
         },
     );
-    let master = form::master_switch(
-        "dual-master",
-        "headphones-round-sound-bold",
-        "Play on two speakers",
-        config.enabled,
-        toggle,
-        window,
-        cx,
+    let show_toggle = !needs_driver || config.enabled;
+    let title = form::page_title(
+        "Dual output",
+        show_toggle.then(|| toggle.into_any_element()),
     );
+    let onboarding = if needs_driver {
+        setup::panel(app, window, cx)
+    } else {
+        div()
+    };
+    let onboarding = form::collapse("dual-setup", needs_driver, onboarding, window, cx);
     let source_row = if setup_needed {
         let connect = controls::button(
             "dual-connect",
             ButtonKind::Tonal,
             None,
-            Some(
-                if bus.is_some() {
-                    "Connect"
-                } else {
-                    "Enable input"
-                }
-                .into(),
-            ),
+            Some("Connect".into()),
             false,
             window,
             cx,
@@ -759,14 +764,27 @@ pub(crate) fn render(
         && source == &current
         && status == Status::Playing;
     let sync = timing(&config, ready, app, window, cx);
-    let speakers = form::block()
-        .child(form::section_heading("Dual output", cx))
-        .child(form::group().child(master).child(notice))
+    let pair = div()
+        .flex()
+        .items_start()
+        .w_full()
+        .gap(px(12.))
         .child(first)
-        .child(form::group().child(second).child(crossover));
+        .child(second);
+    let controls = column()
+        .child(notice)
+        .child(pair)
+        .child(crossover)
+        .child(sync);
     column()
-        .pt(px(form::SECTION_GAP))
-        .child(speakers)
-        .child(sync)
+        .child(title)
+        .child(onboarding)
+        .child(form::collapse(
+            "dual-controls",
+            !needs_driver,
+            controls,
+            window,
+            cx,
+        ))
         .into_any_element()
 }
