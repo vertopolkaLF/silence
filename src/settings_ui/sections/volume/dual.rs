@@ -635,14 +635,18 @@ pub(crate) fn render(
         "Turn on Dual output to play through both speakers."
     } else if setup_needed {
         "Connect your speakers through Voicemeeter Input."
-    } else if !connected {
-        "Another device is playing. Select either speaker in the tray to resume."
     } else if config
         .speakers
         .iter()
         .any(|s| !s.id.is_empty() && !app.snapshot.output_devices.iter().any(|d| d.id == s.id))
     {
         "A speaker is disconnected. Playback will resume when it returns."
+    } else if !connected {
+        if config.managed && bus.is_some_and(|d| d.id == config.source) {
+            "Select Voicemeeter Input in the tray to resume playback on both speakers."
+        } else {
+            "Select either speaker in the tray to resume playback."
+        }
     } else {
         match status {
             Status::NoTray => "Start the silence! tray app to play audio.",
@@ -670,26 +674,8 @@ pub(crate) fn render(
         cx,
         move |app, enabled, _, cx| {
             app.sections.volume.dual.observed = None;
-            let current = app
-                .snapshot
-                .output_devices
-                .iter()
-                .find(|d| d.is_default)
-                .map(|d| d.id.clone())
-                .unwrap_or_default();
             let devices = app.snapshot.output_devices.clone();
-            change(app, cx, |c| {
-                if enabled
-                    && devices
-                        .iter()
-                        .any(|d| d.is_default && dual_output::is_bridge(d))
-                {
-                    c.enabled = true;
-                } else {
-                    c.enable(enabled, current);
-                }
-                c.prepare_pair(&devices);
-            });
+            change(app, cx, |c| c.set_enabled(enabled, &devices));
         },
     );
     let show_toggle = !needs_driver || config.enabled;
@@ -764,6 +750,15 @@ pub(crate) fn render(
         && source == &current
         && status == Status::Playing;
     let sync = timing(&config, ready, app, window, cx);
+    let hide_speakers = controls::toggle(
+        "dual-hide-speakers",
+        app.snapshot.config.volume.hide_dual_speakers,
+        window,
+        cx,
+        |app, checked, _, cx| {
+            app.update_config(cx, |cfg| cfg.volume.hide_dual_speakers = checked);
+        },
+    );
     let pair = div()
         .flex()
         .items_start()
@@ -771,11 +766,16 @@ pub(crate) fn render(
         .gap(px(12.))
         .child(first)
         .child(second);
-    let controls = column()
-        .child(notice)
-        .child(pair)
-        .child(crossover)
-        .child(sync);
+    let speakers = form::block()
+        .child(form::group().child(pair).child(crossover))
+        .child(form::card(cx).row(form::setting_row(
+            "Hide individual speakers",
+            Some("Show only the pair in output lists while Dual output is on."),
+            hide_speakers,
+            window,
+            cx,
+        )));
+    let controls = column().child(notice).child(speakers).child(sync);
     column()
         .child(title)
         .child(onboarding)

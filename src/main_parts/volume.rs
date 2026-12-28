@@ -291,29 +291,62 @@ pub fn toggle_output_mute() -> Result<()> {
     })
 }
 
+// Keep enumeration for setup, device management and explicit hotkey targets
+// complete. Only filter the quick switchers.
+fn switchable_outputs() -> Vec<AudioDevice> {
+    let mut devices = render_devices().unwrap_or_default();
+    let state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.modules.volume {
+        hide_paired_outputs(&mut devices, &state.volume, |d| &d.id);
+    }
+    devices
+}
+
+fn hide_paired_outputs<T>(
+    devices: &mut Vec<T>,
+    volume: &VolumeConfig,
+    endpoint: impl Fn(&T) -> &str,
+) -> bool {
+    // Headphones pause the worker, but the pair is still one selectable output.
+    // Leave the surviving speaker accessible if the pair can't be selected.
+    let pair = &volume.dual;
+    let present = |id: &str| devices.iter().any(|d| id.eq_ignore_ascii_case(endpoint(d)));
+    if !volume.hide_dual_speakers
+        || !pair.enabled
+        || !pair.managed
+        || !pair.valid()
+        || pair.contains(&pair.source)
+        || !present(&pair.source)
+        || !pair.speakers.iter().all(|s| present(&s.id))
+    {
+        return false;
+    }
+    devices.retain(|d| !pair.contains(endpoint(d)));
+    true
+}
+
+fn filter_cycle_choices(devices: &mut Vec<RenderDeviceChoice>, state: &AppState) {
+    let volume = &state.volume;
+    let paired = state.modules.volume && hide_paired_outputs(devices, volume, |d| &d.id);
+    let favorites = &volume.favorite_output_devices;
+    let pair_favorite = paired && favorites.iter().any(|id| volume.dual.contains(id));
+    let favorite = |d: &RenderDeviceChoice| {
+        (pair_favorite && volume.dual.source.eq_ignore_ascii_case(&d.id))
+            || favorites.contains(&d.id)
+    };
+    if !favorites.is_empty() && devices.iter().any(favorite) {
+        devices.retain(favorite);
+    }
+}
+
 /// Cycle the console, multimedia and communications defaults together.
 /// Favorites are used when at least one of them is currently active; otherwise
 /// every active render device is used. The list is ordered by friendly name.
 pub fn cycle_output_device(forward: bool) -> Result<()> {
-    let favorites = STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .volume
-        .favorite_output_devices
-        .clone();
     let mut devices = list_render_devices()?;
+    filter_cycle_choices(&mut devices, &STATE.lock().unwrap_or_else(|p| p.into_inner()));
     if devices.is_empty() {
         return Ok(());
-    }
-    if !favorites.is_empty() {
-        let favorite: Vec<_> = devices
-            .iter()
-            .filter(|device| favorites.iter().any(|id| id == &device.id))
-            .cloned()
-            .collect();
-        if !favorite.is_empty() {
-            devices = favorite;
-        }
     }
     devices.sort_by(|left, right| {
         left.friendly_name
@@ -390,7 +423,7 @@ pub(crate) fn popup_output_devices() -> Vec<PopupOutputDevice> {
         .advanced
         .audio_device_name_display
         .clone();
-    let raw_devices = render_devices().unwrap_or_default();
+    let raw_devices = switchable_outputs();
     let pairs: Vec<(&str, &str)> = raw_devices
         .iter()
         .map(|device| (device.name.as_str(), device.system_name.as_str()))

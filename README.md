@@ -60,6 +60,10 @@ If the input is disabled, click **Enable input**. If Voicemeeter is missing, cho
 
 [Voicemeeter](https://voicemeeter.com/) is donationware by VB-Audio. You can [support the project or purchase a license](https://vb-audio.com/Services/licensing.htm). Professional use is subject to VB-Audio's licensing terms.
 
+When **Dual output** and **Hide individual speakers** are on, the tray, mixer and output cycling show the pair as **Voicemeeter Input**. The speakers stay hidden when you switch to headphones. Select **Voicemeeter Input** to return to both speakers. If either speaker is a favorite, cycling includes the pair. The individual speakers remain available in **Devices** and **Dual output**.
+
+To turn the pair on or off, right-click the volume tray icon and choose **Dual output**. If the volume icon is hidden, use the microphone icon instead.
+
 Silence starts both physical outputs before routing Windows media playback through the virtual device. Normal shutdown or disabling the pair restores the previous output. Switching to unrelated headphones pauses playback on the pair. Apps pinned to a specific device bypass the Windows default. The Windows master volume and mute control both streams together. The **Volume** slider on each speaker sets its Windows volume directly, defaulting to 100%. Changes on the device also update Silence. The app restores the previous physical volumes when the pair stops or releases a speaker. It leaves device mute states unchanged.
 
 Pause playback, place the microphone where you sit and press **Calibrate**. Silence waits up to four seconds for the virtual input and both speakers to go quiet. A short sound restarts the quiet interval. Each pass plays four quiet sweeps with the physical endpoint levels temporarily at 100%. The app restores the levels unless you adjusted them during the pass. It checks a proposed delay with a second measurement and keeps it only if timing improves. Audio is analyzed locally.

@@ -2203,6 +2203,9 @@ impl Default for MusicConfig {
 pub struct VolumeConfig {
     #[serde(default)]
     pub dual: dual_output::Config,
+    // A switcher preference, independent of the audio route and calibration key.
+    #[serde(default = "default_true")]
+    pub hide_dual_speakers: bool,
     #[serde(default)]
     pub wheel: VolumeWheelConfig,
     #[serde(default)]
@@ -2226,6 +2229,7 @@ impl Default for VolumeConfig {
     fn default() -> Self {
         Self {
             dual: Default::default(),
+            hide_dual_speakers: true,
             wheel: VolumeWheelConfig::default(),
             clicks: VolumeClicksConfig::default(),
             tray_icon: VolumeTrayIconConfig::default(),

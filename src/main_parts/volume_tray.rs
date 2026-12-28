@@ -580,7 +580,7 @@ fn show_volume_tray_menu(hwnd: HWND) {
             state.advanced.ungroup_tray_devices,
         )
     };
-    let output_devices = render_devices().unwrap_or_default();
+    let output_devices = switchable_outputs();
     let title = format!("silence! - v{}", env!("CARGO_PKG_VERSION"));
     let title_w = wide(&title);
     let output_w = wide("Default output");
@@ -643,6 +643,7 @@ fn show_volume_tray_menu(hwnd: HWND) {
             }
         }
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0x0000_0800), 0, PCWSTR(null()));
+        append_dual_output_toggle(menu);
         let _ = AppendMenuW(
             menu,
             MENU_ITEM_FLAGS(0),
