@@ -359,21 +359,20 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
     // The settings process installs this same proc. `TRAY_VOLUME_HOOKS` is set
     // only in the tray, so that thread never swallows a wheel.
-    if wparam.0 as u32 == WM_MOUSEMOVE {
+    let event = wparam.0 as u32;
+    let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    if handle_volume_osd_mouse(event, mouse) {
+        return LRESULT(1);
+    }
+    if event == WM_MOUSEMOVE {
         taskbar_app_hover(lparam);
     }
-    if wparam.0 as u32 == WM_MOUSEWHEEL
-        && (taskbar_app_wheel(wparam.0 as u32, lparam)
-            || volume_wheel_should_swallow(wparam.0 as u32, lparam))
+    if event == WM_MOUSEWHEEL
+        && (taskbar_app_wheel(event, lparam) || volume_wheel_should_swallow(event, lparam))
     {
         return LRESULT(1);
     }
 
-    let event = wparam.0 as u32;
-    let mouse = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
-    if swallow_volume_osd_click(event, &mouse) {
-        return LRESULT(1);
-    }
     let Some(button) = mouse_button_from_event(event, mouse.mouseData) else {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     };

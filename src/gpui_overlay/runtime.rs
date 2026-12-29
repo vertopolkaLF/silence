@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn passive_events_do_not_start_directx() {
         for event in [
-            VolumeCommand::Style(VolumeOsdStyle::default()),
+            VolumeCommand::Style { style: VolumeOsdStyle::default(), music_duration_ms: None },
             VolumeCommand::Media,
             VolumeCommand::Hide,
             VolumeCommand::Positioning(false),

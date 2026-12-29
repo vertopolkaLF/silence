@@ -23,6 +23,7 @@ use super::{
     theme::{Detail, IconBox, Look, Shadow, System, color_alpha},
 };
 use crate::volume_osd::{Command, DeviceKind, MediaAction, VolumeOsdContent, VolumeOsdStyle};
+use crate::volume_osd::input::Controls;
 use anyhow::Result;
 use gpui::{
     App, Bounds, BoxShadow, Context, Div, FontWeight, Image, IntoElement, Render, Rgba,
@@ -355,7 +356,9 @@ pub(super) struct VolumeView {
     detail_epoch: Instant,
     /// 1 = solid, `HOVER_ALPHA` = under the pointer with "fade on hover" on.
     hover: Motion,
-    /// Polls the pointer while "fade on hover" applies (the window is click-through).
+    /// Reveal the controls without dimming the card or activating the window.
+    controls_hover: Motion,
+    playing: bool,
     hover_poll: Option<Task<()>>,
 }
 
@@ -412,6 +415,8 @@ impl VolumeView {
             ambient_frame: None,
             detail_epoch: Instant::now(),
             hover: Motion::new(1.0, super::HOVER_FADE_MS),
+            controls_hover: Motion::new(0., 120),
+            playing: false,
             hover_poll: None,
         }
     }
@@ -419,11 +424,49 @@ impl VolumeView {
     pub(super) fn on_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
             Command::Show { content, style } => self.show(content, style, cx),
-            Command::Style(style) => self.apply_style(style, cx),
+            Command::Style {
+                mut style,
+                music_duration_ms,
+            } => {
+                if matches!(self.content, VolumeOsdContent::Media { .. }) {
+                    style.enabled = music_duration_ms.is_some();
+                    style.while_muted = false;
+                    style.duration_ms = music_duration_ms.unwrap_or_default();
+                }
+                self.apply_style(style, cx);
+            }
+            Command::AppLevel { key, percent, muted } => {
+                // A slow session scan must never reopen or replace another card.
+                if self.want_visible
+                    && let VolumeOsdContent::App {
+                        key: current, percent: level, muted: mute, ..
+                    } = &mut self.content
+                    && *current == key
+                {
+                    *level = percent;
+                    *mute = muted;
+                    let now = Instant::now();
+                    self.sync_chrome(now);
+                    self.sync_glyph(now);
+                    self.sync_level(now);
+                    self.arm_hide(cx, now);
+                    cx.notify();
+                }
+            }
             Command::Hide => self.hide(cx),
             Command::SurfaceReady => self.on_surface_ready(cx),
             Command::Positioning(active) => self.set_positioning(active, cx),
             Command::Media if self.want_visible => {
+                if self.interactive()
+                    && matches!(self.content, VolumeOsdContent::Media { .. })
+                    && let Some((track, playing)) = crate::media_session::latest()
+                {
+                    let action = if playing { MediaAction::Play } else { MediaAction::Pause };
+                    self.content = VolumeOsdContent::Media { track, action };
+                    let now = Instant::now();
+                    self.badge.retarget(1., now);
+                    self.sync_glyph(now);
+                }
                 self.media_dirty = true;
                 cx.notify();
             }
@@ -439,6 +482,20 @@ impl VolumeView {
 
     fn show(&mut self, content: VolumeOsdContent, style: VolumeOsdStyle, cx: &mut Context<Self>) {
         let now = Instant::now();
+        // A transport notification from the track row must not remove the
+        // slider under the pointer. Command::Media refreshes the row in place.
+        if self.interactive()
+            && self.want_visible
+            && self.style.show_media
+            && matches!(self.content, VolumeOsdContent::Level { .. })
+            && matches!(content, VolumeOsdContent::Media { .. })
+            && (self.controls_hover.to > 0. || Self::pointer_engaged())
+        {
+            self.update_hover(true, cx);
+            self.media_dirty = true;
+            cx.notify();
+            return;
+        }
         let appearing = !self.want_visible;
         if appearing {
             self.system = System::load();
@@ -499,7 +556,8 @@ impl VolumeView {
     fn apply_style(&mut self, style: VolumeOsdStyle, cx: &mut Context<Self>) {
         let now = Instant::now();
         let timing_changed = self.style.duration_ms != style.duration_ms
-            || self.style.while_muted != style.while_muted;
+            || self.style.while_muted != style.while_muted
+            || self.style.interactive != style.interactive;
         self.system = System::load();
         self.caption_dirty = true;
         self.media_dirty = true;
@@ -568,6 +626,7 @@ impl VolumeView {
 
     fn begin_exit(&mut self, now: Instant) {
         self.want_visible = false;
+        self.controls_hover.retarget(0., now);
         crate::volume_osd::set_card_shown(false);
         if !self.surface_ready {
             crate::volume_osd::present(false);
@@ -596,6 +655,49 @@ impl VolumeView {
         crate::volume_osd::set_placement(display, self.style.position_x, self.style.position_y);
     }
 
+    fn interactive(&self) -> bool {
+        self.style.interactive
+            && !self.positioning
+            && matches!(
+                self.content,
+                VolumeOsdContent::Level { .. }
+                    | VolumeOsdContent::App { .. }
+                    | VolumeOsdContent::Media { .. }
+            )
+    }
+
+    fn pointer_engaged() -> bool {
+        crate::volume_osd::pointer_over_card() || crate::volume_osd::input::dragging()
+    }
+
+    fn hover_targets(&self, over: bool) -> (f32, bool) {
+        if !over || self.positioning {
+            (1., false)
+        } else if self.interactive() {
+            (1., self.want_visible)
+        } else if self.style.fade_on_hover {
+            (super::HOVER_ALPHA, false)
+        } else {
+            (1., false)
+        }
+    }
+
+    fn update_hover(&mut self, over: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let (target, active) = self.hover_targets(over);
+        if self.hover.to != target {
+            self.hover.retarget(target, now);
+            cx.notify();
+        }
+        if (self.controls_hover.to > 0.) != active {
+            self.controls_hover.retarget(if active { 1. } else { 0. }, now);
+            if self.want_visible && !active {
+                self.arm_hide(cx, now);
+            }
+            cx.notify();
+        }
+    }
+
     /// Each show restarts the hide delay. `while_muted` cancels it and stays up.
     /// The task is replaced, which cancels the previous wait. The callback must
     /// not drop `hide_wait`: that task is the one currently running.
@@ -612,6 +714,10 @@ impl VolumeView {
             self.begin_exit(now);
             return;
         }
+        if self.interactive() && self.controls_hover.to > 0. {
+            self.hide_wait = None;
+            return;
+        }
         // The "Up next" intro plays first; the track still gets its full time.
         let intro = match self.content {
             VolumeOsdContent::Media {
@@ -626,6 +732,10 @@ impl VolumeView {
                 .timer(Duration::from_millis(wait))
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if view.interactive() && Self::pointer_engaged() {
+                    view.update_hover(true, cx);
+                    return;
+                }
                 view.begin_exit(Instant::now());
                 cx.notify();
             });
@@ -892,10 +1002,18 @@ impl Render for VolumeView {
             let chrome = self.incoming().chrome.clone();
             let source = match &self.content {
                 VolumeOsdContent::Media { track, action } => {
+                    self.playing = *action != MediaAction::Pause;
                     Some((track.clone(), *action == MediaAction::UpNext))
                 }
                 VolumeOsdContent::Level { .. } if self.style.show_media => {
-                    crate::media_session::playing_now().map(|track| (track, false))
+                    // Keep the track available for a second click after pausing.
+                    let keep_paused = self.interactive()
+                        && self.media.iter().any(|layer| layer.opacity.to > 0.)
+                        && (self.controls_hover.to > 0. || Self::pointer_engaged());
+                    crate::media_session::latest().and_then(|(track, playing)| {
+                        self.playing = playing;
+                        (playing || keep_paused).then_some((track, false))
+                    })
                 }
                 _ => None,
             };
@@ -1036,6 +1154,7 @@ impl Render for VolumeView {
         let widget_inset = media_inset.min(10.0 * scale);
         let widget_base = widget_inset + widget_cover + gap + text_pad;
         let incoming_media = self.media.iter().find(|layer| layer.opacity.to > 0.5);
+        let has_media = incoming_media.is_some();
         // Use one line for the two transparent type treatments. Reserve the
         // widest level so the cover stays put when the number changes.
         let inline_level = chrome.inline_media() && incoming_media.is_some()
@@ -1112,7 +1231,11 @@ impl Render for VolumeView {
             shown > 0.02
         };
         let should_present = self.want_visible || lingering;
-        if !(should_present && self.style.fade_on_hover && !self.positioning) {
+        let interactive = self.interactive();
+        if !interactive && self.controls_hover.to > 0. {
+            self.update_hover(false, cx);
+        }
+        if !(should_present && (self.style.fade_on_hover || interactive) && !self.positioning) {
             self.hover_poll = None;
             self.hover.retarget(1.0, now);
         } else if self.hover_poll.is_none() {
@@ -1121,13 +1244,9 @@ impl Render for VolumeView {
                     cx.background_executor()
                         .timer(super::HOVER_POLL_INTERVAL)
                         .await;
-                    let over = crate::volume_osd::pointer_over_card();
+                    let over = Self::pointer_engaged();
                     let updated = view.update(cx, |view, cx| {
-                        let target = if over { super::HOVER_ALPHA } else { 1.0 };
-                        if (view.hover.to - target).abs() > 0.001 {
-                            view.hover.retarget(target, Instant::now());
-                            cx.notify();
-                        }
+                        view.update_hover(over, cx);
                     });
                     if updated.is_err() {
                         break;
@@ -1135,8 +1254,10 @@ impl Render for VolumeView {
                 }
             }));
         }
+        let controls_alpha = self.controls_hover.value(now);
         let alpha = shown * self.hover.value(now);
         let moving = self.hover.active(now)
+            || self.controls_hover.active(now)
             || self.width.active(now)
             || self.height.active(now)
             || self.radius.active(now)
@@ -1184,6 +1305,36 @@ impl Render for VolumeView {
                 (self.held.1 * window_scale).ceil() as i32,
             )
         });
+        // Publish the same animated, DPI-scaled layout we draw below. A long
+        // title can widen the meter, and two themes put it beside the track.
+        let spare = (width - base).max(0.0);
+        let name_slot = if device_mode { spare } else { 0.0 };
+        let bar_w = if device_mode { bar_w } else { bar_w + spare };
+        let strip_h = self.media_height.value(now).clamp(0.0, height);
+        let row_h = (height - strip_h).max(1.0);
+        let bar_left = lead + icon_slot + gap;
+        let controls = if !interactive {
+            Controls::Dismiss
+        } else if media_mode {
+            Controls::Track
+        } else if inline_level {
+            Controls::Inline {
+                speaker_x: (width - text_pad - widget_tail + gap * 0.5) * window_scale,
+            }
+        } else if dial {
+            Controls::Dial
+        } else {
+            Controls::Bar {
+                strip: if has_media { strip_h * window_scale } else { 0. },
+                left: bar_left * window_scale,
+                width: bar_w * window_scale,
+                gap: gap * window_scale,
+            }
+        };
+        let app = match &self.content {
+            VolumeOsdContent::App { key, .. } if interactive => Some(key.clone()),
+            _ => None,
+        };
         let origin = crate::volume_osd::set_geometry(
             (width * window_scale).round() as i32,
             (height * window_scale).round() as i32,
@@ -1201,6 +1352,8 @@ impl Render for VolumeView {
                 _ => None,
             },
             held,
+            controls,
+            app,
         );
         let (card_x, card_y) = (origin.0 as f32 / window_scale, origin.1 as f32 / window_scale);
         crate::volume_osd::present(should_present);
@@ -1260,13 +1413,6 @@ impl Render for VolumeView {
             .filter(|(_, opacity)| *opacity > 0.01)
             .cloned()
             .collect();
-        // Room the meter row does not need. A device name takes it; with the
-        // meter shown (under a wider now-playing strip), the bar does.
-        let spare = (width - base).max(0.0);
-        let name_slot = if device_mode { spare } else { 0.0 };
-        let bar_w = if device_mode { bar_w } else { bar_w + spare };
-        let strip_h = self.media_height.value(now).clamp(0.0, height);
-        let row_h = (height - strip_h).max(1.0);
         let media: Vec<(MediaLayer, f32)> = self
             .media
             .iter()
@@ -1678,7 +1824,7 @@ impl Render for VolumeView {
                                     ring,
                                     widget_cover,
                                     scale,
-                                    self.badge.value(now),
+                                    self.badge.value(now) * (1. - controls_alpha),
                                 ))
                             }),
                     )
@@ -1796,6 +1942,48 @@ impl Render for VolumeView {
                 );
             }
             contents = contents.child(row);
+        }
+        if controls_alpha > 0.01 && has_media {
+            let (x, y, art) = if media_mode || inline_level {
+                (widget_inset, (height - widget_cover) * 0.5, widget_cover)
+            } else {
+                (media_inset, media_inset, cover)
+            };
+            let size = art * 0.72;
+            let inset = (art - size) * 0.5;
+            contents = contents.child(
+                div()
+                    .absolute()
+                    .left(px(x + inset))
+                    .top(px(y + inset))
+                    .size(px(size))
+                    .rounded_full()
+                    .bg(color_alpha(0x101014, 0.76))
+                    .opacity(controls_alpha)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(if self.playing { "media-pause" } else { "media-play" })
+                            .size(px(size * 0.56))
+                            .text_color(rgb(0xffffff)),
+                    ),
+            );
+        }
+        if controls_alpha > 0.01 && matches!(controls, Controls::Bar { .. }) {
+            let size = (bar_h + 5. * scale).clamp(10. * scale, 16. * scale);
+            contents = contents.child(
+                div()
+                    .absolute()
+                    .left(px(bar_left + level * bar_w - size * 0.5))
+                    .top(px(strip_h + (row_h - size) * 0.5))
+                    .size(px(size))
+                    .rounded_full()
+                    .bg(fill)
+                    .shadow(vec![paint_shadow((0., 1.), 3., color_alpha(0, 0.35), scale)])
+                    .opacity(controls_alpha),
+            );
         }
         card = card.child(contents);
         if sticker_weight > 0.01 {
@@ -3176,6 +3364,29 @@ fn instrument(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_hover_keeps_volume_and_music_opaque_and_yields_to_positioning() {
+        let mut view = VolumeView::new();
+        view.want_visible = true;
+        view.style.fade_on_hover = true;
+        assert_eq!(view.hover_targets(true), (super::super::HOVER_ALPHA, false));
+        view.style.interactive = true;
+        assert_eq!(view.hover_targets(true), (1., true));
+        assert_eq!(view.hover_targets(false), (1., false));
+        view.content = VolumeOsdContent::Media {
+            track: Arc::new(crate::media_session::NowPlaying {
+                title: "Test".into(), artist: String::new(), cover: None,
+            }),
+            action: MediaAction::Pause,
+        };
+        assert_eq!(view.hover_targets(true), (1., true));
+        view.positioning = true;
+        assert_eq!(view.hover_targets(true), (1., false));
+        view.positioning = false;
+        view.want_visible = false;
+        assert_eq!(view.hover_targets(true), (1., false));
+    }
 
     #[test]
     fn overlay_font_first_show_discards_placeholder_chrome() {

@@ -43,6 +43,8 @@ use windows::{
     core::{HSTRING, Interface, PCWSTR, w},
 };
 
+pub mod ducking;
+
 /// Key of the System Sounds row.
 pub const SYSTEM_KEY: &str = "system";
 
@@ -60,6 +62,7 @@ pub struct AppVolume {
 }
 
 struct Session {
+    instance: Option<String>,
     key: String,
     endpoint_id: String,
     pid: u32,
@@ -141,10 +144,11 @@ fn sessions_on_device(device: &IMMDevice, include_system: bool) -> (String, Vec<
         } else if let Some(path) = &path {
             path.to_string_lossy().to_lowercase()
         } else {
-            let Some(instance) = instance else { continue };
+            let Some(instance) = &instance else { continue };
             format!("session:{instance}")
         };
         out.push(Session {
+            instance,
             key,
             endpoint_id: endpoint_id.clone(),
             pid,

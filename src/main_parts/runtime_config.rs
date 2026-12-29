@@ -942,6 +942,9 @@ fn sync_microphone_module(was_enabled: bool) {
 
 fn normalize_volume_config(volume: &mut VolumeConfig) {
     volume.dual.normalize();
+    volume.ducking.depth = volume.ducking.depth.clamp(5, 95);
+    volume.ducking.hold_ms = volume.ducking.hold_ms.clamp(100, 2000);
+    volume.ducking.release_ms = volume.ducking.release_ms.clamp(100, 2000);
     volume.wheel.step_percent = volume.wheel.step_percent.clamp(1, 100);
     volume.tray_icon.custom_color = normalize_hex_color(&volume.tray_icon.custom_color)
         .unwrap_or_else(default_volume_tray_color);

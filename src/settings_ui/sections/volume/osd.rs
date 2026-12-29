@@ -92,16 +92,6 @@ pub(crate) fn render(
             });
         },
     );
-    let fade_on_hover = controls::toggle(
-        "volume-osd-fade-on-hover",
-        osd.fade_on_hover,
-        window,
-        cx,
-        |app, checked, _, cx| {
-            update_osd(app, cx, |osd| osd.fade_on_hover = checked);
-        },
-    );
-
     let mut displays = overlay::display_options(&app.snapshot.overlay_displays);
     displays.insert(
         0,
@@ -189,6 +179,7 @@ pub(crate) fn render(
                 .child(super::super::themes::display_preview(
                     app, super::super::themes::Target::Volume, window, cx,
                 ))
+                .child(mouse_controls("volume-osd", &osd, window, cx))
                 .child(
                     form::block()
                         .child(form::section_heading("Position", cx))
@@ -226,19 +217,60 @@ pub(crate) fn render(
                                     on_lock_keys,
                                     window,
                                     cx,
-                                ))
-                                .row(form::setting_row(
-                                    "Fade out on hover",
-                                    Some("Turns see-through while the pointer is over it."),
-                                    fade_on_hover,
-                                    window,
-                                    cx,
                                 )),
                         ),
                 )
                 .child(appearance),
         )
         .into_any_element()]
+}
+
+/// Both tabs render during the slide transition, so each needs its own IDs.
+pub(super) fn mouse_controls(
+    id: &'static str,
+    osd: &crate::VolumeOsdConfig,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> Div {
+    let interactive = controls::toggle(
+        format!("{id}-interactive"),
+        osd.interactive,
+        window,
+        cx,
+        |app, checked, _, cx| update_osd(app, cx, |osd| osd.interactive = checked),
+    );
+    let fade = controls::toggle(
+        format!("{id}-fade-on-hover"),
+        osd.fade_on_hover,
+        window,
+        cx,
+        |app, checked, _, cx| update_osd(app, cx, |osd| osd.fade_on_hover = checked),
+    );
+    form::block()
+        .child(form::section_heading("Mouse controls", cx))
+        .child(
+            form::card(cx)
+                .row(form::setting_row(
+                    "Interactive overlay",
+                    Some("Click the track to play or pause, or the speaker to mute. Drag the bar or scroll to adjust volume. Right-click to hide."),
+                    interactive,
+                    window,
+                    cx,
+                ))
+                .reveal(
+                    id,
+                    !osd.interactive,
+                    form::setting_row(
+                        "Fade out on hover",
+                        Some("Turns see-through under the pointer. Click to hide."),
+                        fade,
+                        window,
+                        cx,
+                    ),
+                    window,
+                    cx,
+                ),
+        )
 }
 
 /// Integer slider bound to a volume overlay field.

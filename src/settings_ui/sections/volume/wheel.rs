@@ -40,8 +40,8 @@ const CLICKS: &[(&str, &str, &str, Option<&str>, &str)] = &[
     ("None", "None", "Do nothing", None, "close-circle-linear"),
     (
         "Popup",
-        "Volume slider popup",
-        "Flyout with a volume slider",
+        "Tray mixer",
+        "Adjust the output and individual apps",
         Some("Volume"),
         "slider-minimalistic-horizontal-linear",
     ),
@@ -193,7 +193,12 @@ pub(crate) fn render(
         )
         .into_any_element();
     let popup_block = slider_popup_block(app, window, cx).into_any_element();
-    vec![wheel_block, clicks_block, popup_block]
+    vec![
+        wheel_block,
+        clicks_block,
+        popup_block,
+        super::ducking::render(app, window, cx),
+    ]
 }
 
 /// The slider popup opened by clicking the volume tray icon.
@@ -208,17 +213,21 @@ fn slider_popup_block(
         match popup.layout {
             crate::VolumePopupLayout::Compact => "Compact",
             crate::VolumePopupLayout::Labeled => "Labeled",
+            crate::VolumePopupLayout::Vertical => "Vertical",
         },
         SelectOptions::new(vec![
             SelectOption::new("Compact", "Compact: names on hover"),
             SelectOption::new("Labeled", "App names above sliders"),
+            SelectOption::new("Vertical", "Vertical channels"),
         ])
         .row("Layout"),
         app,
         window,
         cx,
         |app, value, _, cx| {
-            let layout = if value.as_ref() == "Labeled" {
+            let layout = if value.as_ref() == "Vertical" {
+                crate::VolumePopupLayout::Vertical
+            } else if value.as_ref() == "Labeled" {
                 crate::VolumePopupLayout::Labeled
             } else {
                 crate::VolumePopupLayout::Compact
@@ -248,7 +257,7 @@ fn slider_popup_block(
         .pt(px(SECTION_GAP))
         .child(
             form::block()
-                .child(form::section_heading("Slider popup", cx))
+                .child(form::section_heading("Tray mixer", cx))
                 .child(
                     form::card(cx)
                         .row(layout)
@@ -260,8 +269,12 @@ fn slider_popup_block(
                             cx,
                         ))
                         .row(form::setting_row(
-                            "Device at the bottom",
-                            Some("Puts the output slider under the app list."),
+                            if popup.layout == crate::VolumePopupLayout::Vertical {
+                                "Output on the right"
+                            } else {
+                                "Output at the bottom"
+                            },
+                            None,
                             device_at_bottom,
                             window,
                             cx,

@@ -112,6 +112,7 @@ fn sync_volume_input_runtime() {
             state.volume.music.clone(),
         )
     };
+    volume_sessions::ducking::sync();
     let was_refreshing = wheel_targets_refresh_wanted();
     TASKBAR_APP_WHEEL.store(module_on && app_buttons, Ordering::Relaxed);
     taskbar_apps::configure(module_on && app_buttons, step);
@@ -312,11 +313,29 @@ fn swallow_volume_media_key(
     true
 }
 
-/// A press on the volume OSD card hides it. The window itself stays
-/// click-through, so the press is taken here and never reaches the app under
-/// the card; its release is taken too.
-fn swallow_volume_osd_click(event: u32, mouse: &MSLLHOOKSTRUCT) -> bool {
+/// The OSD never activates. Claim both halves of a click, even if the card
+/// disappears or a slider drag ends outside it. Always forward pointer motion.
+fn handle_volume_osd_mouse(event: u32, mouse: &MSLLHOOKSTRUCT) -> bool {
+    use volume_osd::input;
+    use windows::Win32::UI::WindowsAndMessaging::{LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED};
     if !TRAY_VOLUME_HOOKS.load(Ordering::Relaxed) {
+        return false;
+    }
+    if event == WM_MOUSEMOVE {
+        if OSD_CLICKS_HELD.load(Ordering::Relaxed) & (1 << VK_LBUTTON) != 0
+            && let Some(action) = input::drag_to(mouse.pt, false)
+        {
+            dispatch_osd_action(action);
+        }
+        return false;
+    }
+    if event == WM_MOUSEWHEEL {
+        if mouse.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) == 0
+            && let Some(action) = input::scroll(mouse.pt, (mouse.mouseData >> 16) as i16)
+        {
+            dispatch_osd_action(action);
+            return true;
+        }
         return false;
     }
     let Some(button) = mouse_button_from_event(event, mouse.mouseData) else {
@@ -324,14 +343,35 @@ fn swallow_volume_osd_click(event: u32, mouse: &MSLLHOOKSTRUCT) -> bool {
     };
     let bit = 1 << button;
     if !mouse_button_event_is_down(event) {
-        return OSD_CLICKS_HELD.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+        let held = OSD_CLICKS_HELD.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+        if held && button == VK_LBUTTON
+            && let Some(action) = input::drag_to(mouse.pt, true)
+        {
+            dispatch_osd_action(action);
+        }
+        return held;
     }
-    if !volume_osd::card_hit(mouse.pt) {
+    let Some(action) = input::press(mouse.pt, button == VK_LBUTTON) else {
         return false;
-    }
+    };
     OSD_CLICKS_HELD.fetch_or(bit, Ordering::Relaxed);
-    volume_osd::volume_osd_hide();
+    dispatch_osd_action(action);
     true
+}
+
+fn dispatch_osd_action(action: volume_osd::input::Action) {
+    use volume_osd::input::{Action, Adjust};
+    match action {
+        Action::Hide => volume_osd::volume_osd_hide(),
+        Action::PlayPause => {
+            dispatch_hook_action(HotkeyRequest::MediaCommand(media_session::MediaKey::PlayPause));
+        }
+        Action::Volume(None, Adjust::Set(percent)) => request_popup_volume(percent),
+        Action::Volume(None, Adjust::Step(steps)) => request_popup_step(steps),
+        Action::Volume(None, Adjust::Mute) => request_popup_mute(),
+        Action::Volume(Some(app), adjustment) => taskbar_apps::adjust_osd(app, adjustment),
+        Action::Consumed => {}
+    }
 }
 
 /// Play/pause, next, previous and stop are never swallowed: the player still

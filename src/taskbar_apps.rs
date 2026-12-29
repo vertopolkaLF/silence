@@ -1,7 +1,7 @@
 //! Mouse wheel over an app's taskbar button changes that app's volume.
 //!
-//! The low-level mouse hook calls [`hover`] and [`wheel`] only. Both read
-//! caches and post to the worker; neither blocks.
+//! The low-level mouse hook reads caches and posts to the worker, which also
+//! handles adjustments made directly on an app's volume overlay.
 //!
 //! The worker reads the Windows 11 taskbar buttons with UI Automation, and
 //! only while the pointer is over a taskbar, so explorer is never polled in the
@@ -58,7 +58,7 @@ use windows::{
     core::{GUID, PWSTR, VARIANT, w},
 };
 
-use crate::{volume_sessions, wheel_volume::WheelAccumulator};
+use crate::{volume_osd::input::Adjust, volume_sessions, wheel_volume::WheelAccumulator};
 
 /// UIA class of a Windows 11 taskbar app button.
 const BUTTON_CLASS: &str = "Taskbar.TaskListButtonAutomationPeer";
@@ -118,6 +118,7 @@ enum Msg {
     /// Refresh the taskbar rects or release the scanner after disabling.
     Taskbars,
     Wheel { pt: POINT, delta: i16 },
+    Osd(String, Adjust),
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -203,6 +204,10 @@ pub fn wheel(pt: POINT, delta: i16) -> bool {
     hit && worker().send(Msg::Wheel { pt, delta }).is_ok()
 }
 
+pub(crate) fn adjust_osd(key: String, adjustment: Adjust) {
+    let _ = worker().send(Msg::Osd(key, adjustment));
+}
+
 fn run(receiver: mpsc::Receiver<Msg>) {
     let Ok(_com) = crate::ComApartment::join_mta() else {
         return;
@@ -210,13 +215,40 @@ fn run(receiver: mpsc::Receiver<Msg>) {
     let mut scanner = None;
     let mut accumulator = WheelAccumulator::new();
     let mut last_keys: Vec<String> = Vec::new();
+    let mut pending = None;
     loop {
-        let message = if ENABLED.load(Ordering::Relaxed) {
+        let message = if let Some(next) = pending.take() {
+            Ok(next)
+        } else if ENABLED.load(Ordering::Relaxed) {
             receiver.recv_timeout(TASKBAR_INTERVAL)
         } else {
             receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match message {
+            Ok(Msg::Osd(key, mut adjust)) => {
+                // One session scan per latest drag position, keeping other events in order.
+                while matches!(adjust, Adjust::Set(_)) && let Ok(next) = receiver.try_recv() {
+                    match next {
+                        Msg::Osd(other, newer @ Adjust::Set(_)) if other == key => adjust = newer,
+                        other => {
+                            pending = Some(other);
+                            break;
+                        }
+                    }
+                }
+                let app = match adjust {
+                    Adjust::Set(percent) => volume_sessions::set_app_volume_target(Some(&key), percent),
+                    Adjust::Mute => volume_sessions::toggle_app_mute_target(Some(&key)),
+                    Adjust::Step(steps) => volume_sessions::step_app_volume(
+                        std::slice::from_ref(&key), steps, STEP.load(Ordering::Relaxed),
+                    ),
+                };
+                if let Some(app) = app {
+                    crate::gpui_overlay::runtime::volume_command(crate::volume_osd::Command::AppLevel {
+                        key, percent: app.percent, muted: app.muted,
+                    });
+                }
+            }
             Ok(Msg::Scan) => {
                 if ENABLED.load(Ordering::Relaxed) {
                     scan(&mut scanner);

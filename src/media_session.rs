@@ -279,15 +279,10 @@ fn dispatch_media_command(manager: &Manager, key: MediaKey) {
     }
 }
 
-/// The current track and whether it plays, as last read. For previews.
+/// The current track and whether it plays, for previews and the volume OSD.
 pub fn latest() -> Option<(Arc<NowPlaying>, bool)> {
     start();
     LATEST.lock().unwrap().clone()
-}
-
-/// The track that is playing right now, for the volume OSD's strip.
-pub fn playing_now() -> Option<Arc<NowPlaying>> {
-    latest().and_then(|(track, playing)| playing.then_some(track))
 }
 
 /// What the watcher knows about the current session.

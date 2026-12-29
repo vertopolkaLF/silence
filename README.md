@@ -52,6 +52,16 @@ Choose microphone controls, volume controls, or both. Settings apply immediately
 - Default input and output device switching
 - Open Settings from a hotkey
 
+### Tray mixer
+
+Choose **Volume > Tray mixer > Layout** for compact rows, labeled sliders or vertical channels. In the vertical layout, the main output stays visible while you page through up to four apps at a time. Drag a slider, scroll over it or click its icon to mute. Click the device name to switch outputs.
+
+### Smart ducking
+
+In **Volume > Smart ducking**, enable **Lower volume during speech**. By default, when someone speaks in Discord, silence! reduces the active app's volume by 60%, waits half a second after speech stops and fades back in over 450 ms. Choose a specific game under **Turn down** to keep the rule active when switching windows. You can change the source, amount, hold time and fade duration.
+
+Speech detection runs locally on audio from the selected app. It does not use your mic or save recordings. Any speech in that app can trigger the rule, including video playback. If Windows cannot capture the app separately, sustained audio in its sessions triggers ducking instead. In the mixer, the brighter fill shows the reduced level while the handle stays at your chosen volume on devices with channel controls.
+
 ### Dual output
 
 Open **Dual output** in the sidebar. Select two speakers and turn on the switch. Silence uses the primary **Voicemeeter Input** virtual playback device. Leave the Voicemeeter mixer closed to avoid duplicate playback. Silence handles both speakers while running in the tray.

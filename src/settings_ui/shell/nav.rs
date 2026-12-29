@@ -143,7 +143,8 @@ impl SettingsTab {
             Self::VolumeWheel => &[
                 s!("volume-wheel", "Scroll wheel"),
                 s!("volume-clicks", "Tray icon clicks"),
-                s!("volume-popup", "Slider popup"),
+                s!("volume-popup", "Tray mixer"),
+                s!("volume-ducking", "Smart ducking"),
             ],
             Self::DualOutput => &[s!("dual-output", "Dual output")],
         }

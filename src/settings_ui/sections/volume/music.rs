@@ -92,6 +92,12 @@ pub(crate) fn render(
         .flex_shrink_0()
         .gap(px(form::SECTION_GAP))
         .mt(px(form::SECTION_GAP))
+        .child(super::osd::mouse_controls(
+            "music-osd",
+            &app.snapshot.config.volume.osd,
+            window,
+            cx,
+        ))
         .child(
             form::block()
                 .child(form::section_heading("Show it when", cx))

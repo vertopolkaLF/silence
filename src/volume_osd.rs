@@ -13,6 +13,8 @@
 //! flag restyle the OSD before it exits. The flag is handled before the
 //! single-instance mutex, so a running tray process is left alone.
 
+pub(crate) mod input;
+
 use crate::gpui_overlay::displays::{forget_monitors, monitor_rects, monitor_under_cursor, selected_monitor};
 use anyhow::{Context as _, Result};
 use flume::Sender;
@@ -64,7 +66,11 @@ pub(crate) enum Command {
         content: VolumeOsdContent,
         style: VolumeOsdStyle,
     },
-    Style(VolumeOsdStyle),
+    Style {
+        style: VolumeOsdStyle,
+        music_duration_ms: Option<u32>,
+    },
+    AppLevel { key: String, percent: u8, muted: bool },
     Hide,
     SurfaceReady,
     /// Slider popup above the tray icon; a second window on this thread.
@@ -105,6 +111,7 @@ pub struct VolumeOsdStyle {
     pub show_media: bool,
     /// Turns see-through while the pointer is over the card.
     pub fade_on_hover: bool,
+    pub interactive: bool,
 }
 
 impl Default for VolumeOsdStyle {
@@ -123,6 +130,7 @@ impl Default for VolumeOsdStyle {
             colors: [None; 2],
             show_media: false,
             fade_on_hover: false,
+            interactive: false,
         }
     }
 }
@@ -249,9 +257,9 @@ pub fn volume_osd_show(content: VolumeOsdContent, style: &VolumeOsdStyle) {
     });
 }
 
-/// Restyle a visible flyout without restarting its content. Also restarts the hide timer.
-pub fn volume_osd_apply_style(style: &VolumeOsdStyle) {
-    send(Command::Style(style.clone()));
+/// The visible card determines which page's visibility and duration apply.
+pub fn volume_osd_apply_style(style: &VolumeOsdStyle, music_duration_ms: Option<u32>) {
+    send(Command::Style { style: style.clone(), music_duration_ms });
 }
 
 /// "Move OSD": keep the flyout up and let the mouse drag it. The new spot is
@@ -303,6 +311,7 @@ pub(crate) fn set_positioning_native(active: bool) {
             return;
         };
         osd.positioning = active;
+        input::clear();
         osd.hwnd
     };
     if hwnd.0.is_null() {
@@ -399,7 +408,7 @@ pub fn run_demo() -> Result<()> {
     thread::sleep(Duration::from_millis(1_200));
     for theme in themes {
         style.theme = theme;
-        volume_osd_apply_style(&style);
+        volume_osd_apply_style(&style, None);
         thread::sleep(Duration::from_millis(900));
     }
     volume_osd_hide();
@@ -443,6 +452,8 @@ pub(crate) fn set_geometry(
     slide: f32,
     slide_travel: Option<i32>,
     held: Option<(i32, i32)>,
+    controls: input::Controls,
+    app: Option<String>,
 ) -> (i32, i32) {
     let mut guard = OSD.lock().unwrap();
     let Some(osd) = guard.as_mut() else {
@@ -458,6 +469,11 @@ pub(crate) fn set_geometry(
     osd.slide_travel = slide_travel;
     osd.held = held.map(|(width, height)| (width.max(card_width), height.max(card_height)));
     osd.apply_layout();
+    if card_shown() && let Some(bounds) = osd.card_bounds() {
+        input::publish(bounds, controls, app);
+    } else {
+        input::clear();
+    }
     osd.origin
 }
 
@@ -505,6 +521,7 @@ pub(crate) fn present(visible: bool) {
 
 pub(crate) fn set_card_shown(shown: bool) {
     if CARD_SHOWN.swap(shown, Ordering::Relaxed) && !shown {
+        input::clear();
         crate::gpui_overlay::runtime::check_idle();
     }
 }
@@ -513,53 +530,16 @@ pub(crate) fn card_shown() -> bool {
     CARD_SHOWN.load(Ordering::Relaxed)
 }
 
-/// The window stays click-through, so the tray's mouse hook asks this. Only
-/// the card counts, not the shadow gutter around it, and never during "Move OSD".
-pub(crate) fn card_hit(point: POINT) -> bool {
-    if !CARD_SHOWN.load(Ordering::Relaxed) {
-        return false;
-    }
-    let guard = OSD.lock().unwrap();
-    let Some(osd) = guard.as_ref() else {
-        return false;
-    };
-    if osd.hwnd.0.is_null() || osd.positioning || osd.dragging || !osd.presented {
-        return false;
-    }
-    let Some((x, y, _, _)) = osd.last_surface else {
-        return false;
-    };
-    let left = x + osd.origin.0;
-    let top = y + osd.origin.1;
-    point.x >= left
-        && point.x < left + osd.card_width
-        && point.y >= top
-        && point.y < top + osd.card_height
-}
-
-/// The pointer is over the shown card. Unlike [`card_hit`] this also counts
-/// while the card fades out, so a fade on hover does not snap back mid-exit.
+/// Include the exit animation so hover opacity does not snap back mid-exit.
 pub(crate) fn pointer_over_card() -> bool {
     let mut point = POINT::default();
     if unsafe { GetCursorPos(&mut point) }.is_err() {
         return false;
     }
     let guard = OSD.lock().unwrap();
-    let Some(osd) = guard.as_ref() else {
-        return false;
-    };
-    if osd.hwnd.0.is_null() || osd.positioning || osd.dragging || !osd.presented {
-        return false;
-    }
-    let Some((x, y, _, _)) = osd.last_surface else {
-        return false;
-    };
-    let left = x + osd.origin.0;
-    let top = y + osd.origin.1;
-    point.x >= left
-        && point.x < left + osd.card_width
-        && point.y >= top
-        && point.y < top + osd.card_height
+    guard.as_ref().and_then(NativeOsd::card_bounds).is_some_and(|b| {
+        point.x >= b.left && point.x < b.right && point.y >= b.top && point.y < b.bottom
+    })
 }
 
 /// `true` while a fullscreen app (a game, a fullscreen video) covers the
@@ -666,6 +646,7 @@ pub(crate) fn attach(hwnd: HWND) -> Result<()> {
 
 pub(crate) fn detach() {
     CARD_SHOWN.store(false, Ordering::Relaxed);
+    input::clear();
     OSD.lock().unwrap().take();
 }
 
@@ -755,6 +736,16 @@ struct NativeOsd {
 unsafe impl Send for NativeOsd {}
 
 impl NativeOsd {
+    fn card_bounds(&self) -> Option<RECT> {
+        if self.hwnd.0.is_null() || self.positioning || self.dragging || !self.presented {
+            return None;
+        }
+        let (x, y, _, _) = self.last_surface?;
+        let left = x + self.origin.0;
+        let top = y + self.origin.1;
+        Some(RECT { left, top, right: left + self.card_width, bottom: top + self.card_height })
+    }
+
     fn apply_layout(&mut self) {
         if self.hwnd.0.is_null() || self.dragging {
             return;

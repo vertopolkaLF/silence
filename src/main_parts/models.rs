@@ -2133,6 +2133,9 @@ pub struct VolumeOsdConfig {
     /// Turns see-through while the pointer is over it.
     #[serde(default = "default_true")]
     pub fade_on_hover: bool,
+    /// Volume and track controls take precedence over fading while enabled.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 fn default_volume_osd_scale() -> u32 {
@@ -2156,6 +2159,7 @@ impl Default for VolumeOsdConfig {
             theme_fonts: Default::default(),
             theme_colors: Default::default(),
             fade_on_hover: true,
+            interactive: false,
         }
     }
 }
@@ -2207,6 +2211,8 @@ impl Default for MusicConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VolumeConfig {
     #[serde(default)]
+    pub ducking: volume_sessions::ducking::Config,
+    #[serde(default)]
     pub dual: dual_output::Config,
     // A switcher preference, independent of the audio route and calibration key.
     #[serde(default = "default_true")]
@@ -2233,6 +2239,7 @@ pub struct VolumeConfig {
 impl Default for VolumeConfig {
     fn default() -> Self {
         Self {
+            ducking: Default::default(),
             dual: Default::default(),
             hide_dual_speakers: true,
             wheel: VolumeWheelConfig::default(),
@@ -2255,6 +2262,7 @@ pub enum VolumePopupLayout {
     Compact,
     /// App name and number above a full-width slider.
     Labeled,
+    Vertical,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -388,10 +388,8 @@ pub(crate) fn popup_state(state: &OutputVolumeState) -> volume_popup::VolumePopu
 }
 
 fn post_volume_popup(kind: usize, value: isize) {
-    let hwnd = STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .hwnd;
+    // Also called by the mouse hook, which must not wait on the audio state.
+    let hwnd = tray_hwnd();
     if !hwnd.0.is_null() {
         unsafe {
             let _ = PostMessageW(hwnd, WM_VOLUME_POPUP, WPARAM(kind), LPARAM(value));
@@ -728,6 +726,7 @@ fn volume_osd_style(config: &VolumeConfig) -> volume_osd::VolumeOsdStyle {
         corner_radius: osd.corner_radii.get(&osd.theme).map(|radius| f32::from(*radius)),
         show_media: config.music.enabled && config.music.on_volume_change,
         fade_on_hover: osd.fade_on_hover,
+        interactive: osd.interactive,
     }
 }
 
@@ -884,13 +883,14 @@ pub(crate) fn apply_volume_osd_config(config: &Config, was_pinned: bool) {
     if volume_popup::volume_popup_open() {
         volume_popup::volume_popup_update(popup_state(&output_volume_state()));
     }
-    if !config.modules.volume || !style.enabled {
+    if !config.modules.volume {
         volume_osd::volume_osd_hide();
         return;
     }
-    volume_osd::volume_osd_apply_style(&style);
+    let music = &config.volume.music;
+    volume_osd::volume_osd_apply_style(&style, music.enabled.then_some(music.duration_ms));
     // Only entering "while muted" should summon a hidden OSD.
-    if was_pinned || !style.while_muted {
+    if !style.enabled || was_pinned || !style.while_muted {
         return;
     }
     let state = output_volume_state();
@@ -1218,6 +1218,20 @@ fn windows_error_code(err: &anyhow::Error) -> Option<HRESULT> {
 #[cfg(test)]
 mod output_device_kind_tests {
     use super::*;
+
+    #[test]
+    fn overlay_controls_are_opt_in_and_shared_with_music() {
+        let mut volume = VolumeConfig::default();
+        volume.osd = serde_json::from_str("{}").unwrap();
+        assert!(volume.osd.fade_on_hover);
+        assert!(!volume_osd_style(&volume).interactive);
+        volume.osd.interactive = true;
+        let saved = serde_json::to_string(&volume).unwrap();
+        let restored: VolumeConfig = serde_json::from_str(&saved).unwrap();
+        assert!(volume_osd_style(&restored).interactive);
+        assert!(music_osd_style(&restored).interactive);
+        assert!(restored.osd.fade_on_hover);
+    }
 
     #[test]
     fn form_factor_detects_renamed_bluetooth_headphones() {
