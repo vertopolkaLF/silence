@@ -283,33 +283,83 @@ static PENDING: Lazy<(Mutex<Pending>, std::sync::Condvar)> = Lazy::new(|| {
     (Mutex::new(Pending::default()), std::sync::Condvar::new())
 });
 
+// Dragging one slider can generate dozens of writes per second. Keep the
+// session interfaces on their owning COM thread for the duration of a burst.
+struct WriteSessions {
+    endpoint: String,
+    opened: std::time::Instant,
+    rows: Vec<Session>,
+}
+
+impl WriteSessions {
+    const LIFETIME: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn matches(&self, endpoint: &str, key: &str) -> bool {
+        self.endpoint == endpoint
+            && self.opened.elapsed() < Self::LIFETIME
+            && self.rows.iter().any(|row| row.key == key)
+    }
+
+    fn apply(&self, key: &str, percent: Option<u8>, muted: Option<bool>) -> bool {
+        let mut ok = true;
+        for row in self.rows.iter().filter(|row| row.key == key) {
+            if let Some(percent) = percent {
+                let level = f32::from(percent.min(100)) / 100.;
+                ok &= unsafe { row.volume.SetMasterVolume(level, std::ptr::null()) }.is_ok();
+            }
+            if let Some(muted) = muted {
+                ok &= unsafe { row.volume.SetMute(muted, std::ptr::null()) }.is_ok();
+            }
+        }
+        ok
+    }
+}
+
 /// Applies queued writes off the caller's thread. A burst of slider moves
 /// collapses into one write of the last value.
 fn write_worker() {
     let Ok(_com) = crate::ComApartment::join_mta() else {
         return;
     };
+    let mut cache: Option<WriteSessions> = None;
     loop {
         let writes = {
             let (lock, ready) = &*PENDING;
             let mut pending = lock.lock().unwrap();
+            if pending.endpoints.is_empty() && cache.is_some() {
+                let (next, _) = ready
+                    .wait_timeout_while(pending, WriteSessions::LIFETIME, |pending| {
+                        pending.endpoints.is_empty()
+                    })
+                    .unwrap();
+                if next.endpoints.is_empty() {
+                    // Release COM references outside the input queue lock.
+                    drop(next);
+                    cache = None;
+                    continue;
+                }
+                pending = next;
+            }
             while pending.endpoints.is_empty() {
                 pending = ready.wait(pending).unwrap();
             }
             std::mem::take(&mut pending.endpoints)
         };
         for (endpoint, writes) in writes {
-            for session in sessions(Some(&endpoint)).1 {
-                let Some((percent, muted)) = writes.get(&session.key) else {
+            for (key, (percent, muted)) in writes {
+                if let Some(active) = &cache
+                    && active.matches(&endpoint, &key)
+                    && active.apply(&key, percent, muted)
+                {
                     continue;
+                }
+                let active = WriteSessions {
+                    endpoint: endpoint.clone(),
+                    opened: std::time::Instant::now(),
+                    rows: sessions(Some(&endpoint)).1,
                 };
-                if let Some(percent) = percent {
-                    let level = f32::from((*percent).min(100)) / 100.0;
-                    let _ = unsafe { session.volume.SetMasterVolume(level, std::ptr::null()) };
-                }
-                if let Some(muted) = muted {
-                    let _ = unsafe { session.volume.SetMute(*muted, std::ptr::null()) };
-                }
+                active.apply(&key, percent, muted);
+                cache = Some(active);
             }
         }
     }

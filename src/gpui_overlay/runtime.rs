@@ -62,7 +62,8 @@ impl Command {
                 VolumeCommand::Show { style, content } => {
                     style.scale <= 1.5 && !(style.while_muted && content.is_muted())
                 }
-                VolumeCommand::Popup(_) => true,
+                // The mixer is an interactive, potentially screen-height surface.
+                VolumeCommand::Popup(_) => false,
                 _ => false,
             },
             _ => false,
@@ -249,6 +250,12 @@ async fn serve(
         {
             if matches!(command, Command::Shutdown) {
                 return Exit::Shutdown;
+            }
+            if let Command::Volume(volume) = &command
+                && let VolumeCommand::Popup(crate::volume_popup::PopupCommand::Show { request, .. }) = &**volume
+                && request.is_current()
+            {
+                platform.request_overlay_acceleration();
             }
             if cx.update(|cx| windows.prepare(&command, cx)).is_err() {
                 // Retry only window creation, before consuming the request.
@@ -560,6 +567,8 @@ mod tests {
         };
         assert!(show(1.0, false).needs_renderer());
         assert!(show(1.0, false).prefer_warp());
+        let mixer = VolumeCommand::Popup(crate::volume_popup::PopupCommand::Close(1));
+        assert!(!Command::Volume(Box::new(mixer)).prefer_warp());
         assert!(!show(1.0, true).prefer_warp());
         assert!(!show(2.0, false).prefer_warp());
     }

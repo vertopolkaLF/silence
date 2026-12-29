@@ -35,19 +35,16 @@ use windows::Win32::{
 
 // Row geometry (logical pixels). Every row shares the same columns so the
 // sliders line up: [pad][button][gap][slider][gap][number][pad].
-const PAD_LEFT: f32 = 12.0;
-const PAD_RIGHT: f32 = 16.0;
+const PAD_X: f32 = 12.0;
 const BUTTON: f32 = 36.0;
-const GAP: f32 = 8.0;
-const NUMBER_W: f32 = 26.0;
-/// Slider beside a number column, and a labeled row's full-width slider.
-const TRACK_W: f32 = CARD_W - PAD_LEFT - BUTTON - GAP - GAP - NUMBER_W - PAD_RIGHT;
-const TRACK_W_WIDE: f32 = CARD_W - PAD_LEFT - BUTTON - GAP - PAD_RIGHT;
+const GAP: f32 = 10.0;
+const NUMBER_W: f32 = 28.0;
+const TRACK_W: f32 = CARD_W - 2. * (PAD_X + GAP) - BUTTON - NUMBER_W;
 const SLIDER_H: f32 = 24.0;
 const INSET: f32 = 7.;
 const FADER_H: f32 = 144.;
 const CHANNEL_H: f32 = 236.;
-const CHANNEL_W: f32 = 68.;
+const CHANNEL_W: f32 = (CARD_W - 2. * PAD_Y) / (PAGE_SIZE + 1) as f32;
 const PAGE_SIZE: usize = 4;
 const PAGER_H: f32 = 32.;
 const COMPACT_ROW_H: f32 = 46.0;
@@ -83,7 +80,7 @@ const UNFOCUSED_TIMEOUT: Duration = Duration::from_secs(6);
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     vertical: bool,
-    /// Names above full-width sliders instead of one line per row.
+    /// App names above the sliders.
     labeled: bool,
     /// Device name as a header above the device row.
     header: bool,
@@ -130,7 +127,7 @@ impl Layout {
     /// Space under the last row: its button sits as far from the card's
     /// bottom edge as every button does from the left edge.
     fn pad_bottom(self, last_row_h: f32) -> f32 {
-        (PAD_LEFT - (last_row_h - BUTTON) / 2.0).max(0.0)
+        (PAD_X - (last_row_h - BUTTON) / 2.0).max(0.0)
     }
 
     /// Last row on the card: the device, or the last app when the device is on top.
@@ -177,14 +174,6 @@ impl Layout {
     /// As many app rows as fit the screen; more only scroll.
     fn max_visible_apps(self, extra: f32) -> usize {
         ((max_card_height() - self.fixed_h() - extra) / self.app_row_h()).floor() as usize
-    }
-
-    fn track_w(self, target: &Target) -> f32 {
-        let labeled = match target {
-            Target::App(_) => self.labeled,
-            _ => self.device_labeled(),
-        };
-        if labeled { TRACK_W_WIDE } else { TRACK_W }
     }
 }
 
@@ -263,10 +252,12 @@ fn show(id: u64, anchor: RECT, state: VolumePopupState, cx: &mut App) {
         if valid(hwnd)
             && let Ok(height) = handle.update(cx, |view, window, cx| {
                 view.generation = id;
+                view.alignment = popup::card_align(anchor);
+                view.window_card_h = popup::max_card_height(anchor);
                 view.set_state(state.clone(), cx);
                 view.reopen(window, cx);
                 view.resize(cx);
-                view.region_card_h.min(popup::max_card_height(anchor))
+                view.region_card_h.min(view.window_card_h)
             })
         {
             place_later(cx, hwnd, anchor, id, height);
@@ -301,6 +292,9 @@ fn create(cx: &mut App) -> Option<(WindowHandle<PopupView>, HWND)> {
                 ),
             ))),
             titlebar: None,
+            // Tray flyouts can remain unfocused throughout a drag. Match the
+            // overlay cadence while dirty, without scheduling idle frames.
+            inactive_frame_interval: None,
             focus: false,
             show: false,
             kind: WindowKind::PopUp,
@@ -514,6 +508,10 @@ struct PopupView {
     hovered_slider: Option<Target>,
     hovered_button: Option<Target>,
     layout: Layout,
+    // The native window only gets placed on open. Avoid monitor and DPI
+    // queries in every frame of a slider drag.
+    alignment: popup::CardAlign,
+    window_card_h: f32,
     /// Active outputs, refreshed with the app list.
     outputs: Vec<crate::PopupOutputDevice>,
     /// Output switcher under the header is open.
@@ -574,6 +572,8 @@ impl PopupView {
             hovered_slider: None,
             hovered_button: None,
             layout,
+            alignment: popup::card_align(popup::last_anchor()),
+            window_card_h: max_card_height(),
             outputs: Vec::new(),
             switcher_open: false,
             switcher: Motion::new(0.0, RESIZE_MS),
@@ -799,7 +799,10 @@ impl PopupView {
         }
         let changed = rows.len() != self.apps.len()
             || rows.iter().zip(&self.apps).any(|(a, b)| {
-                a.app != b.app || a.icon.is_some() != b.icon.is_some() || a.leaving != b.leaving
+                a.app != b.app
+                    || a.local_percent != b.local_percent
+                    || a.icon.is_some() != b.icon.is_some()
+                    || a.leaving != b.leaving
             });
         self.apps = rows;
         self.page = self
@@ -985,11 +988,7 @@ impl PopupView {
     ) {
         let vertical = self.layout.vertical;
         let at = if vertical { point.y } else { point.x }.as_f32() - self.drag_origin;
-        let span = if vertical {
-            FADER_H
-        } else {
-            self.layout.track_w(target)
-        };
+        let span = if vertical { FADER_H } else { TRACK_W };
         let percent = slider_percent(at, span, vertical);
         match target {
             Target::Device => {
@@ -1005,6 +1004,7 @@ impl PopupView {
                     && row.local_percent.unwrap_or(row.app.percent) != percent
                 {
                     row.local_percent = Some(percent);
+                    self.applied_apps_refresh = self.next_apps_refresh + 1;
                     volume_sessions::set_app_volume(&row.app.endpoint_id, key, percent);
                     cx.notify();
                 }
@@ -1042,6 +1042,7 @@ impl PopupView {
             let current = i32::from(row.local_percent.unwrap_or(row.app.percent));
             let percent = (current + steps * APP_STEP).clamp(0, 100) as u8;
             row.local_percent = Some(percent);
+            self.applied_apps_refresh = self.next_apps_refresh + 1;
             volume_sessions::set_app_volume(&row.app.endpoint_id, key, percent);
             cx.notify();
         }
@@ -1061,7 +1062,7 @@ impl PopupView {
         }
     }
 
-    /// Segoe Fluent Icons volume glyph, like the system flyout.
+    /// The handle follows the configured level, including while ducking.
     fn slider(
         &self,
         id: ElementId,
@@ -1095,11 +1096,7 @@ impl PopupView {
             (hover || dragging) as u8 as f32,
             if dragging { PRESS } else { HOVER },
         );
-        let length = if vertical {
-            FADER_H
-        } else {
-            self.layout.track_w(&target)
-        };
+        let length = if vertical { FADER_H } else { TRACK_W };
         let pos = INSET + level * (length - 2. * INSET);
         let fill = if muted { colors.secondary } else { colors.fill };
         let gain = match (&self.ducking, &target) {
@@ -1107,7 +1104,9 @@ impl PopupView {
             _ => 1.,
         };
         let gain = anim::tween(window, cx, target.key("gain"), gain, LEVEL);
-        let effective = INSET + (pos - INSET) * gain;
+        // Reach both ends of the rail. Only the handle needs an inset.
+        let filled = length * level;
+        let effective = filled * gain;
         let origin = std::rc::Rc::new(std::cell::Cell::new(0.0));
         let measured = origin.clone();
         let hover_target = target.clone();
@@ -1133,8 +1132,8 @@ impl PopupView {
                         .absolute()
                         .left_0()
                         .bottom_0()
-                        .w(px(if vertical { thickness } else { pos }))
-                        .h(px(if vertical { pos } else { thickness }))
+                        .w(px(if vertical { thickness } else { filled }))
+                        .h(px(if vertical { filled } else { thickness }))
                         .rounded(px(radius))
                         .bg(Rgba { a: 0.22, ..fill }),
                 )
@@ -1358,42 +1357,37 @@ impl PopupView {
         let row = div()
             .id(id)
             .flex_shrink_0()
-            .pl(px(PAD_LEFT))
-            .pr(px(PAD_RIGHT))
+            .pl(px(PAD_X))
+            .pr(px(PAD_X))
             .flex()
             .items_center()
             .gap(px(GAP));
-        if !labeled {
-            return row
-                .h(px(COMPACT_ROW_H))
-                .child(button)
-                .child(slider)
-                .child(number.w(px(NUMBER_W)).flex().justify_end());
-        }
-        row.h(px(LABELED_ROW_H)).child(button).child(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    // Text lines up with the rail, not the thumb's overhang.
-                    div()
+        // All horizontal modes share the same three columns. The label
+        // belongs to the track; the level and chevron share a fixed center.
+        let controls = div()
+            .flex()
+            .flex_col()
+            .w(px(TRACK_W))
+            .flex_shrink_0()
+            .when(labeled, |d| {
+                d.child(
+                    name.w_full()
                         .h(px(LABEL_H))
-                        .w(px(TRACK_W_WIDE))
-                        .px(px(INSET - 1.))
-                        .flex()
-                        .items_center()
-                        .gap(px(GAP))
-                        .child(
-                            name.flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis(),
-                        )
-                        .child(number),
+                        .line_height(px(LABEL_H))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
                 )
-                .child(slider),
-        )
+            })
+            .child(slider);
+        row.h(px(if labeled {
+            LABELED_ROW_H
+        } else {
+            COMPACT_ROW_H
+        }))
+        .child(button)
+        .child(controls)
+        .child(number.w(px(NUMBER_W)).text_center())
     }
 
     fn device_name(&self) -> String {
@@ -1473,7 +1467,7 @@ impl PopupView {
             .h(px(HEADER_H - 2.0))
             // Text starts at the icons' left edge.
             .pl(px((BUTTON - APP_ICON) / 2.0))
-            .pr(px((BUTTON - 12.0) / 2.0))
+            .pr(px((NUMBER_W - 16.) / 2.))
             .flex()
             .items_center()
             .gap(px(GAP))
@@ -1507,8 +1501,8 @@ impl PopupView {
         div()
             .h(px(HEADER_H))
             .flex_shrink_0()
-            .pl(px(PAD_LEFT))
-            .pr(px(PAD_RIGHT))
+            .pl(px(PAD_X))
+            .pr(px(PAD_X))
             .flex()
             .items_center()
             .child(button)
@@ -1582,8 +1576,8 @@ impl PopupView {
                 div()
                     .h(px(OUTPUT_ROW_H))
                     .flex_shrink_0()
-                    .pl(px(PAD_LEFT))
-                    .pr(px(PAD_RIGHT))
+                    .pl(px(PAD_X))
+                    .pr(px(PAD_X))
                     .child(
                         div()
                             .size_full()
@@ -1700,7 +1694,11 @@ impl PopupView {
             div()
                 .text_size(px(12.))
                 .text_color(if muted { colors.secondary } else { colors.text })
-                .child(row.app.name.clone()),
+                .child(if self.layout.vertical && row.app.system {
+                    "System".to_string()
+                } else {
+                    row.app.name.clone()
+                }),
             slider,
             percent,
             muted,
@@ -1788,16 +1786,16 @@ impl Render for PopupView {
         let now = Instant::now();
         let colors = Colors::load(self.system);
         let t = self.appear.value(now).clamp(0.0, 1.0);
-        let height = self.card_h.value(now).min(max_card_height());
+        let height = self.card_h.value(now).min(self.window_card_h);
         // The window stays full height; the card moves inside it, sliding
         // in from the taskbar side.
-        let align = crate::volume_popup::card_align(crate::volume_popup::last_anchor());
+        let align = self.alignment;
         let slide = match align {
             crate::volume_popup::CardAlign::Start => -crate::volume_popup::TASKBAR_GAP,
             crate::volume_popup::CardAlign::End => crate::volume_popup::TASKBAR_GAP,
             crate::volume_popup::CardAlign::Center => 8.0,
         } * (1.0 - t);
-        let card_y = crate::volume_popup::card_top(align, max_card_height(), height) + slide;
+        let card_y = crate::volume_popup::card_top(align, self.window_card_h, height) + slide;
         self.apps
             .retain(|row| !(row.leaving && !row.presence.active(now)));
         let rows_moving = self.apps.iter().any(|row| row.presence.active(now));
@@ -1844,7 +1842,7 @@ impl Render for PopupView {
             let (monitor, card) = crate::volume_popup::card_screen_rect(
                 crate::volume_popup::last_anchor(),
                 self.card_h.to,
-                max_card_height(),
+                self.window_card_h,
             );
             super::mica::crop(monitor, card)
         };
@@ -1966,16 +1964,16 @@ impl Render for PopupView {
             }
         }
         if self.layout.header {
-            content = content
-                .child(self.header(switcher_open, &colors, window, cx))
-                .child(self.switcher(switcher_open, &colors, window, cx));
+            content = content.child(self.header(switcher_open, &colors, window, cx));
+            if switcher_open > 0.0 {
+                content = content.child(self.switcher(switcher_open, &colors, window, cx));
+            }
         }
         if vertical {
             let mut strip = div()
                 .flex()
                 .flex_shrink_0()
                 .h(px(CHANNEL_H))
-                .gap(px(4.))
                 .justify_center();
             if self.layout.device_at_bottom {
                 strip = strip.children(list.take());
@@ -2090,7 +2088,7 @@ mod mixer_tests {
     use super::*;
     #[test]
     fn both_axes_clamp_and_round_trip() {
-        for (span, vertical) in [(TRACK_W, false), (TRACK_W_WIDE, false), (FADER_H, true)] {
+        for (span, vertical) in [(TRACK_W, false), (FADER_H, true)] {
             for pct in 0..=100 {
                 let at = INSET + (span - 2. * INSET) * f32::from(pct) / 100.;
                 assert_eq!(
@@ -2120,6 +2118,7 @@ mod mixer_tests {
         assert_eq!(layout.card_height(4, 0.), h);
         assert_eq!(layout.card_height(5, 0.), h + PAGER_H);
         assert_eq!(layout.card_height(17, 90.), h + PAGER_H + 90.);
-        assert!(CHANNEL_W * (PAGE_SIZE + 1) as f32 + 4. <= CARD_W);
+        assert_eq!(CHANNEL_W * (PAGE_SIZE + 1) as f32 + 2. * PAD_Y, CARD_W);
+        assert_eq!(BUTTON + TRACK_W + NUMBER_W + 2. * (GAP + PAD_X), CARD_W);
     }
 }

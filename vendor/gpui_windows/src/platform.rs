@@ -53,6 +53,7 @@ impl TrackedWindow {
 }
 
 struct VSyncSession {
+    interactive: AtomicBool,
     stop: AtomicBool,
     invalidate_devices: Arc<AtomicBool>,
     frame_demand: Arc<FrameDemand>,
@@ -98,8 +99,8 @@ impl OverlayAcceleration {
         busy
     }
 
-    fn poll(&mut self, demanded: bool) -> Option<DirectXDevices> {
-        if !self.attempted && self.sustained(demanded, std::time::Instant::now()) {
+    fn poll(&mut self, demanded: bool, interactive: bool) -> Option<DirectXDevices> {
+        if !self.attempted && (interactive || self.sustained(demanded, std::time::Instant::now())) {
             self.attempted = true;
             self.device = std::thread::Builder::new()
                 .name("overlay-gpu".into())
@@ -108,7 +109,13 @@ impl OverlayAcceleration {
         }
         if self.device.as_ref()?.is_finished() {
             let device = self.device.take()?.join().ok()?.log_err()?;
-            return (demanded && !device.is_software()).then_some(device);
+            if !interactive && !demanded {
+                // The previous burst ended before the adapter was ready. A
+                // later mixer must still be able to request acceleration.
+                self.attempted = false;
+                return None;
+            }
+            return (!device.is_software()).then_some(device);
         }
         None
     }
@@ -117,6 +124,7 @@ impl OverlayAcceleration {
 impl VSyncSession {
     fn new() -> Self {
         Self {
+            interactive: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             invalidate_devices: Arc::new(AtomicBool::new(false)),
             frame_demand: Arc::new(FrameDemand::new()),
@@ -499,6 +507,17 @@ impl WindowsPlatform {
         self.prefer_warp.set(prefer_warp);
     }
 
+    /// A mixer may reuse a renderer woken by a small OSD. Start the normal
+    /// asynchronous hardware promotion now, even for short drag gestures.
+    #[cfg(feature = "small-overlay")]
+    pub fn request_overlay_acceleration(&self) {
+        if let Some(session) = self.vsync_session.borrow().as_ref()
+            && !session.interactive.swap(true, Ordering::AcqRel)
+        {
+            session.frame_demand.request();
+        }
+    }
+
     /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
         let devices = DirectXDevices::with_warp_preference(self.prefer_warp.get())
@@ -561,7 +580,9 @@ impl WindowsPlatform {
                     if session.stopped() {
                         break;
                     }
-                    if prefer_warp && let Some(gpu) = acceleration.poll(demanded) {
+                    if prefer_warp && let Some(gpu) = acceleration.poll(
+                        demanded, session.interactive.load(Ordering::Acquire),
+                    ) {
                         // Keep the known-good adapter until every live window
                         // and the text system have accepted the replacement.
                         publish_device(
@@ -2075,8 +2096,10 @@ mod tests {
         use super::{Ordering, VSyncSession};
 
         let old = VSyncSession::new();
+        old.interactive.store(true, Ordering::Release);
         old.stop();
         let new = VSyncSession::new();
+        assert!(!new.interactive.load(Ordering::Acquire));
         new.frame_demand.request();
         new.invalidate_devices.store(true, Ordering::Release);
         assert!(old.stopped());
