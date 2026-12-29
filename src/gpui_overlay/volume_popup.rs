@@ -11,7 +11,7 @@ use super::images::Images;
 use super::{motion::Motion, theme::System};
 use crate::settings_ui::anim::{self, Easing, Transition};
 use crate::volume_popup::{self as popup, CARD_W, GUTTER, PopupCommand, VolumePopupState};
-use crate::volume_sessions::{self, AppVolume};
+use crate::volume_sessions::{self, AppVolume, meters};
 use gpui::{
     App, Bounds, BoxShadow, Context, ElementId, FocusHandle, FontWeight, Image, ImageFormat,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -497,6 +497,9 @@ struct PopupView {
     local_percent: Option<u8>,
     apps: Vec<AppRow>,
     ducking: Option<volume_sessions::ducking::Indicator>,
+    meter_reader: Option<meters::Reader>,
+    meter_task: Option<Task<()>>,
+    peaks: meters::Peaks,
     refreshing: bool,
     next_apps_refresh: u64,
     applied_apps_refresh: u64,
@@ -561,6 +564,9 @@ impl PopupView {
             local_percent: None,
             apps: Vec::new(),
             ducking: None,
+            meter_reader: None,
+            meter_task: None,
+            peaks: meters::Peaks::default(),
             refreshing: false,
             next_apps_refresh: 0,
             applied_apps_refresh: 0,
@@ -626,9 +632,32 @@ impl PopupView {
         }
         self.was_active = false;
         self.arm_timeout(cx);
+        self.start_meters(cx);
         self.start_polling(cx);
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    fn start_meters(&mut self, cx: &mut Context<Self>) {
+        self.peaks = meters::Peaks::default();
+        self.refreshing = false;
+        let (reader, frames) = meters::Reader::open(self.state.device_id.clone());
+        self.meter_reader = Some(reader);
+        let epoch = self.output_epoch;
+        self.meter_task = Some(cx.spawn(async move |view, cx| {
+            while let Ok(peaks) = frames.recv_async().await {
+                let Ok(true) = view.update(cx, |view, cx| {
+                    if view.closing || view.output_epoch != epoch {
+                        return false;
+                    }
+                    view.peaks = peaks;
+                    cx.notify();
+                    true
+                }) else {
+                    break;
+                };
+            }
+        }));
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
@@ -664,6 +693,11 @@ impl PopupView {
         if self.closing || self.refreshing || !popup::current(self.generation) {
             return;
         }
+        let Some(reader) = &self.meter_reader else {
+            return;
+        };
+        let snapshot = reader.refresh();
+        let endpoint = self.state.device_id.clone();
         self.refreshing = true;
         let ducking = volume_sessions::ducking::indicator();
         if self.ducking != ducking {
@@ -674,17 +708,20 @@ impl PopupView {
         self.next_apps_refresh += 1;
         let refresh = self.next_apps_refresh;
         let output_epoch = self.output_epoch;
-        let endpoint = self.state.device_id.clone();
         let icon_px = (APP_ICON * 2.0) as u32;
         let known: Vec<_> = self.icons.keys().cloned().collect();
         cx.spawn(async move |view, cx| {
+            let snapshot = snapshot.recv_async().await;
             let (apps, icons, outputs) = cx
                 .background_executor()
                 .spawn(async move {
                     let outputs = crate::popup_output_devices();
-                    let apps = volume_sessions::app_volumes(
-                        (!endpoint.is_empty()).then_some(endpoint.as_str()),
-                    );
+                    // A failed worker must not take the volume controls with it.
+                    let apps = snapshot.unwrap_or_else(|_| {
+                        volume_sessions::app_volumes(
+                            (!endpoint.is_empty()).then_some(endpoint.as_str()),
+                        )
+                    });
                     let icons = apps
                         .iter()
                         .filter_map(|app| app.icon_path.clone())
@@ -698,11 +735,11 @@ impl PopupView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if view.output_epoch != output_epoch {
+                    return;
+                }
                 view.refreshing = false;
-                if view.output_epoch == output_epoch
-                    && refresh >= view.applied_apps_refresh
-                    && popup::current(view.generation)
-                {
+                if refresh >= view.applied_apps_refresh && popup::current(view.generation) {
                     view.set_outputs(outputs, cx);
                     view.set_apps(apps, icons, output_epoch, refresh, cx);
                 }
@@ -930,6 +967,7 @@ impl PopupView {
             // one fade instead of collapsing and growing row by row.
             self.swapping = true;
             self.list_fade.retarget(0.0, Instant::now());
+            self.start_meters(cx);
             self.refresh_apps(cx);
         }
         self.apply_layout(cx);
@@ -944,6 +982,8 @@ impl PopupView {
         self.output_epoch += 1;
         self.dragging = None;
         self.poll = None;
+        self.meter_task = None;
+        self.meter_reader = None;
         // Don't replay collapses on the next open.
         self.apps.retain(|row| !row.leaving);
         popup::finish(self.generation, false);
@@ -1119,6 +1159,16 @@ impl PopupView {
         };
         let radius = if vertical { 12. } else { thickness / 2. };
         let extent = if vertical { 44. } else { SLIDER_H };
+        let peaks = match &target {
+            Target::Device => self.peaks.output,
+            Target::App(key) => self
+                .peaks
+                .apps
+                .get(key.as_str())
+                .copied()
+                .unwrap_or_default(),
+            _ => [0.; 2],
+        };
         let rail = div()
             .relative()
             .overflow_hidden()
@@ -1150,13 +1200,39 @@ impl PopupView {
                         a: if muted {
                             0.42
                         } else if strong {
-                            1.
+                            0.48 + 0.1 * emphasis
                         } else {
-                            0.82 + 0.18 * emphasis
+                            0.36 + 0.1 * emphasis
                         },
                         ..fill
                     }),
             );
+        // Clip a full-thickness rounded fill along the axis of travel. The
+        // gradient spans only the live portion and ends at the current peak.
+        let rail =
+            if let Some((span, gradient)) = meter_fill(fill, peaks, effective, vertical, muted) {
+                rail.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .overflow_hidden()
+                        .w(px(if vertical { thickness } else { span }))
+                        .h(px(if vertical { span } else { thickness }))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
+                                .w(px(if vertical { thickness } else { effective }))
+                                .h(px(if vertical { effective } else { thickness }))
+                                .rounded(px(radius))
+                                .bg(gradient),
+                        ),
+                )
+            } else {
+                rail
+            };
         let grip = if vertical {
             18. + 4. * emphasis
         } else {
@@ -1170,7 +1246,7 @@ impl PopupView {
                 color: colors.thumb_border.into(),
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(3.),
-                spread_radius: px(1.),
+                spread_radius: px(0.),
                 inset: false,
             }]);
         let handle = if vertical {
@@ -1776,6 +1852,26 @@ fn icon_box(icon: &'static str, glyph_size: f32, box_size: f32, color: Rgba) -> 
         )
 }
 
+fn meter_fill(
+    accent: Rgba,
+    peaks: [f32; 2],
+    length: f32,
+    vertical: bool,
+    muted: bool,
+) -> Option<(f32, gpui::Background)> {
+    let peak = peaks[0].max(peaks[1]).clamp(0., 1.);
+    let span = length * peak;
+    if muted || span < 0.5 {
+        return None;
+    }
+    let gradient = gpui::linear_gradient(
+        if vertical { 0. } else { 90. },
+        gpui::linear_color_stop(Rgba { a: 0.5, ..accent }, 0.),
+        gpui::linear_color_stop(Rgba { a: 1., ..accent }, peak),
+    );
+    Some((span, gradient))
+}
+
 fn slider_percent(at: f32, length: f32, vertical: bool) -> u8 {
     let offset = if vertical { length - at } else { at };
     (((offset - INSET) / (length - 2. * INSET)).clamp(0., 1.) * 100.).round() as u8
@@ -2086,6 +2182,30 @@ impl Render for PopupView {
 #[cfg(test)]
 mod mixer_tests {
     use super::*;
+    #[test]
+    fn meter_is_one_fill_on_both_axes() {
+        let accent = rgb(0xff953d);
+        for (length, vertical) in [(TRACK_W, false), (FADER_H, true)] {
+            let fill = |peaks, muted| meter_fill(accent, peaks, length, vertical, muted);
+            assert!(fill([0.; 2], false).is_none());
+            assert!(fill([1.; 2], true).is_none());
+            assert!(meter_fill(accent, [1.; 2], 0., vertical, false).is_none());
+            assert_eq!(fill([0., 0.7], false), fill([0.7, 0.], false));
+            for peak in [0.25, 0.5, 1.] {
+                let (span, bg) = fill([peak, 0.], false).unwrap();
+                assert_eq!(span, length * peak);
+                assert_eq!(
+                    bg,
+                    gpui::linear_gradient(
+                        if vertical { 0. } else { 90. },
+                        gpui::linear_color_stop(Rgba { a: 0.5, ..accent }, 0.),
+                        gpui::linear_color_stop(accent, peak),
+                    )
+                );
+            }
+        }
+    }
+
     #[test]
     fn both_axes_clamp_and_round_trip() {
         for (span, vertical) in [(TRACK_W, false), (FADER_H, true)] {

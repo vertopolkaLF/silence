@@ -56,6 +56,8 @@ Choose microphone controls, volume controls, or both. Settings apply immediately
 
 Choose **Volume > Tray mixer > Layout** for compact rows, labeled sliders or vertical channels. In the vertical layout, the main output stays visible while you page through up to four apps at a time. Drag a slider, scroll over it or click its icon to mute. Click the device name to switch outputs.
 
+Each slider lights up in the system accent color as audio plays. The brighter region follows the louder channel, while the handle stays at your chosen volume. Meters run only while the mixer is open.
+
 ### Smart ducking
 
 In **Volume > Smart ducking**, enable **Lower volume during speech**. By default, when someone speaks in Discord, silence! reduces the active app's volume by 60%, waits half a second after speech stops and fades back in over 450 ms. Choose a specific game under **Turn down** to keep the rule active when switching windows. You can change the source, amount, hold time and fade duration.

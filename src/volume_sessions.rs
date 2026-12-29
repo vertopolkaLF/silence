@@ -44,6 +44,7 @@ use windows::{
 };
 
 pub mod ducking;
+pub(crate) mod meters;
 
 /// Key of the System Sounds row.
 pub const SYSTEM_KEY: &str = "system";
@@ -162,13 +163,10 @@ fn sessions_on_device(device: &IMMDevice, include_system: bool) -> (String, Vec<
     (endpoint_id, out)
 }
 
-fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
-    let Ok(enumerator) = (unsafe {
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-    }) else {
-        return (String::new(), Vec::new());
-    };
-    let device = unsafe {
+fn render_device(endpoint_id: Option<&str>) -> windows::core::Result<IMMDevice> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         match endpoint_id {
             Some(id) => {
                 let id = HSTRING::from(id);
@@ -176,8 +174,11 @@ fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
             }
             None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole),
         }
-    };
-    let Ok(device) = device else {
+    }
+}
+
+fn sessions(endpoint_id: Option<&str>) -> (String, Vec<Session>) {
+    let Ok(device) = render_device(endpoint_id) else {
         return (String::new(), Vec::new());
     };
     sessions_on_device(&device, true)
@@ -223,7 +224,11 @@ pub fn app_volumes(endpoint_id: Option<&str>) -> Vec<AppVolume> {
     let Ok(_com) = crate::ComApartment::join_mta() else {
         return Vec::new();
     };
-    let (endpoint_id, mut sessions) = sessions(endpoint_id);
+    let (device_id, rows) = sessions(endpoint_id);
+    group_apps(device_id, rows)
+}
+
+fn group_apps(endpoint_id: String, mut sessions: Vec<Session>) -> Vec<AppVolume> {
     sessions.sort_by_key(|session| !session.active);
     let mut apps: Vec<AppVolume> = Vec::new();
     for session in sessions {
