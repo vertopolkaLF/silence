@@ -291,12 +291,11 @@ pub fn toggle_output_mute() -> Result<()> {
     })
 }
 
-// Keep enumeration for setup, device management and explicit hotkey targets
-// complete. Only filter the quick switchers.
+// Keep raw enumeration intact for setup and saved device bindings.
 fn switchable_outputs() -> Vec<AudioDevice> {
     let mut devices = render_devices().unwrap_or_default();
     let state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.modules.volume {
+    if state.modules.volume && state.volume.dual.enabled {
         let pair = &state.volume.dual;
         if let Some(label) = pair.pair_label(&devices, &state.advanced.audio_device_name_display)
             && let Some(bus) = devices.iter_mut().find(|d| d.id.eq_ignore_ascii_case(&pair.source))
@@ -307,22 +306,22 @@ fn switchable_outputs() -> Vec<AudioDevice> {
             bus.system_name = label;
             bus.form_factor = audio_devices::EndpointFormFactorKind::Speakers;
         }
-        hide_paired_outputs(&mut devices, &state.volume, |d| &d.id);
     }
+    filter_switchable_outputs(&mut devices, &state);
     devices
 }
 
-fn hide_paired_outputs<T>(
-    devices: &mut Vec<T>,
-    volume: &VolumeConfig,
-    endpoint: impl Fn(&T) -> &str,
-) -> bool {
+fn filter_switchable_outputs(devices: &mut Vec<AudioDevice>, state: &AppState) -> bool {
+    let volume = &state.volume;
+    let pair = &volume.dual;
+    if !state.modules.volume || !pair.enabled {
+        devices.retain(|d| !dual_output::is_bridge(d));
+        return false;
+    }
     // Headphones pause the worker, but the pair is still one selectable output.
     // Leave the surviving speaker accessible if the pair can't be selected.
-    let pair = &volume.dual;
-    let present = |id: &str| devices.iter().any(|d| id.eq_ignore_ascii_case(endpoint(d)));
+    let present = |id: &str| devices.iter().any(|d| id.eq_ignore_ascii_case(&d.id));
     if !volume.hide_dual_speakers
-        || !pair.enabled
         || !pair.managed
         || !pair.valid()
         || pair.contains(&pair.source)
@@ -331,16 +330,16 @@ fn hide_paired_outputs<T>(
     {
         return false;
     }
-    devices.retain(|d| !pair.contains(endpoint(d)));
+    devices.retain(|d| !pair.contains(&d.id));
     true
 }
 
-fn filter_cycle_choices(devices: &mut Vec<RenderDeviceChoice>, state: &AppState) {
+fn filter_cycle_choices(devices: &mut Vec<AudioDevice>, state: &AppState) {
     let volume = &state.volume;
-    let paired = state.modules.volume && hide_paired_outputs(devices, volume, |d| &d.id);
+    let paired = filter_switchable_outputs(devices, state);
     let favorites = &volume.favorite_output_devices;
     let pair_favorite = paired && favorites.iter().any(|id| volume.dual.contains(id));
-    let favorite = |d: &RenderDeviceChoice| {
+    let favorite = |d: &AudioDevice| {
         (pair_favorite && volume.dual.source.eq_ignore_ascii_case(&d.id))
             || favorites.contains(&d.id)
     };
@@ -353,16 +352,13 @@ fn filter_cycle_choices(devices: &mut Vec<RenderDeviceChoice>, state: &AppState)
 /// Favorites are used when at least one of them is currently active; otherwise
 /// every active render device is used. The list is ordered by friendly name.
 pub fn cycle_output_device(forward: bool) -> Result<()> {
-    let mut devices = list_render_devices()?;
+    let mut devices = render_devices()?;
     filter_cycle_choices(&mut devices, &STATE.lock().unwrap_or_else(|p| p.into_inner()));
     if devices.is_empty() {
         return Ok(());
     }
-    devices.sort_by(|left, right| {
-        left.friendly_name
-            .to_lowercase()
-            .cmp(&right.friendly_name.to_lowercase())
-            .then_with(|| left.id.cmp(&right.id))
+    devices.sort_by_cached_key(|d| {
+        (d.display_name(AUDIO_DEVICE_NAME_BOTH).to_lowercase(), d.id.clone())
     });
 
     let len = devices.len();
@@ -1160,40 +1156,6 @@ fn recover_invalidated_output_volume() {
         publish_render_bind(rebind_output_volume_callback(true), true);
     } else {
         post_audio_window_message(hwnd, WM_OUTPUT_DEVICE_CHANGED);
-    }
-}
-
-#[derive(Clone)]
-struct RenderDeviceChoice {
-    id: String,
-    friendly_name: String,
-    is_default: bool,
-}
-
-fn list_render_devices() -> Result<Vec<RenderDeviceChoice>> {
-    unsafe {
-        let enumerator = audio_device_enumerator()?;
-        let default_id = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .ok()
-            .and_then(|device| endpoint_device_id(&device).ok());
-        let collection = enumerator
-            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            .context("enumerate render endpoints")?;
-        let count = collection.GetCount().context("count render endpoints")?;
-        let mut devices = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let device = collection.Item(index).context("get render endpoint")?;
-            let id = endpoint_device_id(&device)?;
-            let friendly_name = endpoint_friendly_name(&device);
-            let is_default = default_id.as_deref() == Some(id.as_str());
-            devices.push(RenderDeviceChoice {
-                id,
-                friendly_name,
-                is_default,
-            });
-        }
-        Ok(devices)
     }
 }
 

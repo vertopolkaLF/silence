@@ -3,7 +3,7 @@
 use super::{
     Route,
     calibration::Probe,
-    dsp::{Clock, Frame, History, Limiter, MS, Mix, RATE, read_target},
+    dsp::{Clock, Frame, History, Limiter, MS, Mix, RATE},
 };
 use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
@@ -298,14 +298,15 @@ impl Render {
             .timeline
             .as_ref()
             .and_then(|clock| Some(clock.presentation(self.submitted)? - capture_end?));
-        let target = read_target(history.end, pending as usize, lead);
-        self.clock.align(history.end, frames as usize, target);
+        let ready = self
+            .clock
+            .prepare(history.end, frames as usize, pending as usize, lead);
         self.mix.configure(
             speaker,
             config.crossover_hz,
             super::dsp::delay_frames(config.offset_ms, index),
         );
-        let muted = master == 0. || (speaker.level == 0 && probe.is_none());
+        let muted = !ready || master == 0. || (speaker.level == 0 && probe.is_none());
         unsafe {
             let ptr = self.writer.GetBuffer(frames)?.cast::<Frame>();
             if muted {
@@ -706,6 +707,50 @@ fn silent_pair_clock() -> Result<()> {
         graph.history.end > before + RATE,
         "Insufficient loopback frames"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only timing check, silent render clients on current pair"]
+fn alignment_after_render_stall() -> Result<()> {
+    let _com = crate::ComApartment::join_mta()?;
+    let config = crate::load_config()?.volume.dual;
+    super::bridge::check(&config)?;
+    let route = Route {
+        config,
+        current: String::new(),
+        master: 0.,
+    };
+    let mut graph = Graph::open(&route)?;
+    graph.prime(&route)?;
+    for stall in [0, 37, 45, 53, 65] {
+        std::thread::sleep(Duration::from_millis(stall));
+        let start = Instant::now();
+        let mut skew = Vec::new();
+        while start.elapsed() < Duration::from_millis(350) {
+            graph.pump(&route)?;
+            if start.elapsed() < Duration::from_millis(100) {
+                continue;
+            }
+            let [a, b] = graph.outputs.each_ref().map(|out| {
+                out.timeline
+                    .as_ref()?
+                    .presentation(out.submitted)
+                    .map(|next| next - out.clock.position)
+            });
+            if let (Some(a), Some(b)) = (a, b) {
+                skew.push((b - a) / MS as f64);
+            }
+        }
+        ensure!(skew.len() > 10, "Clock stalled");
+        skew.sort_by(f64::total_cmp);
+        let median = skew[skew.len() / 2];
+        eprintln!("Stall {stall} ms: relative timing error {median:.2} ms");
+        ensure!(
+            median.abs() < 2.0,
+            "Output timing unstable after {stall} ms stall"
+        );
+    }
     Ok(())
 }
 

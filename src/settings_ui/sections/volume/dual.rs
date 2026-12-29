@@ -25,6 +25,27 @@ pub(crate) struct State {
     setup: setup::Setup,
 }
 
+impl State {
+    fn observe(&mut self, config: Config, mut status: Status) -> bool {
+        // The tray checks the entire config for calibration safety. While a
+        // slider update is in flight it can report Starting for a live pair.
+        // Keep its last good UI state until the next poll of the same values.
+        let previous = self
+            .observed
+            .as_ref()
+            .filter(|(last, _)| last.same_devices(&config));
+        if status == Status::Starting
+            && let Some((last, Status::Playing)) = previous
+            && last != &config
+        {
+            status = Status::Playing;
+        }
+        let changed = previous.is_none_or(|(_, previous)| *previous != status);
+        self.observed = Some((config, status));
+        changed
+    }
+}
+
 pub(crate) fn devices_changed(app: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
     let setup = &mut app.sections.volume.dual.setup;
     if setup.busy.is_none() {
@@ -70,15 +91,16 @@ pub(crate) fn watch(cx: &mut Context<SettingsApp>) -> Task<()> {
                 break;
             };
             let Some(config) = config else { continue };
-            let observed = cx
+            let (config, status) = cx
                 .background_executor()
                 .spawn(async move {
                     let status = dual_output::status(&config);
-                    Some((config, status))
+                    (config, status)
                 })
                 .await;
             if this
                 .update(cx, |app, cx| {
+                    let current = live_pair(app);
                     let state = &mut app.sections.volume.dual;
                     if state
                         .playback_notice
@@ -88,8 +110,7 @@ pub(crate) fn watch(cx: &mut Context<SettingsApp>) -> Task<()> {
                         state.result = None;
                         cx.notify();
                     }
-                    if state.observed != observed {
-                        state.observed = observed;
+                    if current.as_ref() == Some(&config) && state.observe(config, status) {
                         cx.notify();
                     }
                 })
@@ -273,7 +294,31 @@ fn speaker_options(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, speaker_options};
+    use super::{Config, State, Status, speaker_options};
+
+    #[test]
+    fn live_edits_do_not_reconnect_or_mask_a_real_failure() {
+        let mut state = State::default();
+        let mut pair = Config::default();
+        pair.speakers[0].id = "usb".into();
+        pair.speakers[1].id = "realtek".into();
+        assert!(state.observe(pair.clone(), Status::Playing));
+        for level in [90, 64, 40, 0, 55] {
+            pair.speakers[1].level = level;
+            assert!(!state.observe(pair.clone(), Status::Starting));
+            assert!(!state.observe(pair.clone(), Status::Playing));
+        }
+        pair.offset_ms = 47;
+        assert!(!state.observe(pair.clone(), Status::Starting));
+        assert!(state.observe(pair.clone(), Status::Starting));
+        assert!(state.observe(pair.clone(), Status::Playing));
+        pair.speakers[1].mono = true;
+        assert!(state.observe(pair.clone(), Status::Failed));
+        assert!(state.observe(pair.clone(), Status::Playing));
+        pair.speakers[0].id = "other".into();
+        assert!(state.observe(pair, Status::Starting));
+    }
+
     #[test]
     fn windows_speakers_are_selectable_on_b_when_a_is_realtek() {
         let mut config = Config::default();
@@ -500,6 +545,8 @@ fn timing(
         state.progress
     } else if !connected || app.snapshot.devices.is_empty() {
         "Connect a microphone and select it above."
+    } else if config.enabled && state.master == Some(0) {
+        "Calibration unavailable. Windows output is muted or at zero."
     } else if !ready {
         "Turn on Dual output and connect both speakers to calibrate."
     } else if let Some((_, text)) = state.result.as_ref().filter(|(c, _)| c == config) {
@@ -655,21 +702,16 @@ pub(crate) fn render(
     } else {
         match status {
             Status::NoTray => "Start the silence! tray app to play audio.",
-            Status::Starting if app.sections.volume.dual.observed.is_none() => "",
-            Status::Starting => "Connecting speakers...",
+            Status::Starting | Status::Playing => "",
             Status::Failed => {
                 "Cannot open the audio streams. Check your devices. Retrying automatically."
             }
             Status::Busy => {
                 "An output is in exclusive use. Close the other mixer to free it. Retrying automatically."
             }
-            Status::Playing if app.sections.volume.dual.master == Some(0) => {
-                "Windows output is muted or at zero."
-            }
             Status::MixerRunning => {
                 "Close the Voicemeeter mixer to prevent double playback. Silence will reconnect automatically."
             }
-            Status::Playing => "",
         }
     };
     let toggle = controls::toggle(

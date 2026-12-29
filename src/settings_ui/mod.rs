@@ -79,6 +79,20 @@ fn active_render_devices(entries: &[crate::audio_devices::DeviceEntry]) -> Vec<c
 }
 
 impl SettingsSnapshot {
+    // Setup and existing bindings still need the unfiltered endpoint list.
+    fn show_output(&self, name: &str, system: &str) -> bool {
+        (self.config.modules.volume && self.config.volume.dual.enabled)
+            || !crate::dual_output::is_vaio_input(name, system)
+    }
+
+    fn output_choices(&self) -> Vec<crate::AudioDevice> {
+        self.output_devices
+            .iter()
+            .filter(|d| self.show_output(&d.name, &d.system_name))
+            .cloned()
+            .collect()
+    }
+
     fn load() -> Self {
         let config = crate::load_config().unwrap_or_default();
         let show_disabled = config.advanced.show_disabled_devices;

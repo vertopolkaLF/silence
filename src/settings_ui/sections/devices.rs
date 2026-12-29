@@ -236,7 +236,9 @@ impl State {
         };
         let ids: Vec<String> = list
             .iter()
-            .filter(|d| d.state.is_active())
+            .filter(|d| {
+                d.state.is_active() && (d.input || snapshot.show_output(&d.name, &d.system_name))
+            })
             .map(|d| d.id.clone())
             .collect();
         let inputs = if self.active_tab == DeviceFlowTab::Input {
@@ -327,7 +329,7 @@ pub(crate) fn render(
                 app.snapshot
                     .all_output_devices
                     .iter()
-                    .find(|d| d.id == open_id)
+                    .find(|d| d.id == open_id && app.snapshot.show_output(&d.name, &d.system_name))
                     .cloned()
             };
             if let Some(entry) = entry {
@@ -493,7 +495,14 @@ fn render_list_view(
     .mb(px(14.));
 
     let devices_for = |tab: DeviceFlowTab, snap: &SettingsSnapshot| match tab {
-        DeviceFlowTab::Output => (snap.all_output_devices.clone(), "No output devices found"),
+        DeviceFlowTab::Output => (
+            snap.all_output_devices
+                .iter()
+                .filter(|d| snap.show_output(&d.name, &d.system_name))
+                .cloned()
+                .collect(),
+            "No output devices found",
+        ),
         DeviceFlowTab::Input => (snap.all_input_devices.clone(), "No input devices found"),
     };
 
@@ -1502,7 +1511,7 @@ fn render_context_menu(
         app.snapshot
             .all_output_devices
             .iter()
-            .find(|d| d.id == device_id)
+            .find(|d| d.id == device_id && app.snapshot.show_output(&d.name, &d.system_name))
             .cloned()
     }?;
 

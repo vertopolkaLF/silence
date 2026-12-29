@@ -94,7 +94,7 @@ fn open(
             let target = default_target_for_action(
                 action,
                 &app.snapshot.devices,
-                &app.snapshot.output_devices,
+                &app.snapshot.output_choices(),
                 &app.snapshot.config.hotkeys,
             );
             (
@@ -428,6 +428,7 @@ fn change_action(
         return;
     };
     let old = d.action;
+    let outputs = app.snapshot.output_choices();
     d.action = action;
     let target = d.target.clone().unwrap_or_default();
     let target_kind_changed = old.uses_app_target() != action.uses_app_target()
@@ -440,7 +441,7 @@ fn change_action(
             action,
             &target,
             &app.snapshot.devices,
-            &app.snapshot.output_devices,
+            &outputs,
         )
     {
         d.target = draft_target_for(
@@ -448,7 +449,7 @@ fn change_action(
             default_target_for_action(
                 action,
                 &app.snapshot.devices,
-                &app.snapshot.output_devices,
+                &outputs,
                 &app.snapshot.config.hotkeys,
             ),
         );
@@ -463,7 +464,7 @@ fn change_action(
             action,
             d.target_2.as_deref().unwrap_or_default(),
             &app.snapshot.devices,
-            &app.snapshot.output_devices,
+            &outputs,
         )
     {
         d.target_2 = draft_second_target_for(
@@ -472,7 +473,7 @@ fn change_action(
                 action,
                 d.target.as_deref().unwrap_or_default(),
                 &app.snapshot.devices,
-                &app.snapshot.output_devices,
+                &outputs,
             ),
         );
         d.target_2_name = None;
@@ -2503,7 +2504,7 @@ pub(crate) fn modal_host(
                 let mut options = SelectOptions::new(target_options(
                     draft.action,
                     app.snapshot.devices.clone(),
-                    app.snapshot.output_devices.clone(),
+                    app.snapshot.output_choices(),
                     &app.snapshot.audio_apps,
                     target.as_deref(),
                     if second {

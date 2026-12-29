@@ -1835,7 +1835,7 @@ fn editor(
                 let opts = target_options(
                     action,
                     app.snapshot.devices.clone(),
-                    app.snapshot.output_devices.clone(),
+                    app.snapshot.output_choices(),
                     &app.snapshot.audio_apps,
                     Some(&value),
                     &app.snapshot.config.advanced.audio_device_name_display,
@@ -1861,7 +1861,7 @@ fn editor(
                         cx,
                         move |app, v, _, cx| {
                             let devices = app.snapshot.devices.clone();
-                            let outputs = app.snapshot.output_devices.clone();
+                            let outputs = app.snapshot.output_choices();
                             app.update_config(cx, |c| {
                                 let mut b = overlay_slot_binding(&c.overlay, slot);
                                 if second {
@@ -2126,7 +2126,7 @@ fn picker(
                             overlay_slot_binding(&app.snapshot.config.overlay, slot),
                             action,
                             &app.snapshot.devices,
-                            &app.snapshot.output_devices,
+                            &app.snapshot.output_choices(),
                             &app.snapshot.config.hotkeys,
                         );
                         app.update_config(cx, |c| {

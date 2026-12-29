@@ -9,7 +9,7 @@ pub(super) const OUTPUT_LATENCY: usize = 65 * MS;
 // the padding-only fallback cannot see.
 const PRESENTATION_DELAY: f64 = (90 * MS) as f64;
 
-pub(super) fn read_target(end: usize, pending: usize, presentation_lead: Option<f64>) -> f64 {
+fn read_target(end: usize, pending: usize, presentation_lead: Option<f64>) -> f64 {
     let fallback = (end + pending - OUTPUT_LATENCY) as f64;
     // The presentation time already includes pending audio. A full queue
     // only needs a small refill. Counting the queue twice rejected valid
@@ -68,10 +68,36 @@ pub(super) struct Clock {
     pub position: f64,
     error: f64,
     step: f64,
+    buffered: bool,
+    settling: usize,
 }
 
 impl Clock {
-    pub fn align(&mut self, end: usize, frames: usize, target: f64) {
+    /// A drained renderer can lose whole packets independently of its peer.
+    /// Its first timestamps still describe playback before the underrun.
+    /// Send silence for the refill and one more queue, then acquire the
+    /// new presentation time instead of spending seconds slewing to it.
+    pub fn prepare(
+        &mut self,
+        end: usize,
+        frames: usize,
+        pending: usize,
+        lead: Option<f64>,
+    ) -> bool {
+        if pending == 0 && self.buffered {
+            self.settling = frames * 2;
+        }
+        self.buffered = pending != 0;
+        if self.settling > 0 {
+            self.settling = self.settling.saturating_sub(frames);
+            self.step = 0.;
+            return false;
+        }
+        self.align(end, frames, read_target(end, pending, lead));
+        true
+    }
+
+    fn align(&mut self, end: usize, frames: usize, target: f64) {
         let delta = target - self.position;
         // VAIO can deliver 20 ms bursts while USB consumes 10 ms packets.
         // A change in observed queue depth is not a seek. Only re-prime
@@ -466,6 +492,42 @@ mod tests {
             if hz > 120. {
                 assert!(bass < 0.01);
             }
+        }
+    }
+
+    #[test]
+    fn drained_output_waits_for_fresh_timestamps_then_relocks_without_slewing() {
+        let mut clock = Clock::default();
+        let packet = 10 * MS;
+        let queue = 3 * packet;
+        let mut end = SIZE;
+        let lead = Some((40 * MS) as f64);
+        assert!(clock.prepare(end, packet, 2 * packet, lead));
+        clock.skip(packet as u32);
+
+        // One missed callback beyond the queued audio. The first render
+        // timestamps lag the actual presentation time by a whole packet.
+        end += 4 * packet;
+        assert!(!clock.prepare(end, queue, 0, None));
+        clock.skip(queue as u32);
+        for _ in 0..3 {
+            end += packet;
+            assert!(!clock.prepare(end, packet, 2 * packet, Some((30 * MS) as f64)));
+            clock.skip(packet as u32);
+        }
+        end += packet;
+        assert!(clock.prepare(end, packet, 2 * packet, lead));
+        assert_eq!(clock.position, read_target(end, 2 * packet, lead));
+        assert_eq!(clock.step, 1.);
+    }
+
+    #[test]
+    fn whole_buffer_callbacks_do_not_permanently_mute_an_output() {
+        let mut clock = Clock::default();
+        let queue = 30 * MS;
+        for i in 0..8 {
+            assert!(clock.prepare(SIZE + queue * i, queue, 0, None));
+            clock.skip(queue as u32);
         }
     }
 

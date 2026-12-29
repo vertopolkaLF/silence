@@ -679,7 +679,7 @@ pub(crate) fn render(
         let mut target_options = vec![
             SelectOption::new("", "Default playback device").icon("volume-loud-linear"),
         ];
-        for out in &app.snapshot.output_devices {
+        for out in app.snapshot.output_choices() {
             target_options.push(
                 SelectOption::new(out.id.clone(), out.display_name(&mode))
                     .icon("volume-loud-linear"),
