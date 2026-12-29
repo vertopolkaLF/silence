@@ -133,9 +133,17 @@ pub(crate) fn render(
             app.update_config(cx, |config| config.volume.wheel.app_buttons = checked);
         },
     );
-    let left = click_select("volume-click-left", "Left click", clicks.left, app, window, cx, |clicks, action| {
-        clicks.left = action;
-    });
+    let left = click_select(
+        "volume-click-left",
+        "Left click",
+        clicks.left,
+        app,
+        window,
+        cx,
+        |clicks, action| {
+            clicks.left = action;
+        },
+    );
     let double = click_select(
         "volume-click-double",
         "Double click",
@@ -159,18 +167,13 @@ pub(crate) fn render(
         .child(
             form::block()
                 .child(form::section_heading("Scroll wheel", cx))
-                .child(
-                    form::card(cx)
-                        .row(zone)
-                        .row(step)
-                        .row(form::setting_row(
-                            "Per-app volume on the taskbar",
-                            Some("Scroll over an app's taskbar button to change only that app's volume."),
-                            app_buttons,
-                            window,
-                            cx,
-                        )),
-                ),
+                .child(form::card(cx).row(zone).row(step).row(form::setting_row(
+                    "Per-app volume on the taskbar",
+                    Some("Scroll over an app's taskbar button to change only that app's volume."),
+                    app_buttons,
+                    window,
+                    cx,
+                ))),
         )
         .into_any_element();
     let clicks_block = column()
@@ -208,29 +211,48 @@ fn slider_popup_block(
     cx: &mut Context<SettingsApp>,
 ) -> Div {
     let popup = app.snapshot.config.volume.popup.clone();
+    let appearance = controls::select(
+        "volume-popup-style",
+        match popup.style {
+            crate::VolumePopupStyle::Fluent => "Fluent",
+            crate::VolumePopupStyle::Mini => "Mini",
+        },
+        SelectOptions::new(vec![
+            SelectOption::new("Fluent", "Fluent").detail("App names and round handles"),
+            SelectOption::new("Mini", "Mini").detail("Compact sliders with names on hover"),
+        ])
+        .row("Style"),
+        app,
+        window,
+        cx,
+        |app, value, _, cx| {
+            let style = if value.as_ref() == "Mini" {
+                crate::VolumePopupStyle::Mini
+            } else {
+                crate::VolumePopupStyle::Fluent
+            };
+            app.update_config(cx, |config| config.volume.popup.style = style);
+        },
+    );
     let layout = controls::select(
         "volume-popup-layout",
         match popup.layout {
-            crate::VolumePopupLayout::Compact => "Compact",
-            crate::VolumePopupLayout::Labeled => "Labeled",
+            crate::VolumePopupLayout::Horizontal => "Horizontal",
             crate::VolumePopupLayout::Vertical => "Vertical",
         },
         SelectOptions::new(vec![
-            SelectOption::new("Compact", "Compact: names on hover"),
-            SelectOption::new("Labeled", "App names above sliders"),
-            SelectOption::new("Vertical", "Vertical channels"),
+            SelectOption::new("Horizontal", "Horizontal"),
+            SelectOption::new("Vertical", "Vertical"),
         ])
-        .row("Layout"),
+        .row("Orientation"),
         app,
         window,
         cx,
         |app, value, _, cx| {
             let layout = if value.as_ref() == "Vertical" {
                 crate::VolumePopupLayout::Vertical
-            } else if value.as_ref() == "Labeled" {
-                crate::VolumePopupLayout::Labeled
             } else {
-                crate::VolumePopupLayout::Compact
+                crate::VolumePopupLayout::Horizontal
             };
             app.update_config(cx, |config| config.volume.popup.layout = layout);
         },
@@ -253,34 +275,33 @@ fn slider_popup_block(
             app.update_config(cx, |config| config.volume.popup.device_at_bottom = checked);
         },
     );
-    column()
-        .pt(px(SECTION_GAP))
-        .child(
-            form::block()
-                .child(form::section_heading("Tray mixer", cx))
-                .child(
-                    form::card(cx)
-                        .row(layout)
-                        .row(form::setting_row(
-                            "Device name header",
-                            Some("Shows the output device's name above its slider."),
-                            header,
-                            window,
-                            cx,
-                        ))
-                        .row(form::setting_row(
-                            if popup.layout == crate::VolumePopupLayout::Vertical {
-                                "Output on the right"
-                            } else {
-                                "Output at the bottom"
-                            },
-                            None,
-                            device_at_bottom,
-                            window,
-                            cx,
-                        )),
-                ),
-        )
+    column().pt(px(SECTION_GAP)).child(
+        form::block()
+            .child(form::section_heading("Tray mixer", cx))
+            .child(
+                form::card(cx)
+                    .row(appearance)
+                    .row(layout)
+                    .row(form::setting_row(
+                        "Output selector",
+                        Some("Show the device name and switch outputs."),
+                        header,
+                        window,
+                        cx,
+                    ))
+                    .row(form::setting_row(
+                        if popup.layout == crate::VolumePopupLayout::Vertical {
+                            "Output on the right"
+                        } else {
+                            "Output at the bottom"
+                        },
+                        None,
+                        device_at_bottom,
+                        window,
+                        cx,
+                    )),
+            ),
+    )
 }
 
 fn click_select(

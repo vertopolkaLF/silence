@@ -1,5 +1,6 @@
-//! Volume popup above the tray icon: the device slider plus one slider per
-//! app, like EarTrumpet, drawn as a Windows 11 flyout on fake Mica.
+//! Fluent and Mini tray mixers. Both orientations use the same session
+//! controls and live, in-track peak meters. The output stays outside the
+//! scrolling region so it is always reachable.
 //!
 //! Runs on the volume OSD's GPUI thread as a second, focusable window. Device
 //! volume writes go back to the tray thread as window messages; the tray then
@@ -33,30 +34,20 @@ use windows::Win32::{
     },
 };
 
-// Row geometry (logical pixels). Every row shares the same columns so the
-// sliders line up: [pad][button][gap][slider][gap][number][pad].
-const PAD_X: f32 = 12.0;
-const BUTTON: f32 = 36.0;
-const GAP: f32 = 10.0;
-const NUMBER_W: f32 = 28.0;
-const TRACK_W: f32 = CARD_W - 2. * (PAD_X + GAP) - BUTTON - NUMBER_W;
-const SLIDER_H: f32 = 24.0;
+// Logical pixels. The two orientations share a fixed-width tray window.
+const PAD_X: f32 = 12.;
+const BUTTON: f32 = 36.;
+const GAP: f32 = 10.;
+const NUMBER_W: f32 = 28.;
+const SLIDER_H: f32 = 26.;
 const INSET: f32 = 7.;
-const FADER_H: f32 = 144.;
-const CHANNEL_H: f32 = 236.;
-const CHANNEL_W: f32 = (CARD_W - 2. * PAD_Y) / (PAGE_SIZE + 1) as f32;
-const PAGE_SIZE: usize = 4;
-const PAGER_H: f32 = 32.;
-const COMPACT_ROW_H: f32 = 46.0;
-/// Name-and-number line of a labeled row.
-const LABEL_H: f32 = 18.0;
-const LABELED_ROW_H: f32 = 4.0 + LABEL_H + SLIDER_H + 4.0;
-const HEADER_H: f32 = 36.0;
-const DIVIDER_H: f32 = 13.0;
-const PAD_Y: f32 = 10.0;
-const APP_ICON: f32 = 22.0;
-const DEVICE_GLYPH: f32 = 20.0;
-const RADIUS: f32 = 18.0;
+const LABEL_H: f32 = 18.;
+const LIST_PAD: f32 = 6.;
+const STRIP_PAD: f32 = 12.;
+const APP_ICON: f32 = 22.;
+const DEVICE_GLYPH: f32 = 20.;
+const RADIUS: f32 = 10.;
+const SCROLL_MS: u64 = 145;
 const APP_STEP: i32 = 2;
 /// One output in the header's device switcher.
 const OUTPUT_ROW_H: f32 = 36.0;
@@ -80,11 +71,8 @@ const UNFOCUSED_TIMEOUT: Duration = Duration::from_secs(6);
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     vertical: bool,
-    /// App names above the sliders.
-    labeled: bool,
-    /// Device name as a header above the device row.
+    mini: bool,
     header: bool,
-    /// Device row under the app list instead of above it.
     device_at_bottom: bool,
 }
 
@@ -93,87 +81,88 @@ impl Layout {
         let config = crate::STATE.lock().unwrap().volume.popup.clone();
         Self {
             vertical: config.layout == crate::VolumePopupLayout::Vertical,
-            labeled: config.layout == crate::VolumePopupLayout::Labeled,
+            mini: config.style == crate::VolumePopupStyle::Mini,
             header: config.device_header,
             device_at_bottom: config.device_at_bottom,
         }
     }
 
-    /// With a header the device row needs no name of its own.
-    fn device_labeled(self) -> bool {
-        self.labeled && !self.header
+    fn title_h(self) -> f32 {
+        if self.mini { 0. } else { 52. }
     }
 
-    fn device_row_h(self) -> f32 {
-        if self.device_labeled() {
-            LABELED_ROW_H
-        } else {
-            COMPACT_ROW_H
-        }
+    fn button(self) -> f32 {
+        if self.mini { 28. } else { BUTTON }
+    }
+
+    fn icon(self) -> f32 {
+        if self.mini { 18. } else { APP_ICON }
     }
 
     fn app_row_h(self) -> f32 {
-        if self.labeled {
-            LABELED_ROW_H
-        } else {
-            COMPACT_ROW_H
-        }
+        if self.mini { 28. } else { 56. }
+    }
+
+    fn device_row_h(self) -> f32 {
+        if self.mini { 38. } else { 50. }
     }
 
     fn header_h(self) -> f32 {
-        if self.header { HEADER_H } else { 0.0 }
-    }
-
-    /// Space under the last row: its button sits as far from the card's
-    /// bottom edge as every button does from the left edge.
-    fn pad_bottom(self, last_row_h: f32) -> f32 {
-        (PAD_X - (last_row_h - BUTTON) / 2.0).max(0.0)
-    }
-
-    /// Last row on the card: the device, or the last app when the device is on top.
-    fn last_row_h(self, apps: usize) -> f32 {
-        if apps == 0 || self.device_at_bottom {
-            self.device_row_h()
-        } else {
-            self.app_row_h()
+        match (self.header, self.vertical, self.mini) {
+            (false, _, _) => 0.,
+            (true, true, true) => 44.,
+            (true, true, false) => 54.,
+            (true, false, true) => 32.,
+            (true, false, false) => 36.,
         }
     }
 
-    /// Everything but the app rows, divider included.
-    fn fixed_h(self) -> f32 {
-        PAD_Y
-            + self.pad_bottom(self.last_row_h(1))
-            + self.header_h()
-            + self.device_row_h()
-            + DIVIDER_H
-    }
-
-    /// `extra`: the open output switcher, which takes room from the apps.
-    fn card_height(self, apps: usize, extra: f32) -> f32 {
+    /// The hit area includes room at both ends for the handle.
+    fn slider_len(self) -> f32 {
         if self.vertical {
-            return PAD_Y * 2.
-                + self.header_h()
-                + extra
-                + CHANNEL_H
-                + if apps > PAGE_SIZE { PAGER_H } else { 0. };
+            return if self.mini { 186. } else { 158. };
         }
-        let apps = apps.min(self.max_visible_apps(extra));
-        let list = if apps == 0 {
-            0.0
-        } else {
-            DIVIDER_H + apps as f32 * self.app_row_h()
-        };
-        PAD_Y
-            + self.pad_bottom(self.last_row_h(apps))
-            + self.header_h()
-            + extra
-            + self.device_row_h()
-            + list
+        CARD_W - 2. * (PAD_X + GAP) - self.button() - NUMBER_W
     }
 
-    /// As many app rows as fit the screen; more only scroll.
-    fn max_visible_apps(self, extra: f32) -> usize {
-        ((max_card_height() - self.fixed_h() - extra) / self.app_row_h()).floor() as usize
+    fn channel_h(self) -> f32 {
+        // Number, fader, icon and (Fluent only) label, separated by 4 px.
+        16. + 20. + self.slider_len() + self.button() + 8. + if self.mini { 0. } else { 20. }
+    }
+
+    fn strip_w(self) -> f32 {
+        CARD_W - if self.mini { 12. } else { 20. }
+    }
+
+    /// Mini fits eleven sessions and the output before it needs to scroll.
+    /// Use the animated count so existing faders move with an arriving app.
+    fn channel_w(self, apps: f32) -> f32 {
+        if self.mini {
+            (self.strip_w() / (apps + 1.)).clamp(29., 68.)
+        } else {
+            68.
+        }
+    }
+
+    /// Everything except the output switcher and the horizontal app list.
+    fn fixed_h(self) -> f32 {
+        self.title_h()
+            + self.header_h()
+            + if self.vertical {
+                self.channel_h() + 2. * STRIP_PAD
+            } else {
+                self.device_row_h()
+            }
+    }
+
+    fn card_height(self, apps: usize, extra: f32, available: f32) -> f32 {
+        let fixed = self.fixed_h() + extra;
+        if self.vertical || apps == 0 {
+            return fixed.min(available);
+        }
+        let space = (available - fixed - 2. * LIST_PAD).max(0.);
+        let rows = apps.min((space / self.app_row_h()).floor() as usize);
+        (fixed + 2. * LIST_PAD + rows as f32 * self.app_row_h()).min(available)
     }
 }
 
@@ -396,9 +385,10 @@ struct Colors {
     surface: Rgba,
     /// Over the fake (wallpaper-crop) Mica.
     mica_tint: Rgba,
-    /// Over the real Mica backdrop: WinUI's tint at half opacity.
+    /// Keep strongly colored wallpapers from tinting the controls.
     glass_tint: Rgba,
     border: Rgba,
+    band: Rgba,
     divider: Rgba,
     text: Rgba,
     secondary: Rgba,
@@ -422,8 +412,9 @@ impl Colors {
         if system.light {
             Self {
                 surface: rgb(0xF3F3F3),
-                mica_tint: rgba(0xF3F3_F3A6),
-                glass_tint: rgba(0xF3F3_F380),
+                mica_tint: rgba(0xF5F6_F9DA),
+                glass_tint: rgba(0xF5F6_F9C0),
+                band: rgba(0xD6DB_E558),
                 border: rgba(0x0000_0018),
                 divider: rgba(0x0000_0014),
                 text: rgb(0x1B1B1B),
@@ -438,8 +429,9 @@ impl Colors {
         } else {
             Self {
                 surface: rgb(0x2C2C2C),
-                mica_tint: rgba(0x2020_20BA),
-                glass_tint: rgba(0x2020_2080),
+                mica_tint: rgba(0x2627_2BE0),
+                glass_tint: rgba(0x2627_2BC9),
+                band: rgba(0x0B0C_1038),
                 border: rgba(0xFFFF_FF1A),
                 divider: rgba(0xFFFF_FF14),
                 text: rgb(0xFFFFFF),
@@ -490,6 +482,21 @@ struct AppRow {
     leaving: bool,
 }
 
+/// A drag starts on the scrollbar thumb. Keep its scale fixed until release.
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    start: f32,
+    offset: f32,
+    max: f32,
+    travel: f32,
+}
+
+impl ScrollDrag {
+    fn position(self, pointer: f32) -> f32 {
+        (self.offset + (pointer - self.start) * self.max / self.travel).clamp(0., self.max)
+    }
+}
+
 struct PopupView {
     images: Images,
     state: VolumePopupState,
@@ -507,7 +514,9 @@ struct PopupView {
     icons: HashMap<std::path::PathBuf, Option<Arc<Image>>>,
     dragging: Option<Target>,
     drag_origin: f32,
-    page: usize,
+    /// Scroll along the row of vertical faders, or down the horizontal list.
+    scroll: Motion,
+    scroll_drag: Option<ScrollDrag>,
     hovered_slider: Option<Target>,
     hovered_button: Option<Target>,
     layout: Layout,
@@ -557,7 +566,7 @@ impl PopupView {
             }
         });
         let layout = Layout::load();
-        let height = layout.card_height(0, 0.0);
+        let height = layout.card_height(0, 0.0, max_card_height());
         Self {
             images: Images::default(),
             state,
@@ -574,7 +583,8 @@ impl PopupView {
             icons: HashMap::new(),
             dragging: None,
             drag_origin: 0.,
-            page: 0,
+            scroll: Motion::new(0., SCROLL_MS),
+            scroll_drag: None,
             hovered_slider: None,
             hovered_button: None,
             layout,
@@ -614,9 +624,14 @@ impl PopupView {
         }));
     }
 
+    fn reset_scroll(&mut self) {
+        self.scroll = Motion::new(0., SCROLL_MS);
+        self.scroll_drag = None;
+    }
+
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.system = System::load();
-        self.page = 0;
+        self.reset_scroll();
         // Every open starts with the switcher folded.
         if self.switcher_open {
             self.switcher_open = false;
@@ -676,7 +691,9 @@ impl PopupView {
         if layout != self.layout {
             self.layout = layout;
             self.dragging = None;
-            self.page = 0;
+            self.reset_scroll();
+            self.hovered_button = None;
+            self.hovered_slider = None;
             self.list_fade = Motion::new(0., SWAP_FADE_MS);
             self.list_fade.retarget(1., Instant::now());
             // The switcher lives in the header.
@@ -842,9 +859,6 @@ impl PopupView {
                     || a.leaving != b.leaving
             });
         self.apps = rows;
-        self.page = self
-            .page
-            .min(self.live_apps().saturating_sub(1) / PAGE_SIZE);
         if self.live_apps() != live_before {
             self.resize(cx);
         }
@@ -868,7 +882,8 @@ impl PopupView {
     /// Full height of the open switcher list.
     fn switcher_full_h(&self) -> f32 {
         if self.layout.header && !self.outputs.is_empty() {
-            self.outputs.len() as f32 * OUTPUT_ROW_H + OUTPUT_PAD
+            let space = (self.window_card_h - self.layout.fixed_h()).max(0.);
+            (self.outputs.len() as f32 * OUTPUT_ROW_H + OUTPUT_PAD).min(space)
         } else {
             0.0
         }
@@ -913,8 +928,7 @@ impl PopupView {
         };
         let target = self
             .layout
-            .card_height(self.live_apps(), extra)
-            .min(max_card_height());
+            .card_height(self.live_apps(), extra, self.window_card_h);
         let now = Instant::now();
         if self.closing {
             self.card_h = Motion::new(target, RESIZE_MS);
@@ -956,7 +970,7 @@ impl PopupView {
         }
         let switched = state.device_id != self.state.device_id;
         if switched {
-            self.page = 0;
+            self.reset_scroll();
             self.output_epoch += 1;
             self.dragging = None;
             self.local_percent = None;
@@ -1028,7 +1042,7 @@ impl PopupView {
     ) {
         let vertical = self.layout.vertical;
         let at = if vertical { point.y } else { point.x }.as_f32() - self.drag_origin;
-        let span = if vertical { FADER_H } else { TRACK_W };
+        let span = self.layout.slider_len();
         let percent = slider_percent(at, span, vertical);
         match target {
             Target::Device => {
@@ -1051,6 +1065,30 @@ impl PopupView {
             }
             Target::Header | Target::Output(_) => {}
         }
+    }
+
+    fn scroll_pointer(&self, point: gpui::Point<gpui::Pixels>) -> f32 {
+        if self.layout.vertical {
+            point.x
+        } else {
+            point.y
+        }
+        .as_f32()
+    }
+
+    /// Scroll across vertical faders or down horizontal rows. Keep wheel
+    /// adjustment on the slider itself, except for Shift or sideways input.
+    fn scroll_apps(
+        &mut self,
+        event: &ScrollWheelEvent,
+        stride: f32,
+        max: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = (self.scroll.to - list_delta(event.delta, stride)).clamp(0., max);
+        self.scroll.retarget(next, Instant::now());
+        cx.notify();
+        cx.stop_propagation();
     }
 
     fn wheel_steps(&mut self, event: &ScrollWheelEvent) -> i32 {
@@ -1136,29 +1174,31 @@ impl PopupView {
             (hover || dragging) as u8 as f32,
             if dragging { PRESS } else { HOVER },
         );
-        let length = if vertical { FADER_H } else { TRACK_W };
-        let pos = INSET + level * (length - 2. * INSET);
+        let mini = self.layout.mini;
+        let span = self.layout.slider_len();
+        let length = span - 2. * INSET;
+        let pos = INSET + level * length;
         let fill = if muted { colors.secondary } else { colors.fill };
         let gain = match (&self.ducking, &target) {
             (Some(duck), Target::App(key)) => duck.gain_for(key, &self.state.device_id),
             _ => 1.,
         };
         let gain = anim::tween(window, cx, target.key("gain"), gain, LEVEL);
-        // Reach both ends of the rail. Only the handle needs an inset.
+        // Ducking shortens the audible fill without moving the handle.
         let filled = length * level;
         let effective = filled * gain;
         let origin = std::rc::Rc::new(std::cell::Cell::new(0.0));
         let measured = origin.clone();
         let hover_target = target.clone();
-        let thickness = if vertical {
-            32. + 4. * emphasis
-        } else if strong {
-            14. + 2. * emphasis
+        let thickness = if mini { 7. + emphasis } else { 5. };
+        let radius = thickness / 2.;
+        let extent = if !vertical {
+            SLIDER_H
+        } else if mini {
+            28.
         } else {
-            10. + 3. * emphasis
+            44.
         };
-        let radius = if vertical { 12. } else { thickness / 2. };
-        let extent = if vertical { 44. } else { SLIDER_H };
         let peaks = match &target {
             Target::Device => self.peaks.output,
             Target::App(key) => self
@@ -1198,11 +1238,13 @@ impl PopupView {
                     .rounded(px(radius))
                     .bg(Rgba {
                         a: if muted {
-                            0.42
+                            0.4
+                        } else if mini {
+                            0.43 + 0.08 * emphasis
                         } else if strong {
-                            0.48 + 0.1 * emphasis
+                            0.66 + 0.08 * emphasis
                         } else {
-                            0.36 + 0.1 * emphasis
+                            0.55 + 0.08 * emphasis
                         },
                         ..fill
                     }),
@@ -1233,34 +1275,50 @@ impl PopupView {
             } else {
                 rail
             };
-        let grip = if vertical {
-            18. + 4. * emphasis
+        let handle = div().absolute().rounded_full().shadow(vec![BoxShadow {
+            color: colors.thumb_border.into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(3.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
+        let handle = if mini {
+            let grip = 14. + 2. * emphasis;
+            let handle = handle.bg(colors.thumb_outer);
+            if vertical {
+                handle
+                    .left(px((extent - grip) / 2.))
+                    .bottom(px(pos - 2.))
+                    .w(px(grip))
+                    .h(px(4.))
+            } else {
+                handle
+                    .left(px(pos - 2.))
+                    .top(px((extent - grip) / 2.))
+                    .w(px(4.))
+                    .h(px(grip))
+            }
         } else {
-            thickness + 6.
-        };
-        let handle = div()
-            .absolute()
-            .rounded_full()
-            .bg(colors.thumb_outer)
-            .shadow(vec![BoxShadow {
-                color: colors.thumb_border.into(),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(3.),
-                spread_radius: px(0.),
-                inset: false,
-            }]);
-        let handle = if vertical {
-            handle
-                .left(px((extent - grip) / 2.))
-                .bottom(px(pos - 1.5))
-                .w(px(grip))
-                .h(px(3.))
-        } else {
-            handle
-                .left(px(pos - 2.5))
-                .top(px((extent - grip) / 2.))
-                .w(px(5.))
-                .h(px(grip))
+            // Fluent's outer disk stays still. Only the accent dot grows on hover.
+            let dot = if dragging { 9. } else { 10. + 3. * emphasis };
+            let handle = handle
+                .size(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if self.system.light {
+                    colors.thumb_outer
+                } else {
+                    rgb(0x48484C)
+                })
+                .border_1()
+                .border_color(colors.border)
+                .child(div().size(px(dot)).rounded_full().bg(fill));
+            if vertical {
+                handle.left(px(extent / 2. - 10.)).bottom(px(pos - 10.))
+            } else {
+                handle.left(px(pos - 10.)).top(px(extent / 2. - 10.))
+            }
         };
         div()
             .id(id)
@@ -1268,8 +1326,8 @@ impl PopupView {
             .flex()
             .items_center()
             .justify_center()
-            .w(px(if vertical { extent } else { length }))
-            .h(px(if vertical { length } else { extent }))
+            .w(px(if vertical { extent } else { span }))
+            .h(px(if vertical { span } else { extent }))
             .flex_shrink_0()
             .cursor_pointer()
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
@@ -1319,7 +1377,7 @@ impl PopupView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.hoverable(id, target, colors, window, cx)
-            .size(px(BUTTON))
+            .size(px(self.layout.button()))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1346,14 +1404,8 @@ impl PopupView {
         let hover_target = target.clone();
         div()
             .id(id)
-            .rounded(px(10.))
-            .when(target == Target::Device, |b| {
-                b.bg(Rgba {
-                    a: 0.14 + 0.12 * hover,
-                    ..colors.fill
-                })
-            })
-            .when(target != Target::Device && hover > 0.0, |d| {
+            .rounded(px(5.))
+            .when(hover > 0., |d| {
                 d.bg(Rgba {
                     a: colors.hover.a * hover,
                     ..colors.hover
@@ -1369,101 +1421,107 @@ impl PopupView {
             }))
     }
 
-    fn number_text(percent: u8, muted: bool, strong: bool, colors: &Colors) -> gpui::Div {
-        div()
-            .flex_shrink_0()
-            .text_size(px(if strong { 14. } else { 12. }))
-            .font_weight(FontWeight(if strong { 700. } else { 600. }))
-            // App numbers stay quiet; only the device level is loud.
-            .text_color(if muted || !strong {
-                colors.secondary
-            } else {
-                colors.text
-            })
-            .child(percent.to_string())
-    }
-
-    /// Shared channel controls in a compact row, labeled row or vertical strip.
+    /// Shared layout for the pinned output and each session.
     #[allow(clippy::too_many_arguments)]
     fn row(
+        &self,
         id: ElementId,
-        vertical: bool,
-        labeled: bool,
         button: gpui::Stateful<gpui::Div>,
-        name: gpui::Div,
+        name: String,
         slider: gpui::Stateful<gpui::Div>,
         percent: u8,
         muted: bool,
         strong: bool,
         colors: &Colors,
     ) -> gpui::Stateful<gpui::Div> {
-        let number = Self::number_text(percent, muted, strong, colors);
-        if vertical {
-            return div()
-                .id(id)
-                .w(px(CHANNEL_W))
-                .h(px(CHANNEL_H))
-                .flex_shrink_0()
-                .flex()
+        let layout = self.layout;
+        let number = div()
+            .flex_shrink_0()
+            .text_size(px(if layout.mini {
+                12.
+            } else if strong {
+                15.
+            } else {
+                13.
+            }))
+            .font_weight(FontWeight(if strong { 600. } else { 400. }))
+            .text_color(if muted || !strong {
+                colors.secondary
+            } else if layout.vertical {
+                colors.fill
+            } else {
+                colors.text
+            })
+            .h(px(20.))
+            .line_height(px(20.))
+            .child(percent.to_string());
+        let label = div()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(if muted { colors.secondary } else { colors.text })
+            .child(name);
+        let row = div().id(id).w_full().flex_shrink_0().flex().items_center();
+        if layout.vertical {
+            return row
+                .h(px(layout.channel_h()))
                 .flex_col()
-                .items_center()
                 .justify_center()
                 .gap(px(4.))
-                .rounded(px(15.))
+                .rounded(px(7.))
                 .when(strong, |d| {
                     d.bg(Rgba {
                         a: 0.10,
                         ..colors.fill
                     })
                 })
-                .child(number.h(px(20.)).line_height(px(20.)).text_size(px(14.)))
+                .child(number)
                 .child(slider)
                 .child(button)
-                .child(
-                    name.w(px(CHANNEL_W - 6.))
-                        .text_center()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .h(px(16.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis(),
-                );
+                .when(!layout.mini, |d| {
+                    d.child(
+                        label
+                            .w(px(64.))
+                            .text_center()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .h(px(16.)),
+                    )
+                });
         }
-        let row = div()
-            .id(id)
-            .flex_shrink_0()
-            .pl(px(PAD_X))
-            .pr(px(PAD_X))
-            .flex()
-            .items_center()
-            .gap(px(GAP));
-        // All horizontal modes share the same three columns. The label
-        // belongs to the track; the level and chevron share a fixed center.
+
+        let labeled = !strong && !layout.mini;
         let controls = div()
             .flex()
             .flex_col()
-            .w(px(TRACK_W))
+            .w(px(layout.slider_len()))
             .flex_shrink_0()
             .when(labeled, |d| {
                 d.child(
-                    name.w_full()
+                    label
+                        .w_full()
+                        .pl(px(INSET))
+                        .text_size(px(13.))
                         .h(px(LABEL_H))
-                        .line_height(px(LABEL_H))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis(),
+                        .line_height(px(LABEL_H)),
                 )
             })
             .child(slider);
-        row.h(px(if labeled {
-            LABELED_ROW_H
+        row.h(px(if strong {
+            layout.device_row_h()
         } else {
-            COMPACT_ROW_H
+            layout.app_row_h()
         }))
+        .px(px(PAD_X))
+        .gap(px(GAP))
         .child(button)
         .child(controls)
-        .child(number.w(px(NUMBER_W)).text_center())
+        .child(
+            number
+                .w(px(NUMBER_W))
+                .text_center()
+                .when(labeled, |n| n.mt(px(LABEL_H))),
+        )
     }
 
     fn device_name(&self) -> String {
@@ -1481,17 +1539,30 @@ impl PopupView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let percent = self.device_percent();
-        let labeled = self.layout.device_labeled();
+        let glyph = if self.state.muted {
+            "speaker-mute"
+        } else {
+            self.outputs
+                .iter()
+                .find(|device| device.id == self.state.device_id)
+                .map(output_glyph)
+                .unwrap_or("device-speakers")
+        };
         let mut button = self
             .button("popup-mute".into(), Target::Device, colors, window, cx)
+            .cursor_pointer()
             .on_click(cx.listener(|_, _, _, _| crate::request_popup_mute()))
             .child(icon_box(
-                super::volume::speaker_icon(percent, self.state.muted),
-                DEVICE_GLYPH,
-                APP_ICON,
-                colors.text,
+                glyph,
+                self.layout.icon(),
+                self.layout.icon(),
+                if self.layout.vertical && !self.state.muted {
+                    colors.fill
+                } else {
+                    colors.text
+                },
             ));
-        if !labeled && !self.layout.header {
+        if !self.layout.header {
             button = button.tooltip(name_tooltip(self.device_name(), self.system.light));
         }
         let slider = self.slider(
@@ -1503,20 +1574,10 @@ impl PopupView {
             window,
             cx,
         );
-        Self::row(
+        self.row(
             "popup-device".into(),
-            self.layout.vertical,
-            labeled,
             button,
-            div()
-                .text_size(px(14.))
-                .font_weight(FontWeight(600.))
-                .text_color(colors.text)
-                .child(if self.layout.vertical {
-                    "Output".to_string()
-                } else {
-                    self.device_name()
-                }),
+            "Output".to_string(),
             slider,
             percent,
             self.state.muted,
@@ -1540,7 +1601,8 @@ impl PopupView {
         let button = self
             .hoverable("popup-header".into(), Target::Header, colors, window, cx)
             .w_full()
-            .h(px(HEADER_H - 2.0))
+            .h(px(self.layout.header_h() - 2.0))
+            .cursor_pointer()
             // Text starts at the icons' left edge.
             .pl(px((BUTTON - APP_ICON) / 2.0))
             .pr(px((NUMBER_W - 16.) / 2.))
@@ -1575,7 +1637,7 @@ impl PopupView {
                 ),
             );
         div()
-            .h(px(HEADER_H))
+            .h(px(self.layout.header_h()))
             .flex_shrink_0()
             .pl(px(PAD_X))
             .pr(px(PAD_X))
@@ -1592,11 +1654,12 @@ impl PopupView {
         colors: &Colors,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let mut list = div()
+            .id("mixer-outputs")
             .flex_shrink_0()
             .h(px(self.switcher_full_h() * open))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .opacity(open * open)
             .flex()
             .flex_col();
@@ -1609,12 +1672,7 @@ impl PopupView {
                 output.is_default as u8 as f32,
                 HOVER,
             );
-            let glyph = match output.kind {
-                crate::volume_osd::DeviceKind::Headphones => "device-headphones",
-                crate::volume_osd::DeviceKind::Display => "device-monitor",
-                crate::volume_osd::DeviceKind::Microphone => "device-microphone",
-                _ => "device-speakers",
-            };
+            let glyph = output_glyph(output);
             let id = output.id.clone();
             let button = self
                 .hoverable(target.key("output"), target.clone(), colors, window, cx)
@@ -1669,6 +1727,60 @@ impl PopupView {
         list
     }
 
+    fn scrollbar(
+        &self,
+        view: f32,
+        total: f32,
+        offset: f32,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let horizontal = self.layout.vertical;
+        let max = total - view;
+        let length = (view * view / total).max(24.).min(view - 1.);
+        let travel = view - length;
+        let pos = travel * offset / max;
+        let thumb = div()
+            .id("mixer-scroll-thumb")
+            .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.scroll = Motion::new(offset, SCROLL_MS);
+                    this.scroll_drag = Some(ScrollDrag {
+                        start: this.scroll_pointer(e.position),
+                        offset,
+                        max,
+                        travel,
+                    });
+                    cx.stop_propagation();
+                }),
+            );
+        let bar = div().rounded_full().bg(Rgba {
+            a: 0.58,
+            ..colors.secondary
+        });
+        if horizontal {
+            thumb
+                .bottom_0()
+                .left(px(pos))
+                .w(px(length))
+                .h(px(STRIP_PAD))
+                .child(bar.w_full().h(px(3.)))
+        } else {
+            thumb
+                .right_0()
+                .top(px(pos))
+                .w(px(10.))
+                .h(px(length))
+                .child(bar.h_full().w(px(3.)))
+        }
+    }
+
     fn app_row(
         &self,
         images: &mut Images,
@@ -1682,10 +1794,11 @@ impl PopupView {
         let percent = row.local_percent.unwrap_or(row.app.percent).min(100);
         let muted = row.app.muted;
         let mute = anim::tween(window, cx, target.key("mute"), muted as u8 as f32, HOVER);
+        let icon_size = self.layout.icon();
         let icon: gpui::AnyElement = match &row.icon {
             Some(image) => images
                 .img(image)
-                .size(px(APP_ICON))
+                .size(px(icon_size))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             None => icon_box(
@@ -1694,8 +1807,8 @@ impl PopupView {
                 } else {
                     "media-note"
                 },
-                DEVICE_GLYPH,
-                APP_ICON,
+                icon_size,
+                icon_size,
                 colors.text,
             )
             .into_any_element(),
@@ -1716,11 +1829,12 @@ impl PopupView {
                 window,
                 cx,
             )
+            .cursor_pointer()
             .on_click(cx.listener(move |view, _, _, cx| view.toggle_app_mute(&click_key, cx)))
             .child(
                 div()
                     .relative()
-                    .size(px(APP_ICON))
+                    .size(px(icon_size))
                     .child(div().size_full().opacity(1.0 - 0.6 * mute).child(icon))
                     .when(mute > 0.01, |d| {
                         d.child(
@@ -1757,24 +1871,22 @@ impl PopupView {
             // Wheel on the slider sets the app's volume; anywhere else in the
             // list it scrolls.
             .on_scroll_wheel(cx.listener(move |view, event: &ScrollWheelEvent, _, cx| {
-                view.on_app_wheel(&key, event, cx)
+                let delta = event.delta.pixel_delta(px(20.));
+                if !event.modifiers.shift && delta.y.abs() >= delta.x.abs() {
+                    view.on_app_wheel(&key, event, cx)
+                }
             }));
-        if !self.layout.labeled {
+        if self.layout.mini || self.layout.vertical {
             button = button.tooltip(name_tooltip(row.app.name.clone(), self.system.light));
         }
-        Self::row(
+        self.row(
             target.key("row"),
-            self.layout.vertical,
-            self.layout.labeled,
             button,
-            div()
-                .text_size(px(12.))
-                .text_color(if muted { colors.secondary } else { colors.text })
-                .child(if self.layout.vertical && row.app.system {
-                    "System".to_string()
-                } else {
-                    row.app.name.clone()
-                }),
+            if self.layout.vertical && row.app.system {
+                "System".to_string()
+            } else {
+                row.app.name.clone()
+            },
             slider,
             percent,
             muted,
@@ -1829,13 +1941,13 @@ impl Render for NameTooltip {
     }
 }
 
-fn popup_divider(colors: &Colors) -> gpui::Div {
-    div()
-        .h(px(DIVIDER_H))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .child(div().w_full().h(px(1.)).bg(colors.divider))
+fn output_glyph(output: &crate::PopupOutputDevice) -> &'static str {
+    match output.kind {
+        crate::volume_osd::DeviceKind::Headphones => "device-headphones",
+        crate::volume_osd::DeviceKind::Display => "device-monitor",
+        crate::volume_osd::DeviceKind::Microphone => "device-microphone",
+        _ => "device-speakers",
+    }
 }
 
 fn icon_box(icon: &'static str, glyph_size: f32, box_size: f32, color: Rgba) -> gpui::Div {
@@ -1877,6 +1989,18 @@ fn slider_percent(at: f32, length: f32, vertical: bool) -> u8 {
     (((offset - INSET) / (length - 2. * INSET)).clamp(0., 1.) * 100.).round() as u8
 }
 
+/// Windows maps Shift-wheel to X. Feed either axis into the list, with a
+/// default three-line notch moving one channel and trackpad pixels unscaled.
+fn list_delta(delta: ScrollDelta, stride: f32) -> f32 {
+    let delta = delta.pixel_delta(px(stride / 3.));
+    if delta.x.abs() > delta.y.abs() {
+        delta.x
+    } else {
+        delta.y
+    }
+    .as_f32()
+}
+
 impl Render for PopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -1900,6 +2024,7 @@ impl Render for PopupView {
             || self.card_h.active(now)
             || self.switcher.active(now)
             || self.list_fade.active(now)
+            || self.scroll.active(now)
             || rows_moving
         {
             window.request_animation_frame();
@@ -1951,51 +2076,71 @@ impl Render for PopupView {
         } else {
             0.0
         };
-        let vertical = self.layout.vertical;
-        let page = anim::tween(window, cx, "popup-channel-page", self.page as f32, LEVEL);
-        let columns: f32 = self
+        let layout = self.layout;
+        let vertical = layout.vertical;
+        let count: f32 = self
             .apps
             .iter()
             .map(|row| row.presence.value(now).clamp(0., 1.))
             .sum();
-        let list_w = CHANNEL_W * columns.min(PAGE_SIZE as f32);
-        let list_h = height - self.layout.fixed_h() - switcher_h;
+        let channel_w = layout.channel_w(count);
+        let stride = if vertical {
+            channel_w
+        } else {
+            layout.app_row_h()
+        };
+        let total = count * stride;
+        // The device is never inside the scrolling viewport. On the last
+        // screen the final session aligns exactly with the viewport edge.
+        let list_h = (height - layout.fixed_h() - switcher_h).max(0.);
+        let view = if vertical {
+            total.min(layout.strip_w() - channel_w)
+        } else {
+            (list_h - 2. * LIST_PAD).max(0.)
+        };
+        let max = (total - view).max(0.);
+        if self.scroll.to > max && !self.card_h.active(now) && !rows_moving {
+            self.scroll.retarget(max, now);
+        }
+        let scroll = self.scroll.value(now).clamp(0., max);
         let mut list = div()
             .id("popup-apps")
             .relative()
             .flex_shrink_0()
-            .opacity(self.list_fade.value(now).clamp(0.0, 1.0));
+            .overflow_hidden()
+            .on_scroll_wheel(cx.listener(move |this, e: &ScrollWheelEvent, _, cx| {
+                this.scroll_apps(e, stride, max, cx)
+            }))
+            .opacity(self.list_fade.value(now).clamp(0., 1.));
         list = if vertical {
-            list.w(px(list_w)).h(px(CHANNEL_H)).overflow_hidden()
+            list.w(px(view)).h(px(layout.channel_h() + 2. * STRIP_PAD))
         } else {
-            list.flex()
-                .flex_col()
-                .h(px(list_h.max(0.)))
-                .overflow_y_scroll()
+            list.w_full().h(px(view))
         };
-        let mut offset = 0.;
+        let mut offset = -scroll;
         for row in &self.apps {
-            let presence = row.presence.value(now).clamp(0.0, 1.0);
-            let mut slot = div()
-                .flex_shrink_0()
+            let presence = row.presence.value(now).clamp(0., 1.);
+            let pos = offset;
+            offset += stride * presence;
+            if pos >= view || offset <= 0. || presence == 0. {
+                continue;
+            }
+            let slot = div()
+                .absolute()
                 .overflow_hidden()
                 .opacity(presence * presence);
-            if vertical {
-                let x = (offset - page * PAGE_SIZE as f32) * CHANNEL_W;
-                offset += presence;
-                if x <= -CHANNEL_W || x >= list_w {
-                    continue;
-                }
-                slot = slot
-                    .absolute()
-                    .left(px(x))
-                    .top_0()
-                    .w(px(CHANNEL_W))
-                    .h(px(CHANNEL_H));
+            let slot = if vertical {
+                slot.left(px(pos))
+                    .top(px(STRIP_PAD))
+                    .w(px(channel_w * presence))
+                    .h(px(layout.channel_h()))
             } else {
-                slot = slot.h(px(self.layout.app_row_h() * presence));
-            }
+                slot.left_0().top(px(pos)).w_full().h(px(stride * presence))
+            };
             list = list.child(slot.child(self.app_row(&mut images, row, &colors, window, cx)));
+        }
+        if max > 0.5 && view > 24. {
+            list = list.child(self.scrollbar(view, total, scroll, &colors, cx));
         }
 
         let mut card = div()
@@ -2039,90 +2184,92 @@ impl Render for PopupView {
             None if glass => card.bg(colors.glass_tint),
             None => card.bg(colors.surface),
         };
-        let device_row = self.device_row(&colors, window, cx);
-        let mut list = (!self.apps.is_empty()).then_some(list);
         let mut content = div()
             .relative()
             .size_full()
             .overflow_hidden()
-            .pt(px(PAD_Y))
-            .pb(px(if vertical {
-                PAD_Y
-            } else {
-                self.layout
-                    .pad_bottom(self.layout.last_row_h(self.apps.len()))
-            }))
             .flex()
             .flex_col();
-        if !vertical && self.layout.device_at_bottom {
-            if let Some(list) = list.take() {
-                content = content.child(list).child(popup_divider(&colors));
+        if !layout.mini {
+            content = content.child(
+                div()
+                    .w_full()
+                    .h(px(layout.title_h()))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .pl(px(20.))
+                    .bg(colors.band)
+                    .rounded_t(px(RADIUS))
+                    .border_b_1()
+                    .border_color(colors.divider)
+                    .text_size(px(16.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(colors.text)
+                    .child("Volume mixer"),
+            );
+        }
+
+        let device = self.device_row(&colors, window, cx);
+        let bottom = vertical || layout.device_at_bottom;
+        let mut output = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .flex_shrink_0()
+            .bg(colors.band)
+            .when(bottom, |d| d.rounded_b(px(RADIUS)))
+            .when(!bottom && layout.mini, |d| d.rounded_t(px(RADIUS)));
+        if layout.header {
+            output = output.child(self.header(switcher_open, &colors, window, cx));
+            if switcher_open > 0. {
+                output = output.child(self.switcher(switcher_open, &colors, window, cx));
             }
         }
-        if self.layout.header {
-            content = content.child(self.header(switcher_open, &colors, window, cx));
-            if switcher_open > 0.0 {
-                content = content.child(self.switcher(switcher_open, &colors, window, cx));
-            }
-        }
-        if vertical {
-            let mut strip = div()
+
+        let apps = if vertical {
+            let pinned = div().w(px(channel_w)).flex_shrink_0().child(device);
+            let strip = div()
+                .w_full()
+                .h(px(layout.channel_h() + 2. * STRIP_PAD))
                 .flex()
                 .flex_shrink_0()
-                .h(px(CHANNEL_H))
+                .items_center()
                 .justify_center();
-            if self.layout.device_at_bottom {
-                strip = strip.children(list.take());
-            }
-            strip = strip.child(device_row).children(list);
-            content = content.child(strip);
-            let pages = self.live_apps().div_ceil(PAGE_SIZE);
-            if pages > 1 {
-                let nav = |next: bool, enabled: bool| {
-                    let icon = if next { "mixer-next" } else { "mixer-prev" };
-                    div()
-                        .id(icon)
-                        .size(px(28.))
-                        .rounded(px(8.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(if enabled { 1. } else { 0.3 })
-                        .when(enabled, |b| {
-                            b.cursor_pointer()
-                                .hover(|b| b.bg(colors.hover))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.page = if next {
-                                        (view.page + 1).min(pages - 1)
-                                    } else {
-                                        view.page.saturating_sub(1)
-                                    };
-                                    cx.notify();
-                                }))
-                        })
-                        .child(icon_box(icon, 16., 18., colors.text))
-                };
-                content = content.child(
-                    div()
-                        .h(px(PAGER_H))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .gap(px(10.))
-                        .text_size(px(12.))
-                        .text_color(colors.secondary)
-                        .child(nav(false, self.page > 0))
-                        .child(format!("{} / {}", self.page + 1, pages))
-                        .child(nav(true, self.page + 1 < pages)),
-                );
+            if layout.device_at_bottom {
+                strip.child(list).child(pinned)
+            } else {
+                strip.child(pinned).child(list)
             }
         } else {
-            content = content.child(device_row);
-            if let Some(list) = list {
-                content = content.child(popup_divider(&colors)).child(list);
-            }
+            output = output.child(device);
+            div()
+                .w_full()
+                .h(px(list_h))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(list)
+        };
+
+        if !vertical || layout.header {
+            output = output.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(colors.divider)
+                    .when(bottom, |d| d.top_0())
+                    .when(!bottom, |d| d.bottom_0()),
+            );
         }
+        content = if bottom {
+            content.child(apps).child(output)
+        } else {
+            content.child(output).child(apps)
+        };
         // Hairline drawn over the background, not around it: a real border
         // would leave the wallpaper inset by a pixel with seams at the corners.
         let card = card.child(content).child(
@@ -2143,7 +2290,15 @@ impl Render for PopupView {
             .size_full()
             .relative()
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                if let Some(target) = view.dragging.clone() {
+                if let Some(drag) = view.scroll_drag {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        let next = drag.position(view.scroll_pointer(event.position));
+                        view.scroll = Motion::new(next, SCROLL_MS);
+                        cx.notify();
+                    } else {
+                        view.scroll_drag = None;
+                    }
+                } else if let Some(target) = view.dragging.clone() {
                     if event.pressed_button == Some(MouseButton::Left) {
                         view.set_from_pointer(&target, event.position, cx);
                     } else {
@@ -2156,6 +2311,7 @@ impl Render for PopupView {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     view.dragging = None;
+                    view.scroll_drag = None;
                     cx.notify();
                 }),
             )
@@ -2182,10 +2338,20 @@ impl Render for PopupView {
 #[cfg(test)]
 mod mixer_tests {
     use super::*;
+    fn layout(mini: bool, vertical: bool) -> Layout {
+        Layout {
+            mini,
+            vertical,
+            header: true,
+            device_at_bottom: true,
+        }
+    }
+
     #[test]
     fn meter_is_one_fill_on_both_axes() {
         let accent = rgb(0xff953d);
-        for (length, vertical) in [(TRACK_W, false), (FADER_H, true)] {
+        for vertical in [false, true] {
+            let length = layout(false, vertical).slider_len() - 2. * INSET;
             let fill = |peaks, muted| meter_fill(accent, peaks, length, vertical, muted);
             assert!(fill([0.; 2], false).is_none());
             assert!(fill([1.; 2], true).is_none());
@@ -2208,7 +2374,14 @@ mod mixer_tests {
 
     #[test]
     fn both_axes_clamp_and_round_trip() {
-        for (span, vertical) in [(TRACK_W, false), (FADER_H, true)] {
+        for layout in [
+            layout(false, false),
+            layout(true, false),
+            layout(false, true),
+            layout(true, true),
+        ] {
+            let span = layout.slider_len();
+            let vertical = layout.vertical;
             for pct in 0..=100 {
                 let at = INSET + (span - 2. * INSET) * f32::from(pct) / 100.;
                 assert_eq!(
@@ -2227,18 +2400,88 @@ mod mixer_tests {
         }
     }
     #[test]
-    fn master_and_four_apps_fit_with_pager_only_for_overflow() {
-        let layout = Layout {
-            vertical: true,
-            labeled: false,
-            header: true,
-            device_at_bottom: false,
+    fn vertical_output_stays_visible_without_a_pager() {
+        for mini in [false, true] {
+            let l = layout(mini, true);
+            let h = l.card_height(0, 0., 800.);
+            let visible = if mini { 11 } else { 4 };
+            assert_eq!(l.card_height(visible, 0., 800.), h);
+            assert_eq!(l.card_height(30, 90., 800.), h + 90.);
+            assert_eq!(
+                l.channel_w(visible as f32) * (visible + 1) as f32,
+                l.strip_w()
+            );
+            assert!(l.channel_w(30.) >= l.button());
+        }
+    }
+
+    #[test]
+    fn horizontal_channels_fit_and_overflow_in_whole_rows() {
+        for mini in [false, true] {
+            let l = layout(mini, false);
+            assert_eq!(
+                l.button() + l.slider_len() + NUMBER_W + 2. * (GAP + PAD_X),
+                CARD_W
+            );
+            assert_eq!(l.card_height(0, 0., 800.), l.fixed_h());
+            let h = l.card_height(11, 0., 800.);
+            assert_eq!(h, l.fixed_h() + 2. * LIST_PAD + 11. * l.app_row_h());
+            assert_eq!(l.card_height(50, 0., h + 1.), h);
+            assert_eq!(l.card_height(50, l.app_row_h(), h), h);
+        }
+    }
+
+    #[test]
+    fn scroll_drag_is_continuous_and_clamped() {
+        let drag = ScrollDrag {
+            start: 10.,
+            offset: 20.,
+            max: 400.,
+            travel: 200.,
         };
-        let h = layout.card_height(0, 0.);
-        assert_eq!(layout.card_height(4, 0.), h);
-        assert_eq!(layout.card_height(5, 0.), h + PAGER_H);
-        assert_eq!(layout.card_height(17, 90.), h + PAGER_H + 90.);
-        assert_eq!(CHANNEL_W * (PAGE_SIZE + 1) as f32 + 2. * PAD_Y, CARD_W);
-        assert_eq!(BUTTON + TRACK_W + NUMBER_W + 2. * (GAP + PAD_X), CARD_W);
+        assert_eq!(drag.position(10.), 20.);
+        assert_eq!(drag.position(11.), 22.);
+        assert_eq!(drag.position(-20.), 0.);
+        assert_eq!(drag.position(500.), 400.);
+    }
+
+    #[test]
+    fn wheel_and_shift_wheel_use_the_same_channel_spacing() {
+        for stride in [28., 29., 56., 68.] {
+            for delta in [point(3., 0.), point(0., 3.)] {
+                assert_eq!(list_delta(ScrollDelta::Lines(delta), stride), stride);
+            }
+            assert_eq!(
+                list_delta(ScrollDelta::Pixels(point(px(0.1), px(-2.5))), stride),
+                -2.5
+            );
+        }
+    }
+
+    #[test]
+    fn old_configs_keep_orientation_and_output_placement_and_start_in_fluent() {
+        use crate::{VolumePopupConfig, VolumePopupLayout, VolumePopupStyle};
+        for old in ["Compact", "Labeled", "Vertical"] {
+            let mut config: VolumePopupConfig = serde_json::from_value(serde_json::json!({
+                "layout": old, "device_header": false, "device_at_bottom": false
+            }))
+            .unwrap();
+            assert_eq!(config.style, VolumePopupStyle::Fluent);
+            assert_eq!(
+                config.layout == VolumePopupLayout::Vertical,
+                old == "Vertical"
+            );
+            assert!(!config.device_header && !config.device_at_bottom);
+            config.style = VolumePopupStyle::Mini;
+            assert_eq!(
+                serde_json::from_value::<VolumePopupConfig>(serde_json::to_value(&config).unwrap())
+                    .unwrap(),
+                config
+            );
+        }
+        let default: VolumePopupConfig = serde_json::from_str("{}").unwrap();
+        assert!(default.device_at_bottom && default.device_header);
+        assert_eq!(default.style, VolumePopupStyle::Fluent);
+        assert_eq!(default.layout, VolumePopupLayout::Horizontal);
     }
 }

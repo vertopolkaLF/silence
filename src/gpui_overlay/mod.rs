@@ -64,14 +64,10 @@ impl AssetSource for OverlayAssets {
                 "../../assets/icons/solar-danger-triangle-linear.svg"
             ))));
         }
-        let mixer_icon: Option<&'static [u8]> = match path {
-            "mixer-down" => Some(include_bytes!("../../assets/icons/alt-arrow-down-linear.svg")),
-            "mixer-prev" => Some(include_bytes!("../../assets/icons/alt-arrow-left-linear.svg")),
-            "mixer-next" => Some(include_bytes!("../../assets/icons/alt-arrow-right-linear.svg")),
-            _ => None,
-        };
-        if let Some(icon) = mixer_icon {
-            return Ok(Some(Cow::Borrowed(icon)));
+        if path == "mixer-down" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../assets/icons/alt-arrow-down-linear.svg"
+            ))));
         }
         if let Some(svg) = volume::icon_svg(path) {
             return Ok(Some(Cow::Borrowed(svg.as_bytes())));

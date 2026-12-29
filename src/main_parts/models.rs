@@ -2254,39 +2254,41 @@ impl Default for VolumeConfig {
     }
 }
 
-/// Row style of the volume slider popup.
+/// Appearance and orientation are independent in the tray mixer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VolumePopupStyle {
+    #[default]
+    Fluent,
+    Mini,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum VolumePopupLayout {
-    /// Icon, slider and number on one line; app names in tooltips.
+    // Both old row layouts were horizontal. Keep the file readable by older builds.
     #[default]
-    Compact,
-    /// App name and number above a full-width slider.
-    Labeled,
+    #[serde(rename = "Labeled", alias = "Compact", alias = "Horizontal")]
+    Horizontal,
     Vertical,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct VolumePopupConfig {
-    #[serde(default)]
+    pub style: VolumePopupStyle,
     pub layout: VolumePopupLayout,
-    /// Device name as a small header above the device slider.
-    #[serde(default = "default_volume_popup_device_header")]
+    /// Show the device name and output switcher.
     pub device_header: bool,
-    /// Device slider under the app list instead of above it.
-    #[serde(default)]
+    /// Place output after the apps (bottom or right).
     pub device_at_bottom: bool,
-}
-
-fn default_volume_popup_device_header() -> bool {
-    true
 }
 
 impl Default for VolumePopupConfig {
     fn default() -> Self {
         Self {
+            style: VolumePopupStyle::default(),
             layout: VolumePopupLayout::default(),
-            device_header: default_volume_popup_device_header(),
-            device_at_bottom: false,
+            device_header: true,
+            device_at_bottom: true,
         }
     }
 }
