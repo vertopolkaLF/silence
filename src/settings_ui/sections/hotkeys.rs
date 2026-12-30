@@ -2847,3 +2847,35 @@ fn record_panes(
     }
     div().h(px(height)).w_full().overflow_hidden().child(track)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{app_target_label, device_name_for_action, draft_target_name_for};
+
+    #[test]
+    fn pending_audio_apps_preserve_saved_hotkey_name() {
+        let action = crate::HotkeyAction::ToggleAppMute;
+        let target = "player.exe";
+        let saved = "Saved player";
+        assert_eq!(app_target_label(Some(target), Some(saved), &[]), saved);
+        // Rendering must not write a fallback over the cached name.
+        assert_eq!(
+            device_name_for_action(action, target, &[], &[], &[], ""),
+            None
+        );
+        assert_eq!(
+            draft_target_name_for(
+                action,
+                target,
+                Some(target),
+                Some(saved.into()),
+                &[],
+                &[],
+                &[],
+                "",
+            )
+            .as_deref(),
+            Some(saved)
+        );
+    }
+}
