@@ -8,7 +8,7 @@ use gpui::{
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
     point, prelude::*, px, relative, size,
 };
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::super::{SettingsApp, style::palette};
 use std::{
@@ -369,7 +369,7 @@ impl TextInput {
     }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.previous_boundary(self.cursor_offset()), cx);
+            self.move_to(previous_boundary(&self.content, self.cursor_offset()), cx);
         } else {
             self.move_to(self.selected_range.start, cx)
         }
@@ -377,18 +377,18 @@ impl TextInput {
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.next_boundary(self.selected_range.end), cx);
+            self.move_to(next_boundary(&self.content, self.selected_range.end), cx);
         } else {
             self.move_to(self.selected_range.end, cx)
         }
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_boundary(self.cursor_offset()), cx);
+        self.select_to(previous_boundary(&self.content, self.cursor_offset()), cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_boundary(self.cursor_offset()), cx);
+        self.select_to(next_boundary(&self.content, self.cursor_offset()), cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -444,7 +444,8 @@ impl TextInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_back_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        let prev = previous_boundary(&self.content, self.cursor_offset());
+        self.delete_back_to(prev, window, cx);
     }
 
     fn backspace_word(&mut self, _: &BackspaceWord, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,7 +465,7 @@ impl TextInput {
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
+            let next = next_boundary(&self.content, self.cursor_offset());
             if self.cursor_offset() == next {
                 window.play_system_bell();
                 return;
@@ -581,13 +582,13 @@ impl TextInput {
         let index = line.closest_index_for_x(x);
         // Text shaping can return an index inside a multi-code-point grapheme.
         if index >= self.content.len() {
-            let last = self.previous_boundary(self.content.len());
+            let last = previous_boundary(&self.content, self.content.len());
             if x < (line.x_for_index(last) + line.width()) / 2. {
                 return last;
             }
             return self.content.len();
         }
-        self.previous_boundary(index + 1)
+        previous_boundary(&self.content, index + 1)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -641,21 +642,22 @@ impl TextInput {
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
     }
+}
 
-    fn previous_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
-    }
+// Mouse hit testing passes index + 1, which may be inside a UTF-8 scalar.
+// Round away from the search direction to preserve strict < and > comparisons.
+fn previous_boundary(text: &str, offset: usize) -> usize {
+    GraphemeCursor::new(text.ceil_char_boundary(offset), text.len(), true)
+        .prev_boundary(text, 0)
+        .expect("the entire string is available")
+        .unwrap_or(0)
+}
 
-    fn next_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
-    }
+fn next_boundary(text: &str, offset: usize) -> usize {
+    GraphemeCursor::new(text.floor_char_boundary(offset), text.len(), true)
+        .next_boundary(text, 0)
+        .expect("the entire string is available")
+        .unwrap_or(text.len())
 }
 
 impl EntityInputHandler for TextInput {
@@ -1121,5 +1123,31 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{UnicodeSegmentation, next_boundary, previous_boundary};
+
+    #[test]
+    fn matches_full_grapheme_scans_at_every_byte_offset() {
+        for text in [
+            "",
+            "a",
+            "Йо\u{301}\u{308}ж",
+            "x🇦🇧🇨🇩🇪y",
+            "a👩🏽\u{200d}💻👨\u{200d}👩\u{200d}👧",
+            "क्\u{200d}षक्त",
+            "\u{0600}a\r\n\u{1100}\u{1161}\u{11a8}",
+        ] {
+            for offset in (0..=text.len() + 1).chain([usize::MAX]) {
+                let mut starts = text.grapheme_indices(true).map(|(i, _)| i);
+                let prev = starts.clone().rfind(|&i| i < offset).unwrap_or(0);
+                let next = starts.find(|&i| i > offset).unwrap_or(text.len());
+                let actual = (previous_boundary(text, offset), next_boundary(text, offset));
+                assert_eq!(actual, (prev, next), "{text:?} at {offset}");
+            }
+        }
     }
 }
