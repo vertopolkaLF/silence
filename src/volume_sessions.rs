@@ -1142,29 +1142,141 @@ fn session_process_path(instance: Option<&str>, pid: u32) -> Option<PathBuf> {
     Some(path)
 }
 
-static NAMES: Lazy<Mutex<HashMap<PathBuf, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+struct CachedName {
+    name: String,
+    protected_for: u8,
+}
+
+// A hit protects the name through short bursts of new apps. Age it on each eviction.
+const NAME_HIT_GRACE: u8 = 8;
+static NAMES: Lazy<Mutex<HashMap<PathBuf, CachedName>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// The exe's FileDescription ("Google Chrome"), else its file name.
 fn app_name(pid: u32, path: Option<&Path>) -> String {
     let Some(path) = path else {
         return format!("Process {pid}");
     };
-    if let Some(name) = NAMES.lock().unwrap().get(path) {
-        return name.clone();
+    cached_app_name(&NAMES, pid, path, file_description)
+}
+
+fn cached_app_name(
+    cache: &Mutex<HashMap<PathBuf, CachedName>>,
+    pid: u32,
+    path: &Path,
+    description: impl FnOnce(&Path) -> Option<String>,
+) -> String {
+    if let Some(entry) = cache.lock().unwrap().get_mut(path) {
+        entry.protected_for = NAME_HIT_GRACE;
+        return entry.name.clone();
     }
-    let name = file_description(path)
+    let name = description(path)
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| {
             path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("Process {pid}"))
         });
-    let mut names = NAMES.lock().unwrap();
-    if names.len() >= CACHE_LIMIT {
-        names.clear();
+    let mut names = cache.lock().unwrap();
+    // Another caller may have populated this path while we read the file.
+    if names.len() >= CACHE_LIMIT && !names.contains_key(path) {
+        use std::hash::BuildHasher;
+
+        let mut cold = 0;
+        for entry in names.values_mut() {
+            entry.protected_for = entry.protected_for.saturating_sub(1);
+            cold += usize::from(entry.protected_for == 0);
+        }
+        // Break the eviction cycle of sequential scans just over the limit.
+        let count = if cold == 0 { names.len() } else { cold };
+        let index = names.hasher().hash_one(path) as usize % count;
+        let (victim, _) = names
+            .iter()
+            .filter(|(_, entry)| cold == 0 || entry.protected_for == 0)
+            .nth(index)
+            .unwrap();
+        let victim = victim.clone();
+        names.remove(&victim);
     }
-    names.insert(path.to_path_buf(), name.clone());
+    names.insert(
+        path.to_path_buf(),
+        CachedName {
+            name: name.clone(),
+            protected_for: 0,
+        },
+    );
     name
+}
+
+#[cfg(test)]
+mod name_cache_tests {
+    use super::*;
+
+    #[test]
+    fn hot_names_survive_churn_and_unused_hits_lose_protection() {
+        let cache = Mutex::new(HashMap::new());
+        let hot: Vec<_> = (0..240)
+            .map(|i| PathBuf::from(format!("{i}.exe")))
+            .collect();
+        for path in &hot {
+            cached_app_name(&cache, 0, path, |_| None);
+        }
+        for i in 0..CACHE_LIMIT * 2 {
+            for path in &hot {
+                cached_app_name(&cache, 0, path, |_| panic!("lost {}", path.display()));
+            }
+            let new = PathBuf::from(format!("new-{i}.exe"));
+            cached_app_name(&cache, 0, &new, |_| None);
+            assert_eq!(
+                cache.lock().unwrap().len(),
+                (hot.len() + i + 1).min(CACHE_LIMIT)
+            );
+        }
+        for i in 0..NAME_HIT_GRACE {
+            let new = PathBuf::from(format!("other-{i}.exe"));
+            cached_app_name(&cache, 0, &new, |_| None);
+        }
+        assert!(cache.lock().unwrap().values().all(|e| e.protected_for == 0));
+    }
+
+    #[test]
+    fn overlapping_misses_for_one_path_evict_only_once() {
+        let cache = Mutex::new(HashMap::new());
+        for i in 0..CACHE_LIMIT {
+            let path = PathBuf::from(format!("{i}.exe"));
+            cached_app_name(&cache, 0, &path, |_| None);
+            cached_app_name(&cache, 0, &path, |_| unreachable!());
+        }
+        // Simulate the second lookup completing before the first file read returns.
+        let path = Path::new("New.exe");
+        let name = cached_app_name(&cache, 0, path, |path| {
+            assert!(cache.try_lock().is_ok());
+            assert_eq!(cached_app_name(&cache, 0, path, |_| None), "New");
+            None
+        });
+        assert_eq!(name, "New");
+        assert_eq!(cache.lock().unwrap().len(), CACHE_LIMIT);
+        assert_eq!(cached_app_name(&cache, 0, path, |_| unreachable!()), "New");
+    }
+
+    #[test]
+    fn names_preserve_path_case_and_fallbacks() {
+        let cache = Mutex::new(HashMap::new());
+        let upper = Path::new(r"C:\Apps\Player.exe");
+        let lower = Path::new(r"C:\Apps\player.exe");
+        assert_eq!(
+            cached_app_name(&cache, 0, upper, |_| Some("Music".into())),
+            "Music"
+        );
+        assert_eq!(
+            cached_app_name(&cache, 0, lower, |_| Some(" ".into())),
+            "player"
+        );
+        assert_eq!(
+            cached_app_name(&cache, 0, upper, |_| unreachable!()),
+            "Music"
+        );
+        assert_eq!(app_name(42, None), "Process 42");
+    }
 }
 
 fn file_description(path: &Path) -> Option<String> {
