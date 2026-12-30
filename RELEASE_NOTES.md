@@ -1,3 +1,32 @@
+# silence! v3.1.1
+
+The quietest person in Discord always seems to start talking just as something explodes in the game. Now the game can turn itself down for a second.
+
+## Smart ducking
+
+Open **Volume > Smart ducking** and turn on **Lower volume during speech**. By default, silence! listens for speech in Discord, lowers the active app by 60%, then fades it back up after the conversation pauses. Pick a specific game under **Turn down** if you want to keep that rule when you switch windows.
+
+Detection runs locally on the source app's audio. It doesn't use your microphone or save recordings. If Windows can't capture that app separately, sustained sound from it can also trigger ducking.
+
+## A vertical mixer and an interactive overlay
+
+- Choose **Vertical** under **Volume > Tray mixer > Layout**. The main output stays visible while you page through apps. The sliders light up as audio plays. The meters run only while the mixer is open.
+- Turn on **Interactive overlay** to click the track to play or pause, click the speaker to mute, or scroll and drag to adjust volume. Right-click to dismiss it.
+
+## 41 performance improvements
+
+Settings now opens without waiting for the list of audio apps. Large hotkey lists and sound libraries take less work to update, and the mixer skips rows outside the visible area once animations settle.
+
+In a test with 100 seconds of synthetic stereo audio, the speech detection pipeline took **71 ms instead of 525 ms** to process the same input. Peak memory in a separate large cover art test fell from **97 to 52 MiB**. Results depend on your hardware and workload.
+
+Dual output also resynchronizes the speakers after an audio buffer underrun.
+
+## Downloads
+
+Most Windows PCs use **x64**. Pick **setup.exe** to install or **portable.zip** to run without installing. ARM64 and 32-bit x86 builds are also available.
+
+[Full changelog](https://github.com/vertopolkaLF/silence/compare/v3.1.0...v3.1.1)
+
 # silence! v3.1.0
 
 I bought new speakers. The old ones still had better bass.
