@@ -3884,6 +3884,7 @@ dependencies = [
  "gilrs",
  "gpui",
  "gpui_windows",
+ "http",
  "image",
  "once_cell",
  "raw-window-handle",

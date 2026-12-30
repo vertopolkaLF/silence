@@ -198,16 +198,13 @@ pub async fn check_for_stable_rollback_with_config(
 
 pub async fn download_update(
     update: &UpdateInfo,
-    mut on_progress: impl FnMut(f32),
+    on_progress: impl FnMut(f32),
 ) -> Result<DownloadedUpdate> {
     require_standard_update()?;
     let expected = update
         .sha256
         .as_deref()
         .context("release package has no valid SHA-256")?;
-    let run = DownloadedUpdate::new()?;
-    let part_path = run.directory.join("package.zip");
-
     let client = build_http_client("download")?;
     let response = client
         .get(&update.download_url)
@@ -216,17 +213,30 @@ pub async fn download_update(
         .context("request update package")?
         .error_for_status()
         .context("update package response")?;
+    save_update_package(response, update, expected, on_progress).await
+}
+
+async fn save_update_package(
+    response: reqwest::Response,
+    update: &UpdateInfo,
+    expected: &str,
+    mut on_progress: impl FnMut(f32),
+) -> Result<DownloadedUpdate> {
+    let run = DownloadedUpdate::new()?;
+    let part_path = run.directory.join("package.zip");
     let total = response
         .content_length()
         .unwrap_or(update.asset_size)
         .max(1);
     let mut stream = response.bytes_stream();
-    let mut file = tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&part_path)
         .await
         .context("create partial update package")?;
+    // Batch small network chunks without delaying progress callbacks.
+    let mut file = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded = 0_u64;
 
@@ -686,6 +696,121 @@ mod tests {
             size: 42,
             digest: None,
         }
+    }
+
+    fn package_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    fn package_response(chunks: Vec<std::io::Result<Vec<u8>>>) -> reqwest::Response {
+        let stream = futures_util::stream::iter(chunks);
+        http::Response::new(reqwest::Body::wrap_stream(stream)).into()
+    }
+
+    fn package_info(size: u64) -> UpdateInfo {
+        let mut package = asset("package.zip");
+        package.size = size;
+        build_update_info(
+            release("v3.0.0", false, false, &[]),
+            Version::new(3, 0, 0),
+            package,
+        )
+    }
+
+    #[test]
+    fn saves_mixed_chunks_and_flushes_the_tail_with_per_chunk_progress() {
+        package_runtime().block_on(async {
+            let chunks = [vec![1; 1024], vec![2; 512 * 1024], vec![3; 7]];
+            let bytes = chunks.concat();
+            let expected = hex(&Sha256::digest(&bytes));
+            let info = package_info(bytes.len() as u64);
+            let response = package_response(chunks.into_iter().map(Ok).collect());
+            let mut progress = Vec::new();
+            let package = save_update_package(response, &info, &expected, |p| progress.push(p))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                fs::read(package.directory.join("package.zip")).unwrap(),
+                bytes
+            );
+            let percent = |n: usize| n as f32 / bytes.len() as f32 * 100.0;
+            assert_eq!(
+                progress,
+                [percent(1024), percent(bytes.len() - 7), 100.0, 100.0]
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_interrupted_empty_short_and_corrupt_packages() {
+        package_runtime().block_on(async {
+            let expected = hex(&Sha256::digest(b"abc"));
+            for (chunks, size, error) in [
+                (
+                    vec![Ok(b"abc".to_vec()), Err(std::io::Error::other("reset"))],
+                    3,
+                    "download update chunk",
+                ),
+                (vec![], 0, "downloaded update size mismatch"),
+                (
+                    vec![Ok(b"abc".to_vec())],
+                    4,
+                    "downloaded update size mismatch",
+                ),
+                (
+                    vec![Ok(b"abd".to_vec())],
+                    3,
+                    "update package checksum mismatch",
+                ),
+            ] {
+                let result = save_update_package(
+                    package_response(chunks),
+                    &package_info(size),
+                    &expected,
+                    |_| {},
+                )
+                .await;
+                assert_eq!(result.err().unwrap().to_string(), error);
+            }
+        });
+    }
+
+    // cargo test --release --locked measure_package_stream -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual file I/O benchmark"]
+    fn measure_package_stream() {
+        package_runtime().block_on(async {
+            let bytes = vec![5_u8; 16_219_889];
+            let expected = hex(&Sha256::digest(&bytes));
+            let info = package_info(bytes.len() as u64);
+            for chunk_size in [1024, 16_384, 65_536, 131_072, 262_144, 1_048_576] {
+                let mut times = Vec::new();
+                for _ in 0..7 {
+                    let chunks = bytes.chunks(chunk_size).map(|c| Ok(c.to_vec())).collect();
+                    let response = package_response(chunks);
+                    let (tx, rx) = flume::unbounded();
+                    let start = std::time::Instant::now();
+                    let package =
+                        save_update_package(response, &info, &expected, |p| tx.send(p).unwrap())
+                            .await
+                            .unwrap();
+                    times.push(start.elapsed());
+                    assert_eq!(rx.len(), bytes.len().div_ceil(chunk_size) + 1);
+                    assert_eq!(
+                        fs::read(package.directory.join("package.zip")).unwrap(),
+                        bytes
+                    );
+                }
+                times.sort_unstable();
+                println!(
+                    "{chunk_size} bytes per chunk, median {:?}",
+                    times[times.len() / 2]
+                );
+            }
+        });
     }
 
     #[test]
