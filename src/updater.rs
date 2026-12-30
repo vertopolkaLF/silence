@@ -236,7 +236,7 @@ async fn save_update_package(
         .await
         .context("create partial update package")?;
     // Batch small network chunks without delaying progress callbacks.
-    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut file = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded = 0_u64;
 
