@@ -227,6 +227,22 @@ impl Mix {
             self.fade = 5 * MS;
         }
         if self.filter == Some((speaker.band, hz)) {
+            // At packet boundaries, stop a decayed tail from lingering in
+            // subnormal arithmetic even if the other channel is still playing.
+            if speaker.band != Band::Full {
+                for c in 0..2 {
+                    if self
+                        .sections
+                        .iter()
+                        .all(|s| s.z1[c].abs() < 1e-30 && s.z2[c].abs() < 1e-30)
+                    {
+                        for s in &mut self.sections {
+                            s.z1[c] = 0.;
+                            s.z2[c] = 0.;
+                        }
+                    }
+                }
+            }
             return;
         }
         self.filter = Some((speaker.band, hz));
@@ -454,6 +470,67 @@ mod tests {
             mix.sample(&h, h.end as f64, &speaker, 0., Some(0.07)),
             [0.; 2]
         );
+    }
+
+    #[test]
+    fn repeated_configure_only_clears_fully_decayed_channels() {
+        let mut mix = Mix::default();
+        let speaker = Speaker {
+            band: Band::High,
+            ..Default::default()
+        };
+        mix.configure(&speaker, 120, 0);
+        mix.sections = [Section {
+            z1: [-1e-31; 2],
+            z2: [1e-32; 2],
+        }; 2];
+        mix.sections[1].z2[1] = -1e-30;
+        let before = mix.sections;
+        for _ in 0..2 {
+            mix.configure(&speaker, 120, 0);
+            for (s, old) in mix.sections.iter().zip(before) {
+                assert_eq!(s.z1, [0., old.z1[1]]);
+                assert_eq!(s.z2, [0., old.z2[1]]);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_configure_bypasses_filter_state_for_full_band() {
+        let mut mix = Mix::default();
+        let speaker = Speaker::default();
+        mix.configure(&speaker, 120, 0);
+        mix.sections[0].z1 = [1e-31, -1e-31];
+        mix.configure(&speaker, 120, 0);
+        assert_eq!(mix.sections[0].z1, [1e-31, -1e-31]);
+    }
+
+    #[test]
+    fn bass_impulse_tail_reaches_silence_while_left_channel_keeps_playing() {
+        let mut mix = Mix::default();
+        let mut history = History::new();
+        let speaker = Speaker {
+            band: Band::Bass,
+            ..Default::default()
+        };
+        history.push([0.25, 1.]);
+        for packet in 0..20 {
+            mix.configure(&speaker, 120, 0);
+            let mut right_peak = 0f32;
+            for _ in 0..10 * MS {
+                history.push([0.25, 0.]);
+                let at = (history.end - 2) as f64;
+                let [left, right] = mix.sample(&history, at, &speaker, 1., None);
+                right_peak = right_peak.max(right.abs());
+                if packet == 19 {
+                    assert!(left > 0.24);
+                    assert_eq!(right, 0.);
+                }
+            }
+            if packet == 1 {
+                assert!(right_peak > 1e-5);
+            }
+        }
     }
 
     #[test]
