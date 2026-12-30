@@ -63,19 +63,40 @@ fn arrival(window: &[f32], output: usize) -> Result<usize> {
         .collect();
     let energy: f32 = tone.iter().map(|x| x * x).sum();
     let mut best = (0., 0);
-    for (at, samples) in window.windows(tone.len()).enumerate() {
-        let (mut dot, mut power) = (0., 0.);
-        for (a, b) in samples.iter().zip(&tone) {
-            dot += a * b;
-            power += a * a;
-        }
+    let mut consider = |at, dot: f32, power: f32| {
         if power < 1e-6 {
-            continue;
+            return;
         }
         let score = dot.abs() / (power * energy).sqrt();
         if score > best.0 {
             best = (score, at);
         }
+    };
+
+    // Vectorize across adjacent delays, keeping each sum in sample order.
+    const LANES: usize = 16;
+    let mut start = 0;
+    while let Some(block) = window[start..].get(..tone.len() + LANES - 1) {
+        let mut dots = [0.; LANES];
+        let mut powers = [0.; LANES];
+        for (samples, &b) in block.windows(LANES).zip(&tone) {
+            for i in 0..LANES {
+                dots[i] += samples[i] * b;
+                powers[i] += samples[i] * samples[i];
+            }
+        }
+        for i in 0..LANES {
+            consider(start + i, dots[i], powers[i]);
+        }
+        start += LANES;
+    }
+    for (at, samples) in window[start..].windows(tone.len()).enumerate() {
+        let (mut dot, mut power) = (0., 0.);
+        for (a, b) in samples.iter().zip(&tone) {
+            dot += a * b;
+            power += a * a;
+        }
+        consider(start + at, dot, power);
     }
     ensure!(
         best.0 > 0.28,
@@ -297,6 +318,50 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "lost mic");
     }
 
+    fn sweep(output: usize) -> Vec<f32> {
+        (0..LENGTH)
+            .step_by(STRIDE)
+            .map(|i| chirp(output, i))
+            .collect()
+    }
+
+    #[test]
+    fn arrival_finds_the_last_delay_across_block_boundaries() {
+        for output in 0..2 {
+            let tone = sweep(output);
+            assert!(arrival(&[], output).is_err());
+            assert!(arrival(&tone[1..], output).is_err());
+            for delay in 0..=32 {
+                let mut samples = vec![0.; delay];
+                samples.extend_from_slice(&tone);
+                assert_eq!(arrival(&samples, output).unwrap(), delay * STRIDE);
+            }
+        }
+    }
+
+    #[test]
+    fn arrival_keeps_the_first_of_equal_peaks() {
+        let tone = sweep(0);
+        let mut samples = vec![0.; 15];
+        samples.extend_from_slice(&tone);
+        samples.push(0.);
+        samples.extend_from_slice(&tone);
+        assert_eq!(arrival(&samples, 0).unwrap(), 15 * STRIDE);
+    }
+
+    #[test]
+    fn arrival_rejects_noise_and_inaudible_sweeps() {
+        let noise: Vec<_> = (0..LENGTH + 32 * STRIDE)
+            .step_by(STRIDE)
+            .map(|i| 0.002 * (i as f32 * 0.17).sin())
+            .collect();
+        assert!(arrival(&noise, 0).is_err());
+        let mut faint = vec![0.; 15];
+        faint.extend(sweep(0).into_iter().map(|x| x * 0.0001));
+        faint.push(0.);
+        assert!(arrival(&faint, 0).is_err());
+    }
+
     #[test]
     fn verification_moves_only_the_requested_sweep() {
         for offset in [-300, 37] {
@@ -338,5 +403,6 @@ mod tests {
     fn rejects_silence_and_inconsistent_peaks() {
         assert!(estimate(&vec![0.; 4 * GAP]).is_err());
         assert!(estimate(&room([45, 73, 44, 130])).is_err());
+        assert!(estimate(&room([53, 90, 53, 90])[..4 * GAP - 1]).is_err());
     }
 }
