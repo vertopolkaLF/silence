@@ -17,6 +17,7 @@ use std::{
 };
 
 type Callback = Rc<dyn Fn(&mut SettingsApp, SharedString, &mut Window, &mut Context<SettingsApp>)>;
+type OptionBuilder = Rc<dyn Fn(&SettingsApp, Option<&str>) -> Vec<SelectOption>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectOption {
@@ -63,6 +64,7 @@ impl SelectOption {
 #[derive(Clone)]
 pub(crate) struct SelectOptions {
     pub options: Vec<SelectOption>,
+    pub option_builder: Option<OptionBuilder>,
     pub searchable: bool,
     pub disabled: bool,
     pub show_current_detail: bool,
@@ -82,6 +84,7 @@ impl SelectOptions {
     pub fn new(options: Vec<SelectOption>) -> Self {
         Self {
             options,
+            option_builder: None,
             searchable: false,
             disabled: false,
             show_current_detail: true,
@@ -89,6 +92,14 @@ impl SelectOptions {
             on_option_action: None,
             on_preview: None,
             row_label: None,
+        }
+    }
+    /// Build just the trigger (including its fallback) for Some(value), or
+    /// the entire list for None, including during the closing animation.
+    pub fn lazy(build: impl Fn(&SettingsApp, Option<&str>) -> Vec<SelectOption> + 'static) -> Self {
+        Self {
+            option_builder: Some(Rc::new(build)),
+            ..Self::new(Vec::new())
         }
     }
     pub fn row(mut self, label: impl Into<SharedString>) -> Self {
@@ -251,6 +262,45 @@ fn option_copy(
         })
 }
 
+fn show_menu(open: bool, was_open: bool, closing: Option<Duration>) -> bool {
+    // On the first closing frame the timestamp hasn't been set yet.
+    open || was_open || closing.is_some_and(|elapsed| elapsed < Duration::from_millis(220))
+}
+
+fn selected_index(options: &[SelectOption], value: &SharedString) -> usize {
+    options.iter().position(|o| &o.value == value).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::{Duration, SelectOption, selected_index, show_menu};
+
+    #[test]
+    fn menu_needs_all_options_until_closing_finishes() {
+        assert!(!show_menu(false, false, None));
+        assert!(show_menu(true, false, None));
+        assert!(show_menu(true, true, None));
+        assert!(show_menu(false, true, None));
+        assert!(show_menu(false, false, Some(Duration::from_millis(219))));
+        assert!(!show_menu(false, false, Some(Duration::from_millis(220))));
+        assert!(show_menu(true, false, Some(Duration::from_millis(220))));
+    }
+
+    #[test]
+    fn opening_uses_the_first_matching_index_in_the_full_menu() {
+        let items = [
+            SelectOption::new("a", "First"),
+            SelectOption::new("b", "Second"),
+            SelectOption::new("b", "Duplicate"),
+            SelectOption::new("c", "Last"),
+        ];
+        assert_eq!(selected_index(&items, &"c".into()), 3);
+        assert_eq!(selected_index(&items, &"b".into()), 1);
+        assert_eq!(selected_index(&items, &"missing".into()), 0);
+        assert_eq!(selected_index(&[], &"missing".into()), 0);
+    }
+}
+
 /// Select with a portal menu, native search and independent option actions.
 /// `app` supplies the window-wide `open_select` arbitration; ids are SharedStrings.
 /// Icon names are asset names, rather than the original CSS classes.
@@ -263,7 +313,7 @@ fn option_copy(
 pub(crate) fn select(
     id: impl Into<SharedString>,
     value: impl Into<SharedString>,
-    options: SelectOptions,
+    mut options: SelectOptions,
     app: &mut SettingsApp,
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
@@ -301,18 +351,20 @@ pub(crate) fn select(
     );
     // While a preview is applied the config holds the hovered value; the
     // trigger and the selected row keep showing the real choice.
-    let value = state.read(cx).preview_origin.clone().unwrap_or(value);
-    let current = options
-        .options
-        .iter()
-        .find(|o| o.value == value)
-        .or(options.options.first())
-        .cloned();
+    let previous = state.read(cx);
+    let value = previous.preview_origin.clone().unwrap_or(value);
+    let show_menu = show_menu(open, previous.open, previous.closing.map(|t| t.elapsed()));
+    let trigger_only = !show_menu && !options.searchable;
+    if let Some(build) = &options.option_builder {
+        options.options = build(app, trigger_only.then_some(value.as_ref()));
+    }
+    let selected = selected_index(&options.options, &value);
+    let current = options.options.get(selected).cloned();
     state.update(cx, |s, _| {
         if s.open != open {
             s.open = open;
             if open {
-                s.highlighted = options.options.iter().position(|o| o.value == value).unwrap_or(0);
+                s.highlighted = selected;
                 s.closing = None;
                 s.menu_height = None;
                 s.center_pending = true;
@@ -711,11 +763,6 @@ pub(crate) fn select(
     let click_id = id.clone();
     let click_state = state.clone();
     let click_search = search.clone();
-    let selected_index = options
-        .options
-        .iter()
-        .position(|o| o.value == value)
-        .unwrap_or(0);
     let disabled = options.disabled;
     let searchable = options.searchable;
     let key_id = id.clone();
@@ -723,6 +770,8 @@ pub(crate) fn select(
     let key_callback = callback.clone();
     let key_search = search.clone();
     let key_filtered = filtered.clone();
+    let pending_builder = options.option_builder.take().filter(|_| trigger_only);
+    let pending_menu = std::cell::OnceCell::new();
     let key_preview = preview_callback.clone();
     let key_value = value.clone();
     let click_preview = preview_callback.clone();
@@ -732,6 +781,16 @@ pub(crate) fn select(
                 return;
             }
             let opened = app.open_select.as_ref() == Some(&key_id);
+            // A second key can arrive after opening but before the next render.
+            // Navigate the full menu from the real selection even in that gap.
+            let key_filtered = match &pending_builder {
+                Some(build) if opened => pending_menu.get_or_init(|| {
+                    let items = build(app, None);
+                    key_state.update(cx, |s, _| s.highlighted = selected_index(&items, &key_value));
+                    items
+                }),
+                _ => &key_filtered,
+            };
             match event.keystroke.key.as_str() {
                 "tab" if opened => {
                     close(app, &key_state, &key_id, key_preview.as_ref(), window, cx);
@@ -745,7 +804,7 @@ pub(crate) fn select(
                     app.open_select = Some(key_id.clone());
                     key_state.update(cx, |s, cx| {
                         s.query = "".into();
-                        s.highlighted = selected_index;
+                        s.highlighted = selected;
                         cx.notify();
                     });
                     if searchable {
@@ -801,7 +860,7 @@ pub(crate) fn select(
                 app.open_select = Some(click_id.clone());
                 click_state.update(cx, |s, cx| {
                     s.query = "".into();
-                    s.highlighted = selected_index;
+                    s.highlighted = selected;
                     cx.notify();
                 });
                 if searchable {
@@ -844,11 +903,6 @@ pub(crate) fn select(
             close(app, &dismiss_state, &dismiss_id, dismiss_preview.as_ref(), window, cx);
         }
     }));
-    let show_menu = open
-        || state
-            .read(cx)
-            .closing
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(220));
     if !open && show_menu {
         window.request_animation_frame();
     }

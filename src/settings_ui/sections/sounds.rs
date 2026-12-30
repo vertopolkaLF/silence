@@ -61,10 +61,11 @@ pub(crate) fn render(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Vec<AnyElement> {
-    let sounds = app.snapshot.config.sound_settings.clone();
+    let sounds = &app.snapshot.config.sound_settings;
+    let sounds_enabled = sounds.enabled;
     let enabled = controls::toggle(
         "sounds-enabled",
-        sounds.enabled,
+        sounds_enabled,
         window,
         cx,
         |app, checked, _, cx| {
@@ -166,9 +167,9 @@ pub(crate) fn render(
                         window,
                         cx,
                     ))
-                    .reveal("sound-mute-row", sounds.enabled, mute, window, cx)
-                    .reveal("sound-unmute-row", sounds.enabled, unmute, window, cx)
-                    .reveal("sound-volume-row", sounds.enabled, volume, window, cx),
+                    .reveal("sound-mute-row", sounds_enabled, mute, window, cx)
+                    .reveal("sound-unmute-row", sounds_enabled, unmute, window, cx)
+                    .reveal("sound-volume-row", sounds_enabled, volume, window, cx),
             )
             .into_any_element(),
         super::hold_to_mute::sound_section(app, window, cx),
@@ -211,38 +212,70 @@ pub(crate) fn volume_options(label: String) -> RangeOptions {
     }
 }
 
-pub(crate) fn sound_options(
-    custom_sounds: &[crate::CustomSound],
+fn sound_options(
+    mic: &crate::SoundSettings,
     volume_tick: bool,
+    inherited_base: Option<&str>,
+    current: Option<&str>,
 ) -> Vec<SelectOption> {
-    let mut options: Vec<SelectOption> = custom_sounds
-        .iter()
-        .map(|sound| {
+    let default = || {
+        inherited_base.map(|base| {
             SelectOption::new(
-                format!("custom:{}", sound.id),
+                DEFAULT_SOUND_OPTION,
+                format!("Default ({})", crate::sound_selection_label(base, mic)),
+            )
+        })
+    };
+    let option = |item: SelectOption| {
+        let item = item.icon("volume-loud-linear");
+        if inherited_base.is_some() {
+            item
+        } else {
+            item.end_icon("play-bold")
+        }
+    };
+    let custom = |sound: &crate::CustomSound| {
+        option(
+            SelectOption::new(
+                crate::custom_sound_value(&sound.id),
                 sound.original_file_name.clone(),
             )
-            .group("Custom Sounds")
-            .icon("volume-loud-linear")
-        })
-        .collect();
-    if volume_tick {
-        options.extend(crate::volume_tick_sounds().iter().map(|theme| {
-            SelectOption::new(theme.id, theme.label)
-                .group("Ticks")
-                .icon("volume-loud-linear")
-        }));
+            .group("Custom Sounds"),
+        )
+    };
+    let ticks = if volume_tick {
+        crate::volume_tick_sounds()
+    } else {
+        &[]
+    };
+    let group = if volume_tick {
+        "Mute sounds"
+    } else {
+        "Built-in Sounds"
+    };
+    let mut builtins = ticks
+        .iter()
+        .map(|theme| (theme, "Ticks"))
+        .chain(crate::sound_themes().iter().map(|theme| (theme, group)));
+    let builtin = |(theme, group): (&crate::SoundTheme, &'static str)| {
+        option(SelectOption::new(theme.id, theme.label).group(group))
+    };
+    let mut menu = std::iter::once_with(default)
+        .flatten()
+        .chain(mic.custom_sounds.iter().map(custom))
+        .chain(builtins.clone().map(builtin));
+
+    if let Some(value) = current {
+        // Match select's first exact match, then first item. The preview
+        // label has a different fallback when a file has disappeared.
+        let selected = crate::custom_sound_from_selection(value, mic)
+            .map(custom)
+            .or_else(|| builtins.find(|(theme, _)| theme.id == value).map(builtin))
+            .or_else(|| menu.next());
+        return selected.into_iter().collect();
     }
-    options.extend(crate::sound_themes().iter().map(|theme| {
-        SelectOption::new(theme.id, theme.label)
-            .group(if volume_tick {
-                "Mute sounds"
-            } else {
-                "Built-in Sounds"
-            })
-            .icon("volume-loud-linear")
-    }));
-    options
+
+    menu.collect()
 }
 
 /// Shared mute/unmute selector, with optional inherited Hold to Mute value,
@@ -257,38 +290,33 @@ pub(crate) fn sound_picker(
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Div {
-    let mic = app.snapshot.config.sound_settings.clone();
-    let hold = app.snapshot.config.hold_to_mute.clone();
-    let volume_sound = app.snapshot.config.volume.sound.clone();
+    let mic = &app.snapshot.config.sound_settings;
+    let hold = &app.snapshot.config.hold_to_mute;
     let volume_tick = matches!(context, SoundContext::Volume);
     let inherited = matches!(context, SoundContext::HoldToMute);
-    let mic_base = if muted {
-        mic.mute_theme.clone()
-    } else {
-        mic.unmute_theme.clone()
-    };
-    let override_theme = if muted {
-        hold.mute_theme_override.clone()
-    } else {
-        hold.unmute_theme_override.clone()
-    };
     // Volume has one tick. It lives in `mute_theme`; unmute stays untouched.
     let base = if volume_tick {
-        volume_sound.mute_theme.clone()
+        &app.snapshot.config.volume.sound.mute_theme
+    } else if muted {
+        &mic.mute_theme
     } else {
-        mic_base.clone()
+        &mic.unmute_theme
     };
-    let value = if inherited {
-        override_theme
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SOUND_OPTION.to_string())
+    let override_theme = if muted {
+        hold.mute_theme_override.as_ref()
     } else {
-        base.clone()
+        hold.unmute_theme_override.as_ref()
     };
     let selection = if inherited {
-        override_theme.clone().unwrap_or(mic_base)
+        override_theme.unwrap_or(base)
     } else {
-        base.clone()
+        base
+    }
+    .clone();
+    let value = if inherited && override_theme.is_none() {
+        DEFAULT_SOUND_OPTION.to_string()
+    } else {
+        selection.clone()
     };
     // The volume tick always previews at full sample volume, like playback.
     let playback_volume = if volume_tick {
@@ -299,33 +327,21 @@ pub(crate) fn sound_picker(
         mic.volume
     }
     .min(100);
-    let library = mic.custom_sounds.clone();
-    let mut label_settings = if volume_tick { volume_sound } else { mic };
-    label_settings.custom_sounds = library.clone();
     let preview_title = if inherited {
         format!("Preview {title}")
     } else {
-        format!(
-            "Preview {}",
-            crate::sound_selection_label(&base, &label_settings)
-        )
+        format!("Preview {}", crate::sound_selection_label(base, mic))
     };
-    let mut options = sound_options(&library, volume_tick);
-    if inherited {
-        options.insert(
-            0,
-            SelectOption::new(
-                DEFAULT_SOUND_OPTION,
-                format!("Default ({})", crate::sound_selection_label(&base, &label_settings)),
-            ),
-        );
-    } else {
-        options = options
-            .into_iter()
-            .map(|option| option.end_icon("play-bold"))
-            .collect();
-    }
-    let mut options = SelectOptions::new(options).row(title);
+    let inherited_base = inherited.then(|| base.clone());
+    let mut options = SelectOptions::lazy(move |app, current| {
+        sound_options(
+            &app.snapshot.config.sound_settings,
+            volume_tick,
+            inherited_base.as_deref(),
+            current,
+        )
+    })
+    .row(title);
     options.disabled = inherited && !hold.play_sounds;
     if !inherited {
         options = options.on_option_action(move |app, value, _, cx| {
@@ -735,8 +751,8 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Instant, State, sync_rows};
-    use crate::CustomSound;
+    use super::{DEFAULT_SOUND_OPTION, Duration, Instant, State, sound_options, sync_rows};
+    use crate::{CustomSound, SoundSettings};
 
     fn sound(id: &str, file: &str) -> CustomSound {
         CustomSound {
@@ -744,6 +760,62 @@ mod tests {
             path: file.into(),
             original_file_name: file.into(),
         }
+    }
+
+    #[test]
+    fn closed_picker_matches_the_first_selected_or_fallback_menu_item() {
+        let mut mic = SoundSettings::default();
+        for library in [
+            vec![],
+            vec![
+                sound("a", "first.wav"),
+                sound("a", "duplicate.wav"),
+                sound("", "empty-id.wav"),
+                sound("z", "last.wav"),
+            ],
+        ] {
+            mic.custom_sounds = library;
+            for (tick, base) in [(false, None), (true, None), (false, Some("custom:a"))] {
+                let menu = sound_options(&mic, tick, base, None);
+                let missing = ["custom:missing", "bad", "soft", DEFAULT_SOUND_OPTION];
+                for value in menu.iter().map(|o| o.value.as_ref()).chain(missing) {
+                    let expected = menu
+                        .iter()
+                        .find(|o| o.value.as_ref() == value)
+                        .unwrap_or(&menu[0]);
+                    let closed = sound_options(&mic, tick, base, Some(value));
+                    assert_eq!(closed.as_slice(), std::slice::from_ref(expected), "{value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn menu_preserves_default_duplicates_ticks_and_preview_actions() {
+        let mic = SoundSettings {
+            custom_sounds: vec![sound("a", "one.wav"), sound("a", "two.wav")],
+            ..Default::default()
+        };
+        let hold = sound_options(&mic, false, Some("custom:a"), None);
+        assert_eq!(hold[0].value.as_ref(), DEFAULT_SOUND_OPTION);
+        assert_eq!(hold[0].label.as_ref(), "Default (one.wav)");
+        assert!(hold[0].icon.is_none());
+        assert_eq!(hold[1].label.as_ref(), "one.wav");
+        assert_eq!(hold[2].label.as_ref(), "two.wav");
+        assert_eq!(hold[3].group_label.as_deref(), Some("Built-in Sounds"));
+        assert!(hold.iter().all(|o| o.end_icon.is_none()));
+
+        let tick = sound_options(&mic, true, None, None);
+        assert_eq!(tick[0].group_label.as_deref(), Some("Custom Sounds"));
+        assert_eq!(tick[2].group_label.as_deref(), Some("Ticks"));
+        assert_eq!(
+            tick.last().unwrap().group_label.as_deref(),
+            Some("Mute sounds")
+        );
+        assert!(
+            tick.iter()
+                .all(|o| o.end_icon.as_deref() == Some("play-bold"))
+        );
     }
 
     #[test]
