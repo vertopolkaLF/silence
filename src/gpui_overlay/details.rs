@@ -4,11 +4,17 @@ use super::{
     theme::{Detail, Look, color_alpha},
 };
 use gpui::{Div, PathBuilder, canvas, div, point, prelude::*, px};
-use std::{borrow::Borrow, cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    borrow::Borrow,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
 
 const PREVIEW_PHASE: f32 = 0.3;
 // The gallery can build each of seven decorations twice to fit its tile.
 const PREVIEW_LIMIT: usize = 16;
+const PREVIEW_SHAPE_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
@@ -33,6 +39,7 @@ type Preview = Vec<Rc<Shape>>;
 
 thread_local! {
     static PREVIEWS: RefCell<VecDeque<(Geometry, Preview)>> = const { RefCell::new(VecDeque::new()) };
+    static LAST_LIVE: Cell<Option<Geometry>> = const { Cell::new(None) };
 }
 
 pub(super) fn preview(look: &Look, width: f32, height: f32, scale: f32, radius: f32) -> Div {
@@ -74,7 +81,9 @@ fn layer(
         _ => {}
     }
     let geometry = Geometry::new(look, width, height, scale, radius);
-    if let Some(phase) = live_phase {
+    if let Some(phase) = live_phase
+        && !geometry.use_live_preview()
+    {
         draw(geometry, phase, |shape| {
             let element = painted(shape, width, height, scale, look.icon);
             layer.extend(std::iter::once(element.into_any_element()));
@@ -109,6 +118,22 @@ impl Geometry {
         }
     }
 
+    fn use_live_preview(self) -> bool {
+        // Never displace gallery entries for transient sizes during a resize.
+        if LAST_LIVE.replace(Some(self)) != Some(self) {
+            return false;
+        }
+        match self.detail {
+            Detail::Blueprint => {
+                // Match draw's two grids and four corner marks before allocating any Rc.
+                (self.w as usize).div_ceil(12) + (self.h as usize).div_ceil(12) + 4
+                    <= PREVIEW_SHAPE_LIMIT
+            }
+            Detail::Cassette | Detail::Paper | Detail::Signal | Detail::Silk(true) => true,
+            _ => false,
+        }
+    }
+
     fn preview(self) -> Preview {
         PREVIEWS.with_borrow_mut(|entries| {
             if let Some((_, shapes)) = entries.iter().find(|(key, _)| *key == self) {
@@ -122,7 +147,7 @@ impl Geometry {
                 .flat_map(|s| &s.contours)
                 .map(Vec::capacity)
                 .sum();
-            if shapes.len() <= 64 && vertices <= 4096 {
+            if shapes.len() <= PREVIEW_SHAPE_LIMIT && vertices <= 4096 {
                 if entries.len() == PREVIEW_LIMIT {
                     entries.pop_front();
                 }
@@ -406,16 +431,68 @@ mod tests {
     }
 
     #[test]
-    fn live_frames_leave_preview_cache_alone() {
+    fn repeated_static_frames_match_live_drawing_at_every_sampled_phase() {
+        LAST_LIVE.set(None);
+        for detail in [
+            Detail::Blueprint,
+            Detail::Cassette,
+            Detail::Paper,
+            Detail::Signal,
+            Detail::Silk(true),
+        ] {
+            let geometry = Geometry { detail, ..RADAR };
+            assert!(!geometry.use_live_preview());
+            assert!(geometry.use_live_preview());
+            let cached = geometry.preview();
+            for phase in [0., 0.125, 0.5, 0.875, 1.] {
+                assert_eq!(cached, fresh(geometry, phase));
+            }
+            assert!(Rc::ptr_eq(&cached[0], &geometry.preview()[0]));
+            if detail == Detail::Signal {
+                assert!(cached.iter().all(|shape| shape.color.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn animated_live_frames_leave_preview_cache_alone() {
         PREVIEWS.with_borrow_mut(VecDeque::clear);
         for detail in [Detail::Radar, Detail::Terminal, Detail::Silk(false)] {
             let geometry = Geometry { detail, ..RADAR };
             let still = fresh(geometry, PREVIEW_PHASE);
             for phase in [0., 0.5, 1.] {
+                assert!(!geometry.use_live_preview());
                 assert_ne!(fresh(geometry, phase), still);
             }
         }
         PREVIEWS.with_borrow(|entries| assert!(entries.is_empty()));
+    }
+
+    #[test]
+    fn resizing_and_oversized_live_grids_bypass_previews() {
+        LAST_LIVE.set(None);
+        let grid = Geometry {
+            detail: Detail::Blueprint,
+            w: 660.,
+            h: 60.,
+            radius: 0.,
+            ..RADAR
+        };
+        for i in (0..=PREVIEW_LIMIT).rev() {
+            let resized = Geometry {
+                w: grid.w - i as f32,
+                ..grid
+            };
+            assert!(!resized.use_live_preview());
+        }
+        assert_eq!(fresh(grid, 0.).len(), PREVIEW_SHAPE_LIMIT);
+        assert!(grid.use_live_preview());
+        for (w, h) in [(661., 60.), (660., 61.), (1600., 50.)] {
+            let oversized = Geometry { w, h, ..grid };
+            assert!(fresh(oversized, 0.).len() > PREVIEW_SHAPE_LIMIT);
+            assert!(!oversized.use_live_preview());
+            assert!(!oversized.use_live_preview());
+        }
     }
 
     #[test]
