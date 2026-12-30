@@ -1024,13 +1024,6 @@ pub(crate) fn merge_volume_custom_sounds(config: &mut Config) {
     }
 }
 
-/// The volume tick resolves `custom:` ids against the shared library.
-fn volume_sound_settings(state: &AppState) -> SoundSettings {
-    let mut settings = state.volume.sound.clone();
-    settings.custom_sounds = state.sound_settings.custom_sounds.clone();
-    settings
-}
-
 fn remap_volume_tick_id(id: &str) -> &str {
     match id {
         "win31" => "square",
