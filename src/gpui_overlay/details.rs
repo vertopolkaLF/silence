@@ -159,11 +159,9 @@ fn draw(geometry: Geometry, phase: f32, mut emit: impl FnMut(Shape)) {
     let ring = |x: f32, y: f32, diameter: f32, alpha: f32| {
         let center = (x + diameter / 2., y + diameter / 2.);
         // Border strokes sit inside the bounds, like the original GPUI ring.
-        let outer = clip::polygon(clip::circle(center.0, center.1, diameter / 2.), &boundary);
-        let mut inner = clip::polygon(
-            clip::circle(center.0, center.1, (diameter / 2. - 1. / scale).max(0.)),
-            &boundary,
-        );
+        let outer = clip::clipped_circle(center, diameter / 2., &boundary);
+        let mut inner =
+            clip::clipped_circle(center, (diameter / 2. - 1. / scale).max(0.), &boundary);
         inner.reverse();
         Shape {
             contours: vec![outer, inner],

@@ -2,12 +2,14 @@
 //! GPUI's content mask clips rectangles only; rounded corners need geometry clipping.
 pub(super) type Vertex = (f32, f32);
 
+const MAX_ROUNDED_RECT_VERTICES: usize = 4 * 25;
+
 pub(super) fn rounded_rect(width: f32, height: f32, radius: f32) -> Vec<Vertex> {
     let radius = radius.max(0.).min(width / 2.).min(height / 2.);
     if radius < 0.001 {
         return vec![(0., 0.), (width, 0.), (width, height), (0., height)];
     }
-    let mut boundary = Vec::with_capacity(100);
+    let mut boundary = Vec::with_capacity(MAX_ROUNDED_RECT_VERTICES);
     for (cx, cy, start) in [
         (radius, radius, std::f32::consts::PI),
         (width - radius, radius, std::f32::consts::PI * 1.5),
@@ -35,7 +37,15 @@ fn distance(a: Vertex, b: Vertex, p: Vertex) -> f32 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
-pub(super) fn polygon(mut subject: Vec<Vertex>, boundary: &[Vertex]) -> Vec<Vertex> {
+pub(super) fn polygon(subject: Vec<Vertex>, boundary: &[Vertex]) -> Vec<Vertex> {
+    clip_polygon(subject, boundary, |_, _, _| false)
+}
+
+fn clip_polygon(
+    mut subject: Vec<Vertex>,
+    boundary: &[Vertex],
+    contains_subject: impl Fn(Vertex, Vertex, f32) -> bool,
+) -> Vec<Vertex> {
     let mut output = Vec::with_capacity(subject.len() + boundary.len());
     for index in 0..boundary.len() {
         if subject.is_empty() {
@@ -44,7 +54,8 @@ pub(super) fn polygon(mut subject: Vec<Vertex>, boundary: &[Vertex]) -> Vec<Vert
         output.clear();
         let a = boundary[index];
         let b = boundary[(index + 1) % boundary.len()];
-        if (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2) < 0.00000001 {
+        let length_sq = (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2);
+        if length_sq < 0.00000001 || contains_subject(a, b, length_sq) {
             continue;
         }
         let mut previous = *subject.last().unwrap();
@@ -69,13 +80,40 @@ pub(super) fn polygon(mut subject: Vec<Vertex>, boundary: &[Vertex]) -> Vec<Vert
     subject
 }
 
-pub(super) fn circle(cx: f32, cy: f32, radius: f32) -> Vec<Vertex> {
-    (0..192)
-        .map(|step| {
-            let angle = step as f32 / 192. * std::f32::consts::TAU;
-            (cx + radius * angle.cos(), cy + radius * angle.sin())
+pub(super) fn clipped_circle(center: Vertex, radius: f32, boundary: &[Vertex]) -> Vec<Vertex> {
+    const STEPS: usize = 192;
+    static UNIT: std::sync::LazyLock<[Vertex; STEPS]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|step| {
+            let angle = step as f32 / STEPS as f32 * std::f32::consts::TAU;
+            (angle.cos(), angle.sin())
         })
-        .collect()
+    });
+    let subject = UNIT
+        .iter()
+        .map(|&(x, y)| (center.0 + radius * x, center.1 + radius * y))
+        .collect();
+
+    // Each intersection is a convex combination, with up to three rounded
+    // operations per coordinate. Allow 8 epsilons of the coordinate scale
+    // per edge for drift in both axes, plus four such budgets for generating
+    // the circle and comparing the squared cross product near tangency.
+    let extent = boundary.iter().fold(
+        1. + center.0.abs() + center.1.abs() + radius.abs(),
+        |size, &(x, y)| size.max(x.abs()).max(y.abs()),
+    );
+    // Keep the error budget small and the squared products finite. Rounded
+    // cards have at most 100 edges and fit comfortably in exact f32 pixels.
+    if boundary.len() > MAX_ROUNDED_RECT_VERTICES || extent > 16_777_216. {
+        return polygon(subject, boundary);
+    }
+    let padding = 8. * f32::EPSILON * extent * (boundary.len() as f32 + 4.);
+    let radius_sq = (radius.abs() + padding).powi(2);
+    clip_polygon(subject, boundary, |a, b, length_sq| {
+        // d / |b - a| is the signed distance to the edge. Only skip
+        // half-planes containing the entire padded disk on the inside.
+        let d = distance(a, b, center);
+        d > 0. && d * d > radius_sq * length_sq
+    })
 }
 
 #[cfg(test)]
@@ -93,6 +131,75 @@ mod tests {
             && (x - cx).powi(2) + (y - cy).powi(2) <= r * r + 0.01
     }
 
+    fn assert_matches_full_clip((cx, cy): Vertex, radius: f32, boundary: &[Vertex]) {
+        let circle = (0..192)
+            .map(|step| {
+                let angle = step as f32 / 192. * std::f32::consts::TAU;
+                (cx + radius * angle.cos(), cy + radius * angle.sin())
+            })
+            .collect();
+        let expected = polygon(circle, boundary);
+        let actual = clipped_circle((cx, cy), radius, boundary);
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "center=({cx}, {cy}), r={radius}"
+        );
+        let bits = |(x, y): Vertex| (x.to_bits(), y.to_bits());
+        for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                bits(a),
+                bits(b),
+                "center=({cx}, {cy}), r={radius}, vertex={i}"
+            );
+        }
+    }
+
+    #[test]
+    fn radar_matches_full_clip_at_tangencies_and_across_dpi() {
+        for (w, h, r, cx) in [
+            (180., 54., 8., 23.),
+            (54., 54., 27., 27.),
+            (310., 52., 26., 155.),
+            (310., 52., 0., 23.),
+        ] {
+            let boundary = rounded_rect(w, h, r);
+            let tangent = h / 2.;
+            for radius in [0., tangent.next_down(), tangent, tangent.next_up()] {
+                assert_matches_full_clip((cx, tangent), radius, &boundary);
+            }
+            for step in 0..72 {
+                let outer = 11. + step as f32 / 72. * 32.;
+                for inset in [0., 1. / 0.82, 1., 1. / 1.5, 0.5] {
+                    assert_matches_full_clip((cx, tangent), outer - inset, &boundary);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radar_accounts_for_rounding_at_large_coordinates() {
+        // The first edge clears the ideal circle by 0.016, but vertex 9
+        // rounds outside it. A fixed 0.01 padding would skip this cut.
+        let boundary = [
+            (262_181.4, 262_134.45),
+            (262_169.78, 262_172.72),
+            (262_069.78, 262_172.72),
+            (262_081.4, 262_134.45),
+        ];
+        assert_matches_full_clip((262_144., 262_144.), 33., &boundary);
+    }
+
+    #[test]
+    fn radar_preserves_wraparound_intersections_and_degenerate_edges() {
+        let mut boundary = rounded_rect(54., 54., 0.);
+        boundary.insert(1, boundary[0]);
+        // The first vertex is inside but the closing segment crosses the top.
+        assert_matches_full_clip((27., 0.1), 12., &boundary);
+        assert_matches_full_clip((-20., -20.), 12., &boundary);
+        assert_matches_full_clip((27., 27.), 12., &[]);
+    }
+
     #[test]
     fn animated_radar_never_leaks_past_rounded_corners() {
         for (w, h) in [(54., 54.), (180., 54.)] {
@@ -102,7 +209,7 @@ mod tests {
                     let ring_radius = (22. + step as f32 / 120. * 64.) / 2.;
                     for thickness in [0., -1.] {
                         let clipped =
-                            polygon(circle(23., h / 2., ring_radius + thickness), &boundary);
+                            clipped_circle((23., h / 2.), ring_radius + thickness, &boundary);
                         assert!(clipped.iter().all(|&p| within_round_rect(p, w, h, radius)));
                     }
                 }
@@ -115,7 +222,7 @@ mod tests {
         for (w, h, cx) in [(54., 54., 27.), (180., 54., 23.)] {
             for radius in [26., 27., 28., 32.] {
                 let boundary = rounded_rect(w, h, radius);
-                let clipped = polygon(circle(cx, h / 2., 12.), &boundary);
+                let clipped = clipped_circle((cx, h / 2.), 12., &boundary);
                 assert!(
                     clipped.len() >= 3,
                     "visible ring vanished: width={w}, radius={radius}"
