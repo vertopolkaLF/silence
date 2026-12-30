@@ -108,7 +108,11 @@ fn sync_volume_input_runtime() {
             state.volume.wheel.zone,
             state.volume.wheel.app_buttons,
             state.volume.wheel.step_percent,
-            volume_sound_settings(&state),
+            SoundCue::volume_tick(
+                state.modules.volume,
+                &state.volume.sound,
+                &state.sound_settings,
+            ),
             state.volume.music.clone(),
         )
     };
@@ -139,7 +143,9 @@ fn sync_volume_input_runtime() {
     if module_on {
         // The debounced tick only plays mute_theme. Loading both sides can
         // evict an active microphone sound when all three cues are large.
-        if volume_sound.enabled && let Err(error) = load_configured_sound(&volume_sound, true) {
+        if let Some(cue) = volume_sound
+            && let Err(error) = cue.load()
+        {
             eprintln!("failed to preload volume tick: {error:#}");
         }
     } else {
@@ -611,24 +617,24 @@ fn cancel_volume_change_sound() {
 }
 
 fn play_debounced_volume_change_sound() {
-    let (module_on, muted, settings) = {
-        let state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
+    // Scheduled only for silence!'s own writes. Skip muted output even if
+    // the device was audible when the timer was armed.
+    let cue = {
+        let state = STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.output_volume.muted {
+            return;
+        }
+        SoundCue::volume_tick(
             state.modules.volume,
-            state.output_volume.muted,
-            volume_sound_settings(&state),
+            &state.volume.sound,
+            &state.sound_settings,
         )
     };
-    // Scheduled only for silence!'s own writes (wheel, media keys, other
-    // `OUTPUT_VOLUME_EVENT_CONTEXT` calls). External apps do not arm the timer.
-    // Full sample volume: the tick is there to hear the new output level, so
-    // only the system volume may scale it.
-    // The tick is `mute_theme` (the settings page picks and previews that
-    // sample). Skipped while the output is muted. Device changes never get here.
-    if !module_on || muted || !settings.enabled {
-        return;
-    }
-    if let Err(err) = play_configured_sound(&settings, true, 100) {
+    if let Some(cue) = cue
+        && let Err(err) = cue.play()
+    {
         eprintln!("failed to play volume change sound: {err:?}");
     }
 }

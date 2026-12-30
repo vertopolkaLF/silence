@@ -962,63 +962,144 @@ fn prune_finished_audio() {
     }
 }
 
-fn play_mute_sound(muted: bool) {
-    let settings = STATE.lock().unwrap().sound_settings.clone();
-    if !settings.enabled {
-        return;
+/// Everything needed after releasing STATE. Only a selected custom path is copied.
+struct SoundCue {
+    theme: &'static str,
+    custom_path: Option<PathBuf>,
+    muted: bool,
+    volume: u8,
+}
+
+impl SoundCue {
+    fn resolve(selection: &str, library: Option<&SoundSettings>, muted: bool, volume: u8) -> Self {
+        let custom_path = library
+            .and_then(|settings| custom_sound_from_selection(selection, settings))
+            .map(|sound| sound.path.clone());
+        let theme = builtin_sound_theme(selection)
+            .unwrap_or(&SOUND_THEMES[0])
+            .id;
+        Self {
+            theme,
+            custom_path,
+            muted,
+            volume: volume.min(100),
+        }
     }
-    if let Err(err) = play_configured_sound(&settings, muted, settings.volume) {
+
+    fn configured(settings: &SoundSettings, muted: bool) -> Option<Self> {
+        settings.enabled.then(|| {
+            Self::resolve(
+                sound_selection_for(settings, muted),
+                Some(settings),
+                muted,
+                settings.volume,
+            )
+        })
+    }
+
+    fn hold(settings: &SoundSettings, hold: &HoldToMuteSettings, muted: bool) -> Option<Self> {
+        if !settings.enabled || !hold.play_sounds {
+            return None;
+        }
+        let volume = hold.volume_override.unwrap_or(settings.volume);
+        let theme = if muted {
+            &hold.mute_theme_override
+        } else {
+            &hold.unmute_theme_override
+        };
+        // Explicit overrides have always been built-in themes, even for a custom: id.
+        Some(match theme {
+            Some(theme) => Self::resolve(theme, None, muted, volume),
+            None => Self::resolve(
+                sound_selection_for(settings, muted),
+                Some(settings),
+                muted,
+                volume,
+            ),
+        })
+    }
+
+    fn volume_tick(
+        module_on: bool,
+        settings: &SoundSettings,
+        library: &SoundSettings,
+    ) -> Option<Self> {
+        // Only the output volume should scale this sample. Use the shared mic library.
+        (module_on && settings.enabled)
+            .then(|| Self::resolve(&settings.mute_theme, Some(library), true, 100))
+    }
+
+    fn load(&self) -> Result<SamplesBuffer> {
+        if let Some(path) = &self.custom_path {
+            match load_custom_sound(path) {
+                Ok(sound) => return Ok(sound),
+                Err(err) => {
+                    eprintln!(
+                        "failed to load custom {} sound, falling back to theme: {err:?}",
+                        if self.muted { "mute" } else { "unmute" }
+                    );
+                }
+            }
+        }
+        load_theme_sound(self.theme, self.muted)
+    }
+
+    fn play(self) -> Result<()> {
+        play_sound_async(self.load()?, f32::from(self.volume) / 100.0);
+        Ok(())
+    }
+}
+
+fn play_mute_sound(muted: bool) {
+    let cue = SoundCue::configured(&STATE.lock().unwrap().sound_settings, muted);
+    if let Some(cue) = cue
+        && let Err(err) = cue.play()
+    {
         eprintln!("failed to play mute sound: {err:?}");
     }
 }
 
 fn play_hold_to_mute_sound(muted: bool) {
-    let (sound_settings, hold_settings) = {
+    let cue = {
         let state = STATE.lock().unwrap();
-        (state.sound_settings.clone(), state.hold_to_mute.clone())
+        SoundCue::hold(&state.sound_settings, &state.hold_to_mute, muted)
     };
-    if !sound_settings.enabled || !hold_settings.play_sounds {
-        return;
-    }
-
-    let volume = hold_settings
-        .volume_override
-        .unwrap_or(sound_settings.volume)
-        .min(100);
-    let result = if muted {
-        if let Some(theme) = hold_settings.mute_theme_override.as_deref() {
-            play_theme_sound(theme, muted, volume)
-        } else {
-            play_configured_sound(&sound_settings, muted, volume)
-        }
-    } else if let Some(theme) = hold_settings.unmute_theme_override.as_deref() {
-        play_theme_sound(theme, muted, volume)
-    } else {
-        play_configured_sound(&sound_settings, muted, volume)
-    };
-
-    if let Err(err) = result {
+    if let Some(cue) = cue
+        && let Err(err) = cue.play()
+    {
         eprintln!("failed to play hold-to-mute sound: {err:?}");
     }
 }
 
 fn play_auto_mute_sound() {
-    let (sound_settings, auto_mute) = {
+    let cue = {
         let state = STATE.lock().unwrap();
-        (state.sound_settings.clone(), state.auto_mute.clone())
+        if !state.auto_mute.play_sounds {
+            return;
+        }
+        SoundCue::configured(&state.sound_settings, true)
     };
-    if !sound_settings.enabled || !auto_mute.play_sounds {
-        return;
-    }
-
-    if let Err(err) = play_configured_sound(&sound_settings, true, sound_settings.volume) {
+    if let Some(cue) = cue
+        && let Err(err) = cue.play()
+    {
         eprintln!("failed to play auto-mute sound: {err:?}");
     }
 }
 
 pub fn preview_sound(selection: &str, muted: bool, volume: u8) -> Result<u64> {
-    let settings = STATE.lock().unwrap().sound_settings.clone();
-    play_preview_sound_selection(selection, &settings, muted, volume)
+    let cue = {
+        let state = STATE.lock().unwrap();
+        SoundCue::resolve(selection, Some(&state.sound_settings), muted, volume)
+    };
+    let sound = cue.load()?;
+    let volume = f32::from(cue.volume) / 100.0;
+    let mut audio = AUDIO_ENGINE.lock().unwrap();
+    if audio.is_none() {
+        *audio = Some(AudioEngine::new()?);
+    }
+    let engine = audio.as_mut().expect("audio engine initialized");
+    let duration = engine.play_preview_sound(sound, volume)?;
+    Ok(duration.as_millis().max(1) as u64)
 }
 
 pub fn stop_preview_sound() {
@@ -1104,28 +1185,13 @@ pub fn sound_selection_label<'a>(selection: &str, settings: &'a SoundSettings) -
 }
 
 fn prime_sound_assets(settings: &SoundSettings) {
-    if !settings.enabled {
-        return;
-    }
-
     for muted in [true, false] {
-        if let Err(err) = load_configured_sound(settings, muted) {
+        if let Some(cue) = SoundCue::configured(settings, muted)
+            && let Err(err) = cue.load()
+        {
             eprintln!("failed to preload sound asset: {err:?}");
         }
     }
-}
-
-fn load_configured_sound(settings: &SoundSettings, muted: bool) -> Result<SamplesBuffer> {
-    load_sound_selection(sound_selection_for(settings, muted), settings, muted)
-}
-
-fn play_configured_sound(settings: &SoundSettings, muted: bool, volume: u8) -> Result<()> {
-    play_sound_selection(
-        sound_selection_for(settings, muted),
-        settings,
-        muted,
-        volume,
-    )
 }
 
 fn sound_selection_for(settings: &SoundSettings, muted: bool) -> &str {
@@ -1134,55 +1200,6 @@ fn sound_selection_for(settings: &SoundSettings, muted: bool) -> &str {
     } else {
         settings.unmute_theme.as_str()
     }
-}
-
-fn play_sound_selection(
-    selection: &str,
-    settings: &SoundSettings,
-    muted: bool,
-    volume: u8,
-) -> Result<()> {
-    let volume = f32::from(volume.min(100)) / 100.0;
-    let sound = load_sound_selection(selection, settings, muted)?;
-    play_sound_async(sound, volume);
-    Ok(())
-}
-
-fn play_preview_sound_selection(
-    selection: &str,
-    settings: &SoundSettings,
-    muted: bool,
-    volume: u8,
-) -> Result<u64> {
-    let volume = f32::from(volume.min(100)) / 100.0;
-    let sound = load_sound_selection(selection, settings, muted)?;
-    let mut audio = AUDIO_ENGINE.lock().unwrap();
-    if audio.is_none() {
-        *audio = Some(AudioEngine::new()?);
-    }
-    let engine = audio.as_mut().expect("audio engine initialized");
-    let duration = engine.play_preview_sound(sound, volume)?;
-    Ok(duration.as_millis().max(1) as u64)
-}
-
-fn load_sound_selection(
-    selection: &str,
-    settings: &SoundSettings,
-    muted: bool,
-) -> Result<SamplesBuffer> {
-    if let Some(custom_sound) = custom_sound_from_selection(selection, settings) {
-        match load_custom_sound(custom_sound) {
-            Ok(sound) => return Ok(sound),
-            Err(err) => {
-                eprintln!(
-                    "failed to load custom {} sound, falling back to theme: {err:?}",
-                    if muted { "mute" } else { "unmute" }
-                );
-            }
-        }
-    }
-
-    load_theme_sound(theme_from_selection(selection), muted)
 }
 
 fn custom_sound_from_selection<'a>(
@@ -1201,14 +1218,6 @@ fn custom_sound_value(id: &str) -> String {
     format!("custom:{id}")
 }
 
-fn theme_from_selection(selection: &str) -> &str {
-    if custom_sound_id(selection).is_some() {
-        SOUND_THEMES[0].id
-    } else {
-        selection
-    }
-}
-
 fn load_theme_sound(theme: &str, muted: bool) -> Result<SamplesBuffer> {
     let file = sound_file_name(theme, muted);
     if let Some(bytes) = sound_asset_bytes(&file) {
@@ -1219,9 +1228,9 @@ fn load_theme_sound(theme: &str, muted: bool) -> Result<SamplesBuffer> {
     load_decoded_sound(file, &path)
 }
 
-fn load_custom_sound(custom_sound: &CustomSound) -> Result<SamplesBuffer> {
-    let cache_key = custom_sound_cache_key(&custom_sound.path)?;
-    load_decoded_sound(cache_key, &custom_sound.path)
+fn load_custom_sound(path: &Path) -> Result<SamplesBuffer> {
+    let cache_key = custom_sound_cache_key(path)?;
+    load_decoded_sound(cache_key, path)
 }
 
 fn load_decoded_sound(cache_key: String, path: &Path) -> Result<SamplesBuffer> {
@@ -1244,13 +1253,6 @@ fn load_decoded_sound_bytes(cache_key: String, bytes: &'static [u8]) -> Result<S
 
     let engine = audio.as_mut().expect("audio engine initialized");
     engine.decoded_sound(cache_key, || Ok(bytes))
-}
-
-fn play_theme_sound(theme: &str, muted: bool, volume: u8) -> Result<()> {
-    let volume = f32::from(volume.min(100)) / 100.0;
-    let sound = load_theme_sound(theme, muted)?;
-    play_sound_async(sound, volume);
-    Ok(())
 }
 
 fn sound_file_name(theme: &str, muted: bool) -> String {
@@ -1762,6 +1764,112 @@ fn normalize_audio_device_name_display(mode: &str) -> &'static str {
         AUDIO_DEVICE_NAME_SYSTEM => AUDIO_DEVICE_NAME_SYSTEM,
         AUDIO_DEVICE_NAME_BOTH => AUDIO_DEVICE_NAME_BOTH,
         _ => AUDIO_DEVICE_NAME_PRETTY,
+    }
+}
+
+#[cfg(test)]
+mod sound_cue_tests {
+    use super::*;
+
+    fn custom(id: &str, file: &str) -> CustomSound {
+        CustomSound {
+            id: id.into(),
+            path: file.into(),
+            original_file_name: file.into(),
+        }
+    }
+
+    #[test]
+    fn configured_cues_keep_only_the_first_exact_match_and_its_fallback() {
+        let settings = SoundSettings {
+            mute_theme: "blob".into(),
+            unmute_theme: "custom:id".into(),
+            custom_sounds: vec![custom("id", "first.wav"), custom("id", "second.wav")],
+            volume: 37,
+            ..Default::default()
+        };
+        let mute = SoundCue::configured(&settings, true).unwrap();
+        let unmute = SoundCue::configured(&settings, false).unwrap();
+        drop(settings);
+        assert_eq!((mute.theme, mute.muted, mute.volume), ("blob", true, 37));
+        assert!(mute.custom_path.is_none());
+        assert!(!unmute.muted);
+        assert_eq!(unmute.custom_path.as_deref(), Some(Path::new("first.wav")));
+        assert_eq!(unmute.theme, SOUND_THEMES[0].id);
+    }
+
+    #[test]
+    fn preview_ignores_enabled_and_does_not_normalize_custom_ids() {
+        let settings = SoundSettings {
+            enabled: false,
+            custom_sounds: vec![custom("", "empty.wav"), custom("a:b", "colon.wav")],
+            ..Default::default()
+        };
+        assert!(SoundCue::configured(&settings, true).is_none());
+        assert!(SoundCue::hold(&settings, &HoldToMuteSettings::default(), true).is_none());
+        for (selection, file) in [("custom:", "empty.wav"), ("custom:a:b", "colon.wav")] {
+            let cue = SoundCue::resolve(selection, Some(&settings), false, 255);
+            assert_eq!(cue.custom_path.as_deref(), Some(Path::new(file)));
+            assert_eq!(cue.volume, 100);
+        }
+        for selection in ["custom:missing", "custom:a:b ", "CUSTOM:", "unknown"] {
+            let cue = SoundCue::resolve(selection, Some(&settings), true, 0);
+            assert!(cue.custom_path.is_none());
+            assert_eq!(cue.theme, SOUND_THEMES[0].id);
+            assert_eq!(cue.volume, 0);
+        }
+    }
+
+    #[test]
+    fn hold_overrides_are_directional_and_builtin_only() {
+        let settings = SoundSettings {
+            unmute_theme: "custom:id".into(),
+            custom_sounds: vec![custom("id", "shared.wav")],
+            ..Default::default()
+        };
+        let mut hold = HoldToMuteSettings {
+            mute_theme_override: Some("ding".into()),
+            volume_override: Some(150),
+            ..Default::default()
+        };
+        let mute = SoundCue::hold(&settings, &hold, true).unwrap();
+        assert_eq!((mute.theme, mute.volume), ("ding", 100));
+        let release = SoundCue::hold(&settings, &hold, false).unwrap();
+        assert_eq!(
+            release.custom_path.as_deref(),
+            Some(Path::new("shared.wav"))
+        );
+        assert_eq!(release.volume, 100);
+        hold.unmute_theme_override = Some("custom:id".into());
+        hold.volume_override = None;
+        let release = SoundCue::hold(&settings, &hold, false).unwrap();
+        assert!(release.custom_path.is_none());
+        assert_eq!(release.theme, SOUND_THEMES[0].id);
+        assert_eq!(release.volume, settings.volume);
+        hold.play_sounds = false;
+        assert!(SoundCue::hold(&settings, &hold, true).is_none());
+    }
+
+    #[test]
+    fn volume_tick_uses_shared_library_and_full_level_independently_of_mic() {
+        let library = SoundSettings {
+            enabled: false,
+            custom_sounds: vec![custom("id", "shared.wav")],
+            ..Default::default()
+        };
+        let mut tick = SoundSettings {
+            mute_theme: "custom:id".into(),
+            custom_sounds: vec![custom("id", "local.wav")],
+            volume: 0,
+            ..Default::default()
+        };
+        let cue = SoundCue::volume_tick(true, &tick, &library).unwrap();
+        assert!(cue.muted);
+        assert_eq!(cue.volume, 100);
+        assert_eq!(cue.custom_path.as_deref(), Some(Path::new("shared.wav")));
+        assert!(SoundCue::volume_tick(false, &tick, &library).is_none());
+        tick.enabled = false;
+        assert!(SoundCue::volume_tick(true, &tick, &library).is_none());
     }
 }
 
