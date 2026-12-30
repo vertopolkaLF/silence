@@ -2085,7 +2085,7 @@ pub(crate) fn indicator_device_options(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DeviceEntry, HashMap, Rename, audio_devices, retain_device_rows};
 
     #[test]
     fn retains_rename_drafts_on_both_tabs_until_devices_disappear() {
