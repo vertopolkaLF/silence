@@ -161,7 +161,7 @@ pub(super) enum Shadow {
     Halo(Rgba, f32),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Detail {
     None,
     Terminal,

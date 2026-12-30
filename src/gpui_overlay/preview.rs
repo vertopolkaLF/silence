@@ -153,7 +153,7 @@ pub(crate) fn mic(
             contents = contents.child(glow);
         }
         contents = contents
-            .child(details::render(&look, width, height, scale, 1., 0.3, radius))
+            .child(details::preview(&look, width, height, scale, radius))
             .child(content_row(&look, width, scale, height, radius, 1., true, window));
     }
     card = card.child(contents);

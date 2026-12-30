@@ -176,13 +176,11 @@ fn meter(chrome: &VolumeChrome, glyph: &str, percent: u8, scale: f32, window: &W
         );
     }
     if !matches!(chrome.detail, Detail::None) {
-        contents = contents.child(details::render(
+        contents = contents.child(details::preview(
             &detail_look(chrome),
             width,
             height,
             scale,
-            1.0,
-            0.3,
             radius,
         ));
     }
