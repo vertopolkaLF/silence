@@ -751,6 +751,34 @@ pub fn open_external(target: &str) -> Result<()> {
     Ok(())
 }
 
+fn unchanged_tracked_hotkeys<'new, 'id>(
+    old: &[HotkeyBinding],
+    new: &'new [HotkeyBinding],
+    tracked: impl Iterator<Item = &'id String>,
+) -> HashSet<&'new String> {
+    let mut old_by_id: HashMap<_, Vec<_>> = tracked.map(|id| (id, Vec::new())).collect();
+    if old_by_id.is_empty() {
+        return HashSet::new();
+    }
+
+    // IDs can repeat on either side. Any matching pair keeps the entire ID live.
+    for binding in old {
+        if let Some(candidates) = old_by_id.get_mut(&binding.id) {
+            candidates.push(binding);
+        }
+    }
+    new.iter()
+        .filter(|binding| {
+            old_by_id.get(&binding.id).is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|old| old.same_action_and_input(binding))
+            })
+        })
+        .map(|binding| &binding.id)
+        .collect()
+}
+
 pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     let mut state = STATE.lock().unwrap();
     if state.modules.volume != config.modules.volume
@@ -780,17 +808,16 @@ pub(crate) fn apply_live_config(config: &Config, modified: Option<SystemTime>) {
     let mut holds_to_release = Vec::new();
     // Keep active holds and their key-up tracking across unrelated edits or a recorder pause.
     if state.hotkeys != config.hotkeys {
-        let unchanged: HashSet<_> = state
-            .hotkeys
+        let tracked = state
+            .hotkeys_down
             .iter()
-            .filter(|old| {
-                config
-                    .hotkeys
-                    .iter()
-                    .any(|new| old.same_action_and_input(new))
-            })
-            .map(|binding| binding.id.clone())
-            .collect();
+            .chain(&state.keyboard_holds_released)
+            .chain(&state.gamepad_hotkeys_down)
+            .chain(state.active_hold_hotkeys.iter().map(|hold| &hold.id))
+            .chain(state.active_deafen_holds.iter().map(|hold| &hold.id))
+            .chain(state.active_output_duck_holds.iter().map(|hold| &hold.id))
+            .chain(state.active_mic_listen_holds.iter().map(|hold| &hold.id));
+        let unchanged = unchanged_tracked_hotkeys(&state.hotkeys, &config.hotkeys, tracked);
         state.hotkeys_down.retain(|id| unchanged.contains(id));
         state
             .keyboard_holds_released
@@ -1114,6 +1141,68 @@ fn app_config_dir() -> Result<PathBuf> {
 
 fn config_modified_time() -> Option<SystemTime> {
     config_path().ok()?.metadata().ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod live_hotkey_tests {
+    use super::*;
+
+    fn binding(id: &str, vk: u32) -> HotkeyBinding {
+        HotkeyBinding {
+            id: id.into(),
+            shortcut: Shortcut {
+                vk,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn any_matching_duplicate_preserves_a_tracked_id_even_after_renaming() {
+        let old = [
+            binding("a", 1),
+            binding("a", 2),
+            binding("a", 3),
+            binding("b", 4),
+        ];
+        let mut new = [
+            binding("b", 4),
+            binding("a", 5),
+            binding("a", 2),
+            binding("a", 6),
+        ];
+        new[2].target_name = Some("Renamed".into());
+        new[2].target_2_name = Some("Also renamed".into());
+        let tracked = [&old[0].id, &old[1].id];
+        assert_eq!(
+            unchanged_tracked_hotkeys(&old, &new, tracked.into_iter()),
+            HashSet::from([&new[2].id])
+        );
+        assert!(unchanged_tracked_hotkeys(&old, &new, std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn changed_removed_and_new_bindings_do_not_inherit_key_state() {
+        let old = [
+            "action", "key", "pad", "mods", "target", "target2", "removed",
+        ]
+        .map(|id| binding(id, 1));
+        let mut new = old.clone();
+        new[0].action = HotkeyAction::HoldToMute;
+        new[1].shortcut.vk = 2;
+        new[2].gamepad = Some(GamepadShortcut {
+            inputs: vec![GamepadInput::Button {
+                button: GamepadButton::South,
+            }],
+        });
+        new[3].ignore_modifiers = true;
+        new[4].target = Some("mic".into());
+        new[5].target_2 = Some("speaker".into());
+        new[6].id = "added".into();
+        let tracked = old.iter().chain(&new).map(|binding| &binding.id);
+        assert!(unchanged_tracked_hotkeys(&old, &new, tracked).is_empty());
+    }
 }
 
 #[cfg(test)]
