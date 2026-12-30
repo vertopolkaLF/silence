@@ -381,19 +381,109 @@ fn load_config() -> Result<Config> {
     parse_config_content(&content)
 }
 
+#[derive(Default)]
+struct ConfigFields {
+    hotkeys: bool,
+    modules: bool,
+    volume: bool,
+}
+
+// IgnoredAny skips number range, Unicode and recursion checks. The old Value
+// probe lost *all* field markers on those errors, even when Config succeeded.
+// Use deserialize_any at every depth, retaining only the outer object's keys.
+impl<'de> Deserialize<'de> for ConfigFields {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self::default())
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ConfigFields {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(mut self, mut map: M) -> Result<Self, M::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Field {
+            Hotkeys,
+            Modules,
+            Volume,
+            #[serde(rename = "$serde_json::private::RawValue")]
+            RawValue,
+            #[serde(other)]
+            Other,
+        }
+
+        while let Some(key) = map.next_key::<Field>()? {
+            match key {
+                Field::Hotkeys => self.hotkeys = true,
+                Field::Modules => self.modules = true,
+                Field::Volume => self.volume = true,
+                // With raw_value enabled, Value can reinterpret this object.
+                Field::RawValue => return Err(serde::de::Error::custom("raw JSON object")),
+                Field::Other => {}
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
+fn config_fields(content: &str) -> Option<ConfigFields> {
+    if let Ok(fields) = serde_json::from_str::<ConfigFields>(content)
+        && (fields.modules || fields.volume)
+    {
+        return Some(fields);
+    }
+
+    // Keep the original check for every possible v2 backup and probe failure.
+    let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
+    let object = value.as_object()?;
+    Some(ConfigFields {
+        hotkeys: object.contains_key("hotkeys"),
+        modules: object.contains_key("modules"),
+        volume: object.contains_key("volume"),
+    })
+}
+
 fn parse_config_content(content: &str) -> Result<Config> {
-    let raw = serde_json::from_str::<serde_json::Value>(&content).ok();
-    let has_key = |key: &str| {
-        raw.as_ref()
-            .and_then(|value| value.as_object())
-            .is_some_and(|object| object.contains_key(key))
-    };
-    let has_hotkeys = has_key("hotkeys");
-    let has_modules = has_key("modules");
-    let mut config: Config = serde_json::from_str(&content)?;
+    let mut config: Config = serde_json::from_str(content)?;
+    let fields = config_fields(content).unwrap_or_default();
     // Configs from before the volume module: keep existing output/volume
     // hotkeys working by turning the volume module on for their owners.
-    if !has_modules
+    if !fields.modules
         && config
             .hotkeys
             .iter()
@@ -404,7 +494,7 @@ fn parse_config_content(content: &str) -> Result<Config> {
     if !config.modules.microphone && !config.modules.volume {
         config.modules.microphone = true;
     }
-    if !has_hotkeys {
+    if !fields.hotkeys {
         config.hotkeys = vec![HotkeyBinding {
             shortcut: config.shortcut.clone(),
             ..HotkeyBinding::default()
@@ -1087,12 +1177,7 @@ pub(crate) fn has_v2_config_backup() -> bool {
 }
 
 fn is_v2_config_json(content: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return false;
-    };
-    value.as_object().is_some_and(|object| {
-        !object.contains_key("modules") && !object.contains_key("volume")
-    })
+    config_fields(content).is_some_and(|fields| !fields.modules && !fields.volume)
 }
 
 fn backup_v2_config_if_needed(config_path: &Path, backup_path: &Path) -> Result<bool> {
@@ -1440,6 +1525,91 @@ mod runtime_config_file_tests {
                 expected.len(),
                 times[times.len() / 2],
                 times[times.len() * 9 / 10]
+            );
+        }
+    }
+
+    #[test]
+    fn config_markers_match_value_for_legacy_and_unusual_json() {
+        fn check(content: &str) {
+            let value = serde_json::from_str::<serde_json::Value>(content).ok();
+            let object = value.as_ref().and_then(|v| v.as_object());
+            let expected = object.map(|o| {
+                (
+                    o.contains_key("hotkeys"),
+                    o.contains_key("modules"),
+                    o.contains_key("volume"),
+                )
+            });
+            let actual = config_fields(content).map(|f| (f.hotkeys, f.modules, f.volume));
+            assert_eq!(actual, expected, "{content}");
+            assert_eq!(
+                is_v2_config_json(content),
+                matches!(expected, Some((_, false, false))),
+                "{content}"
+            );
+        }
+
+        for json in [
+            "null",
+            r#"[{"modules":{}}]"#,
+            r#"{"other":[{"modules":null,"volume":{},"hotkeys":[]}]}"#,
+            r#"{"mod\u0075les":null,"hotkeys":[],"modules":false}"#,
+            r#"{"vol\u0075me":null,"hotkeys":null,"hotkeys":[]}"#,
+            r#"{"unknown":1e999}"#,
+            r#"{"modules":{},"unknown":{"bad":"\uD800"}}"#,
+            r#"{"modules":{},"unknown":1e999,"unknown":0}"#,
+            r#"{"modules":{},"other":{"\u0024serde_json::private::RawValue":"bad"}}"#,
+            r#"{"$serde_json::private::RawValue":"{\"volume\":{}}"}"#,
+            r#"{"modules":{},"unfinished":["#,
+            r#"{"hotkeys":[]} trailing"#,
+        ] {
+            check(json);
+        }
+        for depth in [126, 127, 256] {
+            let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            check(&format!(r#"{{"extra":{nested}}}"#));
+            check(&format!(
+                r#"{{"modules":{{}},"hotkeys":[],"extra":{nested}}}"#
+            ));
+        }
+    }
+
+    #[test]
+    fn hotkey_migration_uses_only_valid_top_level_markers() {
+        let parse = |json| parse_config_content(json).unwrap();
+        let nested = parse(r#"{"volume":{},"extra":{"hotkeys":[]}}"#);
+        assert_eq!(nested.hotkeys.len(), 1);
+        assert_eq!(nested.hotkeys[0].shortcut, nested.shortcut);
+        assert!(
+            parse(r#"{"hot\u006beys":[],"modules":{}}"#)
+                .hotkeys
+                .is_empty()
+        );
+        let old = parse(r#"{"hotkeys":[{"action":"SetVolume"}],"extra":{"modules":{}}}"#);
+        assert!(old.modules.volume);
+        let new = parse(r#"{"hotkeys":[{"action":"SetVolume"}],"mod\u0075les":{}}"#);
+        assert!(!new.modules.volume);
+
+        // Config tolerates the unknown value, but Value discarded both markers.
+        let invalid = parse(r#"{"hotkeys":[{"action":"SetVolume"}],"modules":{},"extra":1e999}"#);
+        assert!(invalid.modules.volume);
+        assert_eq!(invalid.hotkeys[0].action, HotkeyAction::ToggleMute);
+    }
+
+    #[test]
+    fn config_parse_preserves_typed_errors() {
+        for json in [
+            r#"{"hotkeys":null}"#,
+            r#"{"modules":null}"#,
+            r#"{"hotkeys":[],"hot\u006beys":[]}"#,
+            r#"{"modules":{},"modules":{}}"#,
+            r#"{"hotkeys":[],"extra":}"#,
+        ] {
+            let expected = serde_json::from_str::<Config>(json).unwrap_err();
+            assert_eq!(
+                parse_config_content(json).unwrap_err().to_string(),
+                expected.to_string()
             );
         }
     }
