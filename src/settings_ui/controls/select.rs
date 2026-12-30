@@ -130,6 +130,8 @@ struct State {
     scroll: ScrollHandle,
     query: SharedString,
     highlighted: usize,
+    // An arrow or search edit already positioned the cursor before the open render.
+    highlighted_early: bool,
     highlighted_child: usize,
     center_pending: bool,
     open: bool,
@@ -271,9 +273,64 @@ fn selected_index(options: &[SelectOption], value: &SharedString) -> usize {
     options.iter().position(|o| &o.value == value).unwrap_or(0)
 }
 
+fn filter_options(options: &[SelectOption], query: &str) -> Vec<SelectOption> {
+    let needle = query.trim().to_lowercase();
+    options
+        .iter()
+        .filter(|o| {
+            needle.is_empty()
+                || o.label.to_lowercase().contains(&needle)
+                || o.value.to_lowercase().contains(&needle)
+                || o.detail
+                    .as_ref()
+                    .is_some_and(|d| d.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect()
+}
+
+fn pending_options(
+    items: &Rc<Vec<SelectOption>>,
+    value: &SharedString,
+    query: &str,
+    highlighted_early: bool,
+    highlighted: &mut usize,
+) -> Rc<Vec<SelectOption>> {
+    if !highlighted_early {
+        *highlighted = selected_index(items, value);
+    }
+    if query.is_empty() {
+        items.clone()
+    } else {
+        Rc::new(filter_options(items, query))
+    }
+}
+
 #[cfg(test)]
 mod menu_tests {
-    use super::{Duration, SelectOption, selected_index, show_menu};
+    use super::{Duration, Rc, SelectOption, pending_options, selected_index, show_menu};
+
+    #[test]
+    fn early_keys_use_full_selection_then_keep_navigation_and_search() {
+        let items = Rc::new(vec![
+            SelectOption::new("a", "First"),
+            SelectOption::new("b", "Second"),
+            SelectOption::new("c", "Last"),
+        ]);
+        let current = "c".into();
+        let mut index = 0;
+        let full = pending_options(&items, &current, "", false, &mut index);
+        assert_eq!(full[index].value, current);
+        for moved in [0, 1] {
+            index = moved;
+            let menu = pending_options(&items, &current, "", true, &mut index);
+            assert_eq!(menu[index], items[moved]);
+        }
+        index = 0;
+        let found = pending_options(&items, &current, " SECOND ", true, &mut index);
+        assert_eq!(found[index], items[1]);
+        assert!(pending_options(&items, &current, "absent", true, &mut index).is_empty());
+    }
 
     #[test]
     fn menu_needs_all_options_until_closing_finishes() {
@@ -335,6 +392,7 @@ pub(crate) fn select(
             scroll: ScrollHandle::new(),
             query: "".into(),
             highlighted: 0,
+            highlighted_early: false,
             highlighted_child: 0,
             center_pending: true,
             open: false,
@@ -354,7 +412,7 @@ pub(crate) fn select(
     let previous = state.read(cx);
     let value = previous.preview_origin.clone().unwrap_or(value);
     let show_menu = show_menu(open, previous.open, previous.closing.map(|t| t.elapsed()));
-    let trigger_only = !show_menu && !options.searchable;
+    let trigger_only = !show_menu;
     if let Some(build) = &options.option_builder {
         options.options = build(app, trigger_only.then_some(value.as_ref()));
     }
@@ -364,7 +422,9 @@ pub(crate) fn select(
         if s.open != open {
             s.open = open;
             if open {
-                s.highlighted = selected;
+                if !s.highlighted_early {
+                    s.highlighted = selected;
+                }
                 s.closing = None;
                 s.menu_height = None;
                 s.center_pending = true;
@@ -389,20 +449,7 @@ pub(crate) fn select(
     let callback: Callback = Rc::new(on_change);
     let preview_callback = options.on_preview.clone();
     let query = state.read(cx).query.clone();
-    let needle = query.trim().to_lowercase();
-    let filtered = options
-        .options
-        .iter()
-        .filter(|o| {
-            needle.is_empty()
-                || o.label.to_lowercase().contains(&needle)
-                || o.value.to_lowercase().contains(&needle)
-                || o.detail
-                    .as_ref()
-                    .is_some_and(|d| d.to_lowercase().contains(&needle))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let filtered = filter_options(&options.options, &query);
     let highlighted = state
         .read(cx)
         .highlighted
@@ -410,7 +457,33 @@ pub(crate) fn select(
     let search_state = state.clone();
     let search_id = id.clone();
     let search_callback = callback.clone();
-    let search_filtered = filtered.clone();
+    // The trigger and the search field may both receive keys before the
+    // first open render. Resolve the full selection once across both paths.
+    let pending_builder = options.option_builder.take().filter(|_| trigger_only);
+    let rendered = Rc::new(if pending_builder.is_some() {
+        Vec::new()
+    } else {
+        filtered.clone()
+    });
+    let pending_menu = std::cell::OnceCell::new();
+    let pending_state = state.clone();
+    let pending_value = value.clone();
+    let key_options = Rc::new(move |app: &SettingsApp, cx: &mut Context<SettingsApp>| {
+        let Some(build) = &pending_builder else {
+            return rendered.clone();
+        };
+        let items = pending_menu.get_or_init(|| Rc::new(build(app, None)));
+        pending_state.update(cx, |s, _| {
+            pending_options(
+                items,
+                &pending_value,
+                &s.query,
+                s.highlighted_early,
+                &mut s.highlighted,
+            )
+        })
+    });
+    let search_options = key_options.clone();
     let search_preview = preview_callback.clone();
     let search_value = value.clone();
     let search = text_input(
@@ -430,17 +503,20 @@ pub(crate) fn select(
                 search_state.update(cx, |s, cx| {
                     s.query = query;
                     s.highlighted = 0;
+                    s.highlighted_early = !s.open;
                     s.center_pending = true;
                     cx.notify();
                 });
                 cx.notify();
             }
             TextInputEvent::Down | TextInputEvent::Up => {
+                let search_filtered = search_options(app, cx);
                 if search_filtered.is_empty() {
                     return;
                 }
                 let down = matches!(event, TextInputEvent::Down);
                 let highlighted = search_state.update(cx, |s, cx| {
+                    s.highlighted_early = !s.open;
                     s.highlighted = if down {
                         (s.highlighted + 1) % search_filtered.len()
                     } else {
@@ -462,6 +538,7 @@ pub(crate) fn select(
                 cx.notify();
             }
             TextInputEvent::Enter(_) => {
+                let search_filtered = search_options(app, cx);
                 if let Some(option) = search_filtered.get(
                     search_state
                         .read(cx)
@@ -769,9 +846,6 @@ pub(crate) fn select(
     let key_state = state.clone();
     let key_callback = callback.clone();
     let key_search = search.clone();
-    let key_filtered = filtered.clone();
-    let pending_builder = options.option_builder.take().filter(|_| trigger_only);
-    let pending_menu = std::cell::OnceCell::new();
     let key_preview = preview_callback.clone();
     let key_value = value.clone();
     let click_preview = preview_callback.clone();
@@ -781,16 +855,6 @@ pub(crate) fn select(
                 return;
             }
             let opened = app.open_select.as_ref() == Some(&key_id);
-            // A second key can arrive after opening but before the next render.
-            // Navigate the full menu from the real selection even in that gap.
-            let key_filtered = match &pending_builder {
-                Some(build) if opened => pending_menu.get_or_init(|| {
-                    let items = build(app, None);
-                    key_state.update(cx, |s, _| s.highlighted = selected_index(&items, &key_value));
-                    items
-                }),
-                _ => &key_filtered,
-            };
             match event.keystroke.key.as_str() {
                 "tab" if opened => {
                     close(app, &key_state, &key_id, key_preview.as_ref(), window, cx);
@@ -805,6 +869,7 @@ pub(crate) fn select(
                     key_state.update(cx, |s, cx| {
                         s.query = "".into();
                         s.highlighted = selected;
+                        s.highlighted_early = false;
                         cx.notify();
                     });
                     if searchable {
@@ -813,6 +878,7 @@ pub(crate) fn select(
                     cx.notify();
                 }
                 "enter" | "space" if opened => {
+                    let key_filtered = key_options(app, cx);
                     if let Some(option) = key_filtered.get(
                         key_state
                             .read(cx)
@@ -824,8 +890,13 @@ pub(crate) fn select(
                         key_callback(app, option.value.clone(), window, cx);
                     }
                 }
-                "up" | "down" if opened && !key_filtered.is_empty() => {
+                "up" | "down" if opened => {
+                    let key_filtered = key_options(app, cx);
+                    if key_filtered.is_empty() {
+                        return;
+                    }
                     let highlighted = key_state.update(cx, |s, cx| {
+                        s.highlighted_early = !s.open;
                         s.highlighted = if event.keystroke.key == "down" {
                             (s.highlighted + 1) % key_filtered.len()
                         } else {
@@ -861,6 +932,7 @@ pub(crate) fn select(
                 click_state.update(cx, |s, cx| {
                     s.query = "".into();
                     s.highlighted = selected;
+                    s.highlighted_early = false;
                     cx.notify();
                 });
                 if searchable {
