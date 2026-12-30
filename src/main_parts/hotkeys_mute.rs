@@ -131,6 +131,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 fn keyboard_release_actions(state: &mut AppState, vk: u32) -> (Vec<HotkeyRequest>, bool, bool) {
+    if state.shortcut.vk == vk {
+        state.shortcut_down = false;
+    }
+    if state.hotkeys_down.is_empty() {
+        return (Vec::new(), false, false);
+    }
+
     let mut actions = Vec::new();
     let mut claimed = false;
     let mut suppress_key = false;
@@ -174,9 +181,6 @@ fn keyboard_release_actions(state: &mut AppState, vk: u32) -> (Vec<HotkeyRequest
                 id: hotkey.id.clone(),
             });
         }
-    }
-    if state.shortcut.vk == vk {
-        state.shortcut_down = false;
     }
     (actions, claimed, suppress_key)
 }
@@ -266,6 +270,38 @@ mod keyboard_hold_release_tests {
             hotkeys_down: HashSet::from(["push-to-talk".into()]),
             ..AppState::default()
         }
+    }
+
+    #[test]
+    fn idle_keyup_only_clears_the_matching_shortcut() {
+        let mut state = held_alt_space(false);
+        state.hotkeys_down.clear();
+        state.shortcut.vk = 0x20;
+        state.shortcut_down = true;
+
+        let (actions, claimed, suppressed) = keyboard_release_actions(&mut state, 0x41);
+        assert!(actions.is_empty() && !claimed && !suppressed);
+        assert!(state.shortcut_down);
+
+        let (actions, claimed, suppressed) = keyboard_release_actions(&mut state, 0x20);
+        assert!(actions.is_empty() && !claimed && !suppressed);
+        assert!(!state.shortcut_down);
+    }
+
+    #[test]
+    fn mouse_hold_releases_once_on_the_matching_button() {
+        let mut state = held_alt_space(false);
+        let shortcut = &mut state.hotkeys[0].shortcut;
+        shortcut.alt = false;
+        shortcut.vk = 0;
+        shortcut.mouse_buttons = vec![VK_XBUTTON1];
+
+        assert!(mouse_release_actions(&mut state, VK_XBUTTON2).is_empty());
+        assert!(state.hotkeys_down.contains("push-to-talk"));
+        let actions = mouse_release_actions(&mut state, VK_XBUTTON1);
+        assert!(matches!(actions.as_slice(), [HotkeyRequest::ReleaseHold { id }] if id == "push-to-talk"));
+        assert!(state.hotkeys_down.is_empty());
+        assert!(mouse_release_actions(&mut state, VK_XBUTTON1).is_empty());
     }
 
     #[test]
@@ -482,6 +518,10 @@ fn mouse_press_actions(state: &mut AppState, button: u32) -> Vec<HotkeyRequest> 
 }
 
 fn mouse_release_actions(state: &mut AppState, button: u32) -> Vec<HotkeyRequest> {
+    if state.hotkeys_down.is_empty() {
+        return Vec::new();
+    }
+
     let released: Vec<HotkeyBinding> = state
         .hotkeys
         .iter()
