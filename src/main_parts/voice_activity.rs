@@ -526,10 +526,37 @@ fn decode_capture_frames(
     block_align: usize,
     format_tag: u16,
 ) -> Vec<f32> {
+    if frames == 0 {
+        return Vec::new();
+    }
     let bytes_per_sample = ((bits / 8).max(1)) as usize;
     let frame_bytes = block_align.max(channels * bytes_per_sample);
     let total = frames * frame_bytes;
     let bytes = unsafe { std::slice::from_raw_parts(data, total) };
+    if format_tag == 3 && bits == 32 {
+        // Packed floats may be unaligned. Keep the initial +0.0 for signed zero.
+        let (samples, _) = bytes.as_chunks::<4>();
+        match (channels, frame_bytes) {
+            (1, 4) => {
+                return samples
+                    .iter()
+                    .map(|&s| 0.0 + f32::from_le_bytes(s))
+                    .collect();
+            }
+            (2, 8) => {
+                let (stereo, _) = samples.as_chunks::<2>();
+                return stereo
+                    .iter()
+                    .map(|&[left, right]| {
+                        let mut sum = 0.0 + f32::from_le_bytes(left);
+                        sum += f32::from_le_bytes(right);
+                        sum / 2.0
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
     let mut out = Vec::with_capacity(frames);
     for frame in 0..frames {
         let mut sum = 0f32;
@@ -598,6 +625,59 @@ mod voice_activity_tests {
         assert_eq!(decode_one_sample(&(1i32 << 30).to_le_bytes(), 32, 1), 0.5);
         assert_eq!(decode_one_sample(&[0, 0, 0xc0], 24, 1), -0.5);
         assert_eq!(decode_one_sample(&0.25f32.to_le_bytes(), 32, 3), 0.25);
+    }
+
+    #[test]
+    fn decode_unaligned_float_packets_matches_scalar_bits() {
+        let nan = f32::from_bits(0x7fc0_1234);
+        let samples = [-0.0, -0.0, 0.25, -0.75, nan, 1.0, -1.0, nan, nan, -nan];
+        let mut storage = vec![0u8; samples.len() * 4 + 4];
+        let start = storage.as_ptr().align_offset(4) + 1;
+        let packet = &mut storage[start..start + samples.len() * 4];
+        for (dst, sample) in packet.chunks_exact_mut(4).zip(samples) {
+            dst.copy_from_slice(&sample.to_le_bytes());
+        }
+
+        for channels in [1, 2] {
+            let stride = channels * 4;
+            assert!(
+                decode_capture_frames(std::ptr::null_mut(), 0, channels, 32, stride, 3).is_empty()
+            );
+            // Only complete frames are reported, even when the packet ends mid-sample.
+            for len in 0..=packet.len() {
+                let frames = len / stride;
+                let data = packet[..len].as_mut_ptr();
+                let actual = decode_capture_frames(data, frames, channels, 32, stride, 3);
+                let expected = samples.chunks_exact(channels).take(frames).map(|frame| {
+                    let mut sum = 0.0;
+                    for &sample in frame {
+                        sum += sample;
+                    }
+                    (sum / channels as f32).to_bits()
+                });
+                assert!(
+                    actual.iter().map(|s| s.to_bits()).eq(expected),
+                    "channels={channels}, len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_capture_respects_padding_and_other_formats() {
+        let mut bytes: Vec<_> = [0.25f32, 0.75, -1.0, 0.5, -1.0, -0.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let data = bytes.as_mut_ptr();
+        assert_eq!(decode_capture_frames(data, 2, 1, 32, 8, 3), [0.25, -1.0]);
+        assert_eq!(decode_capture_frames(data, 2, 2, 32, 12, 3), [0.5, -0.25]);
+        assert_eq!(decode_capture_frames(data, 2, 3, 32, 12, 3), [0.0, -0.25]);
+        let mut pcm = i32::MIN.to_le_bytes();
+        assert_eq!(
+            decode_capture_frames(pcm.as_mut_ptr(), 1, 1, 32, 4, 1),
+            [-1.0]
+        );
     }
 
     #[test]
