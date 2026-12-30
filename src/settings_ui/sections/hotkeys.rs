@@ -13,7 +13,7 @@ use crate::settings_ui::{
 };
 use gpui::{prelude::*, *};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -488,11 +488,12 @@ pub(crate) fn render(
     cx: &mut Context<SettingsApp>,
 ) -> Vec<AnyElement> {
     // Keep cached device names current, including disconnected-device fallback.
+    let mut audio_apps = AppNames::new(&app.snapshot.audio_apps);
     let updates = target_name_updates(
         &app.snapshot.config.hotkeys,
         &app.snapshot.devices,
         &app.snapshot.output_devices,
-        &app.snapshot.audio_apps,
+        &mut audio_apps,
         &app.snapshot.config.advanced.audio_device_name_display,
     );
     if !updates.is_empty() {
@@ -506,6 +507,8 @@ pub(crate) fn render(
                 }
             }
         });
+        // Only changed frames need a fresh borrow after update_config.
+        audio_apps = AppNames::new(&app.snapshot.audio_apps);
     }
     let p = app.palette;
     let header = super::form::page_title(
@@ -588,7 +591,7 @@ pub(crate) fn render(
                             b.target_2_name.as_deref(),
                             &app.snapshot.devices,
                             &app.snapshot.output_devices,
-                            &app.snapshot.audio_apps,
+                            &mut audio_apps,
                             &app.snapshot.config.advanced.audio_device_name_display,
                         )),
                 )
@@ -1083,6 +1086,44 @@ fn action_options() -> Vec<SelectOption> {
         .collect()
 }
 
+/// Shared by name refresh and row labels for one snapshot only.
+struct AppNames<'a> {
+    apps: &'a [crate::volume_sessions::SelectableApp],
+    scanned: usize,
+    by_key: Option<HashMap<&'a str, &'a str>>,
+}
+
+impl<'a> AppNames<'a> {
+    fn new(apps: &'a [crate::volume_sessions::SelectableApp]) -> Self {
+        Self {
+            apps,
+            scanned: 0,
+            by_key: None,
+        }
+    }
+
+    fn get(&mut self, target: &str) -> Option<&'a str> {
+        // Hashing every path only pays off after several full scans. Count actual
+        // comparisons so a few hotkeys or frequent early hits skip the index.
+        const MIN_APPS: usize = 64;
+        const LINEAR_SCANS: usize = 16;
+        if self.apps.len() < MIN_APPS || self.scanned < LINEAR_SCANS * self.apps.len() {
+            let mut remaining = self.apps.iter();
+            let found = remaining.find(|app| app.key == target);
+            self.scanned += self.apps.len() - remaining.len();
+            return found.map(|app| app.name.as_str());
+        }
+        let names = self.by_key.get_or_insert_with(|| {
+            let mut names = HashMap::with_capacity(self.apps.len());
+            for app in self.apps {
+                names.entry(app.key.as_str()).or_insert(app.name.as_str());
+            }
+            names
+        });
+        names.get(target).copied()
+    }
+}
+
 fn target_label(
     action: crate::HotkeyAction,
     target: Option<&str>,
@@ -1091,7 +1132,7 @@ fn target_label(
     target_2_name: Option<&str>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
-    audio_apps: &[crate::volume_sessions::SelectableApp],
+    audio_apps: &mut AppNames<'_>,
     name_display: &str,
 ) -> String {
     if action.uses_volume_second_target() {
@@ -1134,18 +1175,94 @@ fn target_label(
 }
 
 #[cfg(test)]
-mod pending_app_tests {
-    use super::{app_target_label, device_name_for_action, draft_target_name_for};
+mod app_name_tests {
+    use super::{
+        AppNames, app_target_label, device_name_for_action, draft_target_name_for, target_label,
+        target_name_updates,
+    };
+    use crate::{HotkeyAction, HotkeyBinding, volume_sessions::SelectableApp};
+
+    fn app(key: &str, name: &str) -> SelectableApp {
+        SelectableApp {
+            key: key.into(),
+            name: name.into(),
+            path: None,
+            has_audio_session: true,
+        }
+    }
+
+    #[test]
+    fn small_lists_and_early_hits_skip_the_index() {
+        let apps: Vec<_> = (0..128).map(|_| app("player", "Player")).collect();
+        let mut small = AppNames::new(&apps[..8]);
+        let mut large = AppNames::new(&apps);
+        for _ in 0..128 {
+            assert_eq!(small.get("missing"), None);
+            assert_eq!(large.get("player"), Some("Player"));
+        }
+        assert!(small.by_key.is_none());
+        assert!(large.by_key.is_none());
+    }
+
+    #[test]
+    fn indexed_labels_trim_but_name_updates_match_exact_keys() {
+        let mut apps: Vec<_> = (0..128).map(|_| app("other", "Other")).collect();
+        apps.push(app("player", "First"));
+        apps.push(app("player", "Duplicate"));
+        apps.push(app(" player ", "Exact"));
+        let mut names = AppNames::new(&apps);
+        let binding = HotkeyBinding {
+            action: HotkeyAction::SetAppVolume,
+            target: Some(" player ".into()),
+            target_name: Some("Saved".into()),
+            target_2: Some("42".into()),
+            ..Default::default()
+        };
+        for _ in 0..64 {
+            assert_eq!(
+                target_name_updates(std::slice::from_ref(&binding), &[], &[], &mut names, ""),
+                vec![(0, false, "Exact".into())]
+            );
+        }
+        assert!(names.by_key.is_some());
+        assert_eq!(
+            target_label(
+                binding.action,
+                binding.target.as_deref(),
+                binding.target_name.as_deref(),
+                binding.target_2.as_deref(),
+                None,
+                &[],
+                &[],
+                &mut names,
+                "",
+            ),
+            "First · 42%"
+        );
+        assert_eq!(app_target_label(Some("  "), None, &mut names), "Active app");
+        assert_eq!(
+            app_target_label(Some("absent"), Some("Saved"), &mut names),
+            "Saved"
+        );
+        assert_eq!(
+            app_target_label(Some("missing.exe"), Some(" "), &mut names),
+            "missing"
+        );
+    }
 
     #[test]
     fn pending_audio_apps_preserve_saved_hotkey_name() {
-        let action = crate::HotkeyAction::ToggleAppMute;
+        let action = HotkeyAction::ToggleAppMute;
         let target = "player.exe";
         let saved = "Saved player";
-        assert_eq!(app_target_label(Some(target), Some(saved), &[]), saved);
+        let mut apps = AppNames::new(&[]);
+        assert_eq!(
+            app_target_label(Some(target), Some(saved), &mut apps),
+            saved
+        );
         // Rendering must not write a fallback over the cached name.
         assert_eq!(
-            device_name_for_action(action, target, &[], &[], &[], ""),
+            device_name_for_action(action, target, &[], &[], &mut apps, ""),
             None
         );
         assert_eq!(
@@ -1162,26 +1279,31 @@ mod pending_app_tests {
             .as_deref(),
             Some(saved)
         );
+        let refreshed = [app(target, "Player")];
+        let mut apps = AppNames::new(&refreshed);
+        assert_eq!(
+            app_target_label(Some(target), Some(saved), &mut apps),
+            "Player"
+        );
+        assert_eq!(
+            device_name_for_action(action, target, &[], &[], &mut apps, "").as_deref(),
+            Some("Player")
+        );
     }
 }
 
 fn app_target_label(
     target: Option<&str>,
     saved_name: Option<&str>,
-    audio_apps: &[crate::volume_sessions::SelectableApp],
+    audio_apps: &mut AppNames<'_>,
 ) -> String {
     let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
         return "Active app".to_string();
     };
     audio_apps
-        .iter()
-        .find(|app| app.key == target)
-        .map(|app| app.name.clone())
-        .or_else(|| {
-            saved_name
-                .filter(|name| !name.trim().is_empty())
-                .map(str::to_string)
-        })
+        .get(target)
+        .or_else(|| saved_name.filter(|name| !name.trim().is_empty()))
+        .map(str::to_owned)
         .unwrap_or_else(|| {
             crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target))
         })
@@ -1193,7 +1315,7 @@ fn device_target_label(
     saved_name: Option<&str>,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
-    audio_apps: &[crate::volume_sessions::SelectableApp],
+    audio_apps: &mut AppNames<'_>,
     name_display: &str,
 ) -> String {
     if action_uses_volume_target(action) {
@@ -1281,7 +1403,7 @@ fn device_name_for_action(
     target: &str,
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
-    audio_apps: &[crate::volume_sessions::SelectableApp],
+    audio_apps: &mut AppNames<'_>,
     name_display: &str,
 ) -> Option<String> {
     if action_uses_volume_target(action) {
@@ -1291,10 +1413,7 @@ fn device_name_for_action(
         if target.trim().is_empty() {
             return None;
         }
-        return audio_apps
-            .iter()
-            .find(|app| app.key == target)
-            .map(|app| app.name.clone());
+        return audio_apps.get(target).map(str::to_owned);
     }
     if matches!(
         action,
@@ -1317,7 +1436,7 @@ fn target_name_updates(
     hotkeys: &[crate::HotkeyBinding],
     devices: &[crate::MicDevice],
     output_devices: &[crate::AudioDevice],
-    audio_apps: &[crate::volume_sessions::SelectableApp],
+    audio_apps: &mut AppNames<'_>,
     name_display: &str,
 ) -> Vec<(usize, bool, String)> {
     let mut updates = Vec::new();
@@ -1348,7 +1467,7 @@ fn target_name_updates(
             // Only index changed frames. As with find(), duplicate IDs update the
             // first binding, in encounter order. update_config clones this list.
             let indices = first_by_id.get_or_insert_with(|| {
-                let mut indices = std::collections::HashMap::with_capacity(hotkeys.len());
+                let mut indices = HashMap::with_capacity(hotkeys.len());
                 for (i, binding) in hotkeys.iter().enumerate() {
                     indices.entry(binding.id.as_str()).or_insert(i);
                 }
@@ -1560,7 +1679,7 @@ fn draft_target_name_for(
         target,
         devices,
         output_devices,
-        audio_apps,
+        &mut AppNames::new(audio_apps),
         name_display,
     )
     .or_else(|| {
@@ -2910,7 +3029,7 @@ fn record_panes(
 
 #[cfg(test)]
 mod tests {
-    use super::target_name_updates;
+    use super::{AppNames, target_name_updates};
     use crate::{AUDIO_DEVICE_NAME_SYSTEM, HotkeyAction, HotkeyBinding, MicDevice};
 
     fn mic(id: &str) -> MicDevice {
@@ -2944,7 +3063,7 @@ mod tests {
                 &bindings,
                 &[mic("a"), mic("b")],
                 &[],
-                &[],
+                &mut AppNames::new(&[]),
                 AUDIO_DEVICE_NAME_SYSTEM,
             ),
             vec![
@@ -2965,7 +3084,13 @@ mod tests {
         first.target_2_name = Some("Saved offline name".into());
         let bindings = [first, toggle("shared", "a", "b")];
         assert_eq!(
-            target_name_updates(&bindings, &[mic("a")], &[], &[], AUDIO_DEVICE_NAME_SYSTEM),
+            target_name_updates(
+                &bindings,
+                &[mic("a")],
+                &[],
+                &mut AppNames::new(&[]),
+                AUDIO_DEVICE_NAME_SYSTEM,
+            ),
             vec![(0, false, "USB a".into())]
         );
     }
@@ -2980,7 +3105,7 @@ mod tests {
                 std::slice::from_ref(binding),
                 &[mic("b")],
                 &[],
-                &[],
+                &mut AppNames::new(&[]),
                 AUDIO_DEVICE_NAME_SYSTEM,
             )
         };
