@@ -2787,7 +2787,8 @@ pub(crate) fn speaker_icon(percent: u8, muted: bool) -> &'static str {
 
 /// Corner radius a theme draws with when the user has not set one.
 pub(crate) fn preset_radius(theme: &str) -> f32 {
-    chrome_for(theme, System::load(), false, &VolumeOsdStyle::default()).radius
+    let system = super::preview::system();
+    chrome_for(theme, system, false, &VolumeOsdStyle::default()).radius
 }
 
 pub(crate) fn normalize_theme(theme: &str) -> &'static str {
@@ -3491,6 +3492,20 @@ mod tests {
             assert!(on.meter == meter && off.meter == meter, "{theme}");
             assert_eq!((on.height, on.bar_width), (off.height, off.bar_width));
             assert!(!on.mica && on.bar_height < on.height);
+        }
+    }
+
+    #[test]
+    fn preset_radius_is_independent_of_windows_mode_and_accent() {
+        let style = VolumeOsdStyle::default();
+        for &(id, _) in super::super::theme::THEMES {
+            let radius = preset_radius(id);
+            for light in [false, true] {
+                for accent in [(0, 0, 0), (50, 100, 240), (255, 255, 255)] {
+                    let chrome = chrome_for(id, System { accent, light }, false, &style);
+                    assert_eq!(radius, chrome.radius, "{id} light={light} accent={accent:?}");
+                }
+            }
         }
     }
 
