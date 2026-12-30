@@ -1,3 +1,36 @@
+# silence! v3.1.0
+
+I bought new speakers. The old ones still had better bass.
+
+So now I use both.
+
+## Two outputs, one volume control
+
+Open **Dual output** in the sidebar, pick two playback devices and turn it on. Set the balance once. The Windows volume keys, the scroll wheel and your silence! shortcuts now turn both up or down together.
+
+You can play the full mix on both devices. Or try **Mids and highs** on your stereo speakers and **Bass only** with **Mono** on the other one. Start at 120 Hz and adjust to taste.
+
+## Get rid of the echo
+
+Pause playback, put your mic where you sit and click **Calibrate**. silence! plays short sweeps, measures the difference and checks the correction with a second pass. It keeps the change only if the timing improves. The audio stays on your PC.
+
+Calibration temporarily sets both speaker volumes to 100% for the quiet test sounds. Keep other audio paused until it finishes. For manual adjustment, use **Play clicks** and move **Extra delay** toward the speaker you want to delay.
+
+## What you need
+
+Dual output uses the **Voicemeeter Input** driver from [VB-Audio](https://voicemeeter.com/). If it's missing, you can install Voicemeeter Standard from the Dual output page and restart Windows. If the input is disabled, click **Enable input**.
+
+**Keep the Voicemeeter mixer closed.** silence! handles both outputs from the tray. If an app only plays through one speaker, check that it uses the Windows default output.
+
+## Also in this release
+
+- The overlay loads its graphics resources on first use and releases them after the last overlay closes.
+- Dual output skips unnecessary processing during silence and keeps both speaker clocks running between tracks.
+
+## Downloads
+
+Most Windows PCs use **x64**. Choose **setup.exe** for the installer or **portable.zip** to run without installing silence!. ARM64 and 32-bit x86 builds are also available.
+
 # silence! v3.0.0
 
 I didn’t realize how much I used Volume² until I uninstalled it.
