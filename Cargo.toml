@@ -90,6 +90,9 @@ windows = { version = "0.58", features = [
 ] }
 windows-core = "0.58"
 
+[dev-dependencies]
+http = "1"
+
 [build-dependencies]
 winresource = "0.1"
 
