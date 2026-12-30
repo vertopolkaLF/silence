@@ -586,21 +586,22 @@ fn write_config_transaction(
 }
 
 fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
-    use std::io::Write;
+    use std::io::{BufWriter, Write};
     use windows::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
     let id = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
     let temp = path.with_extension(format!("{id:?}.tmp"));
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&temp)?;
-    let written = serde_json::to_writer_pretty(&mut file, value)
+    let mut writer = BufWriter::new(file);
+    let written = serde_json::to_writer_pretty(&mut writer, value)
         .context("serialize settings")
-        .and_then(|()| Ok(file.flush()?))
-        .and_then(|()| Ok(file.sync_all()?));
-    drop(file);
+        .and_then(|()| Ok(writer.flush()?))
+        .and_then(|()| Ok(writer.get_ref().sync_all()?));
+    drop(writer);
     let result = written.and_then(|()| unsafe {
         MoveFileExW(
             PCWSTR(wide_path(&temp).as_ptr()),
@@ -1171,7 +1172,7 @@ mod overlay_theme_tests {
 }
 
 #[cfg(test)]
-mod runtime_config_backup_tests {
+mod runtime_config_file_tests {
     use super::*;
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -1183,16 +1184,112 @@ mod runtime_config_backup_tests {
     impl TempDir {
         fn new() -> Self {
             let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("silence-v2-backup-test-{}-{id}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "silence-v2-config-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
             Self { path }
+        }
+
+        fn assert_only_config(&self, expected: &[u8]) {
+            assert_eq!(fs::read(self.path.join("config.json")).unwrap(), expected);
+            assert_eq!(fs::read_dir(&self.path).unwrap().count(), 1);
         }
     }
 
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn config_with_hotkeys(count: usize) -> Config {
+        Config {
+            hotkeys: (0..count)
+                .map(|i| HotkeyBinding {
+                    id: format!("hotkey-{i:019}"),
+                    ..HotkeyBinding::default()
+                })
+                .collect(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn atomic_write_creates_and_replaces_pretty_json_across_buffers() {
+        let dir = TempDir::new();
+        let path = dir.path.join("config.json");
+        for config in [config_with_hotkeys(1000), Config::default()] {
+            write_json_atomically(&path, &config).unwrap();
+            dir.assert_only_config(&serde_json::to_vec_pretty(&config).unwrap());
+        }
+    }
+
+    #[test]
+    fn atomic_write_discards_partial_json_on_serialization_error() {
+        struct Fail;
+        impl Serialize for Fail {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected failure"))
+            }
+        }
+
+        let dir = TempDir::new();
+        let path = dir.path.join("config.json");
+        fs::write(&path, b"{}").unwrap();
+        let err = write_json_atomically(&path, &("x".repeat(64 * 1024), Fail)).unwrap_err();
+        assert_eq!(err.to_string(), "serialize settings");
+        dir.assert_only_config(b"{}");
+    }
+
+    #[test]
+    fn atomic_write_preserves_locked_destination_and_removes_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new();
+        let path = dir.path.join("config.json");
+        fs::write(&path, b"{}").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let err = write_json_atomically(&path, &Config::default()).unwrap_err();
+        drop(lock);
+        assert_eq!(err.to_string(), "replace settings file");
+        dir.assert_only_config(b"{}");
+    }
+
+    // cargo test --locked --bin silence bench_write_json_atomically -- --ignored --nocapture
+    #[test]
+    #[ignore = "measures filesystem latency"]
+    fn bench_write_json_atomically() {
+        let dir = TempDir::new();
+        let path = dir.path.join("config.json");
+        for config in [
+            Config::default(),
+            config_with_hotkeys(16),
+            config_with_hotkeys(256),
+            config_with_hotkeys(1000),
+        ] {
+            let expected = serde_json::to_vec_pretty(&config).unwrap();
+            write_json_atomically(&path, &config).unwrap();
+            let mut times = [Duration::ZERO; 31];
+            for time in &mut times {
+                let start = Instant::now();
+                write_json_atomically(&path, &config).unwrap();
+                *time = start.elapsed();
+            }
+            times.sort_unstable();
+            dir.assert_only_config(&expected);
+            println!(
+                "hotkeys={} bytes={} p50={:?} p90={:?}",
+                config.hotkeys.len(),
+                expected.len(),
+                times[times.len() / 2],
+                times[times.len() * 9 / 10]
+            );
         }
     }
 
