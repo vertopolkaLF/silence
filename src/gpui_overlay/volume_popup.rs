@@ -482,6 +482,30 @@ struct AppRow {
     leaving: bool,
 }
 
+/// Leaving rows arrive in increasing order of their old indices. Fill the
+/// gaps with live rows in their new order, moving each live row only once.
+fn merge_leaving_rows<T>(
+    mut live: Vec<T>,
+    count: usize,
+    mut leaving: impl Iterator<Item = (usize, T)>,
+) -> Vec<T> {
+    if count == 1
+        && let Some((index, row)) = leaving.next()
+    {
+        live.insert(index.min(live.len()), row);
+        return live;
+    }
+
+    let mut rows = Vec::with_capacity(live.len() + count);
+    let mut live = live.into_iter();
+    for (index, row) in leaving {
+        rows.extend(live.by_ref().take(index - rows.len()));
+        rows.push(row);
+    }
+    rows.extend(live);
+    rows
+}
+
 /// A drag starts on the scrollbar thumb. Keep its scale fixed until release.
 #[derive(Clone, Copy)]
 struct ScrollDrag {
@@ -819,7 +843,9 @@ impl PopupView {
             .iter()
             .map(|row| (row.app.key.as_str(), row))
             .collect();
-        let mut rows = Vec::with_capacity(apps.len());
+        // Leave room for a single fading row when the list shrinks by one.
+        let shrinking_by_one = animate && self.apps.len() == apps.len() + 1;
+        let mut rows = Vec::with_capacity(apps.len() + usize::from(shrinking_by_one));
         for app in apps {
             let previous = unmatched.remove(app.key.as_str());
             let dragging = matches!(&self.dragging, Some(Target::App(key)) if *key == app.key);
@@ -845,23 +871,20 @@ impl PopupView {
         }
         // While open, gone apps collapse where they were instead of vanishing.
         if animate && !unmatched.is_empty() {
-            for (index, old) in self.apps.iter().enumerate() {
-                if !unmatched.contains_key(old.app.key.as_str()) {
-                    continue;
-                }
+            let leaving = self.apps.iter().enumerate().filter_map(|(index, old)| {
+                unmatched.get(old.app.key.as_str())?;
                 let mut presence = old.presence.clone();
                 presence.retarget(0.0, now);
-                rows.insert(
-                    index.min(rows.len()),
-                    AppRow {
-                        app: old.app.clone(),
-                        icon: old.icon.clone(),
-                        local_percent: None,
-                        presence,
-                        leaving: true,
-                    },
-                );
-            }
+                let row = AppRow {
+                    app: old.app.clone(),
+                    icon: old.icon.clone(),
+                    local_percent: None,
+                    presence,
+                    leaving: true,
+                };
+                Some((index, row))
+            });
+            rows = merge_leaving_rows(rows, unmatched.len(), leaving);
         }
         let changed = rows.len() != self.apps.len()
             || rows.iter().zip(&self.apps).any(|(a, b)| {
@@ -2357,6 +2380,26 @@ mod mixer_tests {
             header: true,
             device_at_bottom: true,
         }
+    }
+
+    #[test]
+    fn fading_rows_keep_their_slots_when_live_apps_reorder_or_disappear() {
+        let live = vec!['e', 'b', 'f'];
+        let leaving = [(0, 'a'), (2, 'c'), (3, 'd')];
+        assert_eq!(
+            merge_leaving_rows(live, leaving.len(), leaving.into_iter()),
+            ['a', 'e', 'c', 'd', 'b', 'f']
+        );
+
+        let all = ['a', 'b', 'c'];
+        assert_eq!(
+            merge_leaving_rows(Vec::new(), all.len(), all.into_iter().enumerate()),
+            all
+        );
+        assert_eq!(
+            merge_leaving_rows(vec!['c', 'a'], 1, std::iter::once((1, 'b'))),
+            ['c', 'b', 'a']
+        );
     }
 
     #[test]
