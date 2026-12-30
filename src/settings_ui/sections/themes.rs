@@ -6,6 +6,7 @@ use crate::settings_ui::{SettingsApp, anim, assets::icon, color::lerp, controls,
 mod fonts;
 mod picker;
 use gpui::{prelude::*, *};
+use std::rc::Rc;
 
 /// Which overlay the gallery dresses.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub(crate) enum Target {
 #[derive(Default)]
 pub(crate) struct State {
     gallery: Option<Target>,
-    font_options: Option<Vec<controls::SelectOption>>,
+    font_options: Option<Rc<Vec<controls::SelectOption>>>,
     editing_color: Option<(Target, bool)>,
     picker: Option<picker::Hsv>,
 }

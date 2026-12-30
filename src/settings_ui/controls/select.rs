@@ -63,7 +63,7 @@ impl SelectOption {
 
 #[derive(Clone)]
 pub(crate) struct SelectOptions {
-    pub options: Vec<SelectOption>,
+    pub options: Rc<Vec<SelectOption>>,
     pub option_builder: Option<OptionBuilder>,
     pub searchable: bool,
     pub disabled: bool,
@@ -82,6 +82,9 @@ pub(crate) struct SelectOptions {
 
 impl SelectOptions {
     pub fn new(options: Vec<SelectOption>) -> Self {
+        Self::shared(Rc::new(options))
+    }
+    pub fn shared(options: Rc<Vec<SelectOption>>) -> Self {
         Self {
             options,
             option_builder: None,
@@ -273,20 +276,24 @@ fn selected_index(options: &[SelectOption], value: &SharedString) -> usize {
     options.iter().position(|o| &o.value == value).unwrap_or(0)
 }
 
-fn filter_options(options: &[SelectOption], query: &str) -> Vec<SelectOption> {
-    let needle = query.trim().to_lowercase();
-    options
+fn filter_options(options: &Rc<Vec<SelectOption>>, query: &str) -> Rc<Vec<SelectOption>> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Rc::clone(options);
+    }
+    let needle = query.to_lowercase();
+    let matches = options
         .iter()
         .filter(|o| {
-            needle.is_empty()
-                || o.label.to_lowercase().contains(&needle)
+            o.label.to_lowercase().contains(&needle)
                 || o.value.to_lowercase().contains(&needle)
                 || o.detail
                     .as_ref()
                     .is_some_and(|d| d.to_lowercase().contains(&needle))
         })
         .cloned()
-        .collect()
+        .collect();
+    Rc::new(matches)
 }
 
 fn pending_options(
@@ -299,16 +306,33 @@ fn pending_options(
     if !highlighted_early {
         *highlighted = selected_index(items, value);
     }
-    if query.is_empty() {
-        items.clone()
-    } else {
-        Rc::new(filter_options(items, query))
-    }
+    filter_options(items, query)
 }
 
 #[cfg(test)]
 mod menu_tests {
-    use super::{Duration, Rc, SelectOption, pending_options, selected_index, show_menu};
+    use super::{
+        Duration, Rc, SelectOption, filter_options, pending_options, selected_index, show_menu,
+    };
+
+    #[test]
+    fn blank_search_shares_options_and_search_preserves_order_and_metadata() {
+        let items = Rc::new(vec![
+            SelectOption::new("a", "Résumé").group("Group"),
+            SelectOption::new("b", "Other"),
+            SelectOption::new("résumé", "Third").icon("check-mark"),
+            SelectOption::new("d", "Fourth").detail("My résumé"),
+        ]);
+        for query in ["", " \t "] {
+            assert!(Rc::ptr_eq(&items, &filter_options(&items, query)));
+        }
+        let found = filter_options(&items, " RÉSUMÉ ");
+        assert_eq!(
+            found.as_slice(),
+            &[items[0].clone(), items[2].clone(), items[3].clone()]
+        );
+        assert_eq!(items.len(), 4);
+    }
 
     #[test]
     fn early_keys_use_full_selection_then_keep_navigation_and_search() {
@@ -320,6 +344,7 @@ mod menu_tests {
         let current = "c".into();
         let mut index = 0;
         let full = pending_options(&items, &current, "", false, &mut index);
+        assert!(Rc::ptr_eq(&full, &items));
         assert_eq!(full[index].value, current);
         for moved in [0, 1] {
             index = moved;
@@ -414,7 +439,7 @@ pub(crate) fn select(
     let show_menu = show_menu(open, previous.open, previous.closing.map(|t| t.elapsed()));
     let trigger_only = !show_menu;
     if let Some(build) = &options.option_builder {
-        options.options = build(app, trigger_only.then_some(value.as_ref()));
+        options.options = Rc::new(build(app, trigger_only.then_some(value.as_ref())));
     }
     let selected = selected_index(&options.options, &value);
     let current = options.options.get(selected).cloned();
@@ -460,11 +485,7 @@ pub(crate) fn select(
     // The trigger and the search field may both receive keys before the
     // first open render. Resolve the full selection once across both paths.
     let pending_builder = options.option_builder.take().filter(|_| trigger_only);
-    let rendered = Rc::new(if pending_builder.is_some() {
-        Vec::new()
-    } else {
-        filtered.clone()
-    });
+    let rendered = Rc::clone(&filtered);
     let pending_menu = std::cell::OnceCell::new();
     let pending_state = state.clone();
     let pending_value = value.clone();
@@ -984,7 +1005,7 @@ pub(crate) fn select(
                 &id,
                 &value,
                 &options,
-                filtered,
+                &filtered,
                 highlighted,
                 bounds,
                 visibility,
@@ -1010,7 +1031,7 @@ fn menu(
     id: &SharedString,
     value: &SharedString,
     options: &SelectOptions,
-    filtered: Vec<SelectOption>,
+    filtered: &[SelectOption],
     highlighted: usize,
     bounds: Bounds<Pixels>,
     visibility: f32,
@@ -1050,7 +1071,7 @@ fn menu(
     let mut group = None;
     let mut selected_child = 0;
     let mut desired_height: f32 = inset * 2.;
-    for (index, option) in filtered.into_iter().enumerate() {
+    for (index, option) in filtered.iter().enumerate() {
         if option.group_label != group {
             group = option.group_label.clone();
             if let Some(group) = &group {
@@ -1183,7 +1204,7 @@ fn menu(
                                 this.child(glyph)
                             }
                         })
-                        .child(option_copy(&option, true, false, row, label_color, p))
+                        .child(option_copy(option, true, false, row, label_color, p))
                         .when(selected, |this| {
                             this.child(
                                 svg()
@@ -1219,7 +1240,7 @@ fn menu(
                 ),
             pointer,
         );
-        if let Some(name) = option.end_icon {
+        if let Some(name) = &option.end_icon {
             if let Some(action) = options.on_option_action.clone() {
                 let action_value = option.value.clone();
                 let (pointer, hover, action_press) = hover_tween((key.clone(), "action"), window, cx);
@@ -1243,7 +1264,7 @@ fn menu(
                             .hsla())
                             .child(
                                 svg()
-                                    .path(icon(&name))
+                                    .path(icon(name))
                                     .size(px(15.))
                                     .text_color(lerp(p.muted, p.text, hover).hsla()),
                             ),
