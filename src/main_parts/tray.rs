@@ -171,6 +171,37 @@ fn draw_tray_bitmap(bitmap: HBITMAP, icon: HICON, width: i32, height: i32) -> Op
     }
 }
 
+// Cache only the two silhouettes. Theme colors and the in-use badge can change on every refresh.
+#[derive(Default)]
+struct StatusMicMasks {
+    pair_id: &'static str,
+    masks: [Option<std::sync::Arc<[u8]>>; 2],
+}
+
+impl StatusMicMasks {
+    fn get(&mut self, id: &str, muted: bool) -> Option<std::sync::Arc<[u8]>> {
+        let pair = crate::overlay_icons::overlay_icon_pair(id);
+        if self.pair_id != pair.id {
+            self.pair_id = pair.id;
+            self.masks = [None, None];
+        }
+        let slot = &mut self.masks[usize::from(muted)];
+        if slot.is_none() {
+            let svg = if muted {
+                pair.muted_svg
+            } else {
+                pair.unmuted_svg
+            };
+            let alpha = render_svg_alpha(svg, 64)?;
+            *slot = Some(fit_alpha_mask(&alpha, 64, 64, 32, 30)?.into());
+        }
+        slot.clone()
+    }
+}
+
+static STATUS_MIC_MASKS: Lazy<Mutex<StatusMicMasks>> =
+    Lazy::new(|| Mutex::new(StatusMicMasks::default()));
+
 fn create_status_mic_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool) -> Option<OwnedTrayIcon> {
     let color = match config.status_style.as_str() {
         "Monochrome" => {
@@ -183,18 +214,12 @@ fn create_status_mic_icon(config: &TrayIconConfig, muted: bool, mic_in_use: bool
         "SystemColor" => WindowsAccent::load().fill(windows_uses_light_system_theme()),
         _ => state_accent(muted),
     };
-    let mask = fit_alpha_mask(
-        &render_svg_alpha(
-            crate::overlay_icons::overlay_icon_svg(&config.icon_pair, muted),
-            64,
-        )?,
-        64,
-        64,
-        32,
-        30,
-    )?;
+    let mask = STATUS_MIC_MASKS
+        .lock()
+        .unwrap()
+        .get(&config.icon_pair, muted)?;
     let mut pixels = vec![0u8; 32 * 32 * 4];
-    for (index, alpha) in mask.into_iter().enumerate() {
+    for (index, &alpha) in mask.iter().enumerate() {
         let offset = index * 4;
         pixels[offset] = color.2;
         pixels[offset + 1] = color.1;
@@ -1554,6 +1579,31 @@ pub fn request_exit_all_processes() {
 #[cfg(test)]
 mod tray_resource_tests {
     use super::*;
+
+    #[test]
+    fn status_mic_masks_match_uncached_rendering() {
+        use crate::overlay_icons::{
+            extra_overlay_icon_pairs, featured_overlay_icon_pairs, overlay_icon_svg,
+        };
+        use std::sync::Arc;
+
+        let mut cache = StatusMicMasks::default();
+        let pairs = featured_overlay_icon_pairs().iter().chain(extra_overlay_icon_pairs());
+        for pair in pairs {
+            let on = cache.get(pair.id, false).unwrap();
+            assert!(cache.masks[1].is_none());
+            let off = cache.get(pair.id, true).unwrap();
+            for (muted, mask) in [(false, on), (true, off)] {
+                let svg = overlay_icon_svg(pair.id, muted);
+                let alpha = render_svg_alpha(svg, 64).unwrap();
+                let expected = fit_alpha_mask(&alpha, 64, 64, 32, 30).unwrap();
+                assert_eq!(&*mask, expected, "{} muted={muted}", pair.id);
+                assert!(Arc::ptr_eq(&mask, &cache.get(pair.id, muted).unwrap()));
+            }
+        }
+        let fallback = cache.get("unknown", false).unwrap();
+        assert!(Arc::ptr_eq(&fallback, &cache.get("fluent", false).unwrap()));
+    }
 
     #[test]
     fn tray_icon_buffers_are_checked() {
