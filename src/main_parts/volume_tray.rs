@@ -9,6 +9,7 @@ static VOLUME_TRAY_ICONS: Lazy<Mutex<VolumeTrayIcons>> =
 
 struct VolumeTrayIcons {
     cache: volume_tray_icons::VolumeIconCache,
+    appearance: Option<VolumeTrayAppearance>,
     shown_key: Option<VolumeTrayIconKey>,
     shown_tip: String,
 }
@@ -21,10 +22,28 @@ impl VolumeTrayIcons {
     fn new() -> Self {
         Self {
             cache: volume_tray_icons::VolumeIconCache::new(),
+            appearance: None,
             shown_key: None,
             shown_tip: String::new(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VolumeTrayRefresh {
+    Full,
+    Level,
+}
+
+// A missed shell notification must not pin an old accent or DPI for a whole
+// scroll session. Only a fresh system read starts another interval.
+const VOLUME_TRAY_APPEARANCE_TTL: Duration = Duration::from_millis(250);
+
+struct VolumeTrayAppearance {
+    config: VolumeTrayIconConfig,
+    sampled_at: Instant,
+    style: volume_tray_icons::VolumeIconStyle,
+    size_px: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,7 +81,7 @@ fn add_volume_tray_icon(hwnd: HWND) {
         return;
     }
 
-    let snapshot = volume_tray_snapshot();
+    let snapshot = volume_tray_snapshot(VolumeTrayRefresh::Full);
     let Some(icon) = take_volume_icon(&snapshot.key) else {
         unsafe {
             let _ = SetTimer(hwnd, ID_VOLUME_TRAY_ADD_RETRY_TIMER, TRAY_ADD_RETRY_MS, None);
@@ -116,6 +135,7 @@ fn remove_volume_tray_icon() {
     VOLUME_TRAY_ADDED.store(false, Ordering::Relaxed);
     SUPPRESS_NEXT_VOLUME_TRAY_LBUTTON_UP.store(false, Ordering::Relaxed);
     let mut icons = VOLUME_TRAY_ICONS.lock().unwrap();
+    icons.appearance = None;
     icons.shown_key = None;
     icons.shown_tip.clear();
     icons.cache.invalidate();
@@ -135,10 +155,14 @@ fn sync_volume_tray_icon() {
 }
 
 fn refresh_volume_tray() {
+    refresh_volume_tray_for(VolumeTrayRefresh::Full);
+}
+
+fn refresh_volume_tray_for(refresh: VolumeTrayRefresh) {
     if !VOLUME_TRAY_ADDED.load(Ordering::Relaxed) {
         return;
     }
-    let snapshot = volume_tray_snapshot();
+    let snapshot = volume_tray_snapshot(refresh);
     refresh_volume_tray_icon(&snapshot);
     refresh_volume_tray_tip(&snapshot);
 }
@@ -198,22 +222,63 @@ fn refresh_volume_tray_tip(snapshot: &VolumeTraySnapshot) {
     }
 }
 
-fn volume_tray_snapshot() -> VolumeTraySnapshot {
+fn volume_tray_snapshot(refresh: VolumeTrayRefresh) -> VolumeTraySnapshot {
     let (config, output) = {
         let state = STATE.lock().unwrap();
         (state.volume.tray_icon.clone(), state.output_volume.clone())
     };
     let percent = output_level_percent(output.level);
+    let (style, size_px) = volume_tray_appearance(
+        &VOLUME_TRAY_ICONS,
+        refresh,
+        config,
+        Instant::now(),
+        |config| {
+            (
+                volume_icon_style(config),
+                volume_tray_icons::tray_icon_size_px(),
+            )
+        },
+    );
     let key = VolumeTrayIconKey {
         percent,
         muted: output.muted,
-        style: volume_icon_style(&config),
-        size_px: volume_tray_icons::tray_icon_size_px(),
+        style,
+        size_px,
     };
     VolumeTraySnapshot {
         key,
         tip: volume_tray_tip(&output_display_name(&output), percent, output.muted),
     }
+}
+
+fn volume_tray_appearance(
+    icons: &Mutex<VolumeTrayIcons>,
+    refresh: VolumeTrayRefresh,
+    config: VolumeTrayIconConfig,
+    now: Instant,
+    read: impl FnOnce(&VolumeTrayIconConfig) -> (volume_tray_icons::VolumeIconStyle, u32),
+) -> (volume_tray_icons::VolumeIconStyle, u32) {
+    if refresh == VolumeTrayRefresh::Level {
+        let icons = icons.lock().unwrap();
+        if let Some(previous) = &icons.appearance
+            && previous.config == config
+            && now.duration_since(previous.sampled_at) < VOLUME_TRAY_APPEARANCE_TTL
+        {
+            return (previous.style, previous.size_px);
+        }
+    }
+
+    // No state or icon lock across registry and window queries. Keep the
+    // sample separate from shown_key so a failed NIM_MODIFY can be retried.
+    let (style, size_px) = read(&config);
+    icons.lock().unwrap().appearance = Some(VolumeTrayAppearance {
+        config,
+        sampled_at: now,
+        style,
+        size_px,
+    });
+    (style, size_px)
 }
 
 fn take_volume_icon(key: &VolumeTrayIconKey) -> Option<HICON> {
@@ -760,5 +825,80 @@ fn handle_volume_tray_menu_command(command_id: usize) {
         ID_MENU_VOLUME_SETTINGS => open_volume_settings_window(),
         ID_MENU_VOLUME_EXIT => exit_all_processes(),
         command_id => handle_tray_device_command(command_id),
+    }
+}
+
+#[cfg(test)]
+mod volume_tray_appearance_tests {
+    use super::*;
+    use VolumeTrayRefresh::{Full, Level};
+    use volume_tray_icons::VolumeIconStyle;
+
+    fn sample(config: &VolumeTrayIconConfig) -> (VolumeIconStyle, u32) {
+        let mut style = VolumeIconStyle::new(map_volume_tray_skin(config.skin), [1, 2, 3], false);
+        style.monochrome = config.color == TrayColorMode::Monochrome;
+        (style, 16)
+    }
+
+    #[test]
+    fn level_hits_do_not_extend_the_deadline_for_missed_shell_events() {
+        let icons = Mutex::new(VolumeTrayIcons::new());
+        let config = VolumeTrayIconConfig::default();
+        let now = Instant::now();
+        let first = volume_tray_appearance(&icons, Level, config.clone(), now, sample);
+        let deadline = now + VOLUME_TRAY_APPEARANCE_TTL;
+        let hit = volume_tray_appearance(
+            &icons,
+            Level,
+            config.clone(),
+            deadline - Duration::from_millis(1),
+            |_| panic!("unexpected system read"),
+        );
+        assert_eq!(hit, first);
+        let expired = volume_tray_appearance(&icons, Level, config, deadline, |_| {
+            assert!(icons.try_lock().is_ok());
+            (first.0, 32)
+        });
+        assert_eq!(expired.1, 32);
+    }
+
+    #[test]
+    fn full_refresh_replaces_recent_appearance_even_before_shell_accepts_icon() {
+        let icons = Mutex::new(VolumeTrayIcons::new());
+        let config = VolumeTrayIconConfig::default();
+        let now = Instant::now();
+        let (style, size_px) = volume_tray_appearance(&icons, Full, config.clone(), now, sample);
+        icons.lock().unwrap().shown_key = Some(VolumeTrayIconKey {
+            percent: 50,
+            muted: false,
+            style,
+            size_px,
+        });
+        let changed = VolumeIconStyle {
+            accent: [4, 5, 6],
+            light_taskbar: true,
+            ..style
+        };
+        volume_tray_appearance(&icons, Full, config.clone(), now, |_| {
+            assert!(icons.try_lock().is_ok());
+            (changed, 24)
+        });
+        let next = volume_tray_appearance(&icons, Level, config, now, |_| unreachable!());
+        assert_eq!(next, (changed, 24));
+        assert_eq!(icons.lock().unwrap().shown_key.unwrap().style, style);
+    }
+
+    #[test]
+    fn level_rechecks_config_even_if_settings_refresh_has_not_run_yet() {
+        let icons = Mutex::new(VolumeTrayIcons::new());
+        let mut config = VolumeTrayIconConfig::default();
+        let now = Instant::now();
+        volume_tray_appearance(&icons, Full, config.clone(), now, sample);
+        config.color = TrayColorMode::Monochrome;
+        let next = volume_tray_appearance(&icons, Level, config.clone(), now, sample);
+        assert!(next.0.monochrome);
+        config.skin = VolumeTraySkin::Speaker;
+        let changed = volume_tray_appearance(&icons, Level, config.clone(), now, sample);
+        assert_eq!(changed.0.skin, map_volume_tray_skin(config.skin));
     }
 }

@@ -504,7 +504,7 @@ pub fn on_output_volume_changed(state: &OutputVolumeState, source: VolumeChangeS
         false
     };
     dual_output::sync();
-    refresh_volume_tray();
+    refresh_volume_tray_for(VolumeTrayRefresh::Level);
     if volume_popup::volume_popup_open() {
         // The popup already shows the level; a second readout would be noise.
         volume_popup::volume_popup_update(popup_state(state));
