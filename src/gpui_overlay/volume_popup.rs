@@ -23,7 +23,7 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -739,10 +739,12 @@ impl PopupView {
                             (!endpoint.is_empty()).then_some(endpoint.as_str()),
                         )
                     });
+                    let known: HashSet<_> = known.into_iter().collect();
                     let icons = apps
                         .iter()
-                        .filter_map(|app| app.icon_path.clone())
-                        .filter(|path| !known.contains(path))
+                        .filter_map(|app| app.icon_path.as_ref())
+                        .filter(|path| !known.contains(*path))
+                        .cloned()
                         .map(|path| {
                             let png = volume_sessions::app_icon_png(&path, icon_px);
                             (path, png)
@@ -777,8 +779,11 @@ impl PopupView {
             return;
         }
         self.applied_apps_refresh = refresh;
-        self.icons
-            .retain(|path, _| apps.iter().any(|app| app.icon_path.as_ref() == Some(path)));
+        if !self.icons.is_empty() {
+            let mut active = HashSet::with_capacity(apps.len());
+            active.extend(apps.iter().filter_map(|app| app.icon_path.as_ref()));
+            self.icons.retain(|path, _| active.contains(path));
+        }
         for (path, png) in icons {
             let image =
                 png.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, (*png).clone())));
@@ -807,10 +812,17 @@ impl PopupView {
         // Rows coming in with a swap ride its fade, not their own.
         let animate = !self.closing && !self.list_fade.active(now);
         let live_before = self.live_apps();
+        // group_apps emits one row per key. Unmatched rows leave in their
+        // original order, including any already partway through a fade.
+        let mut unmatched: HashMap<_, _> = self
+            .apps
+            .iter()
+            .map(|row| (row.app.key.as_str(), row))
+            .collect();
         let mut rows = Vec::with_capacity(apps.len());
         for app in apps {
-            let previous = self.apps.iter().find(|row| row.app.key == app.key);
-            let dragging = self.dragging == Some(Target::App(app.key.clone()));
+            let previous = unmatched.remove(app.key.as_str());
+            let dragging = matches!(&self.dragging, Some(Target::App(key)) if *key == app.key);
             let local_percent = previous.and_then(|row| row.local_percent);
             let mut presence = match previous {
                 Some(row) if animate => row.presence.clone(),
@@ -832,9 +844,9 @@ impl PopupView {
             });
         }
         // While open, gone apps collapse where they were instead of vanishing.
-        if animate {
+        if animate && !unmatched.is_empty() {
             for (index, old) in self.apps.iter().enumerate() {
-                if rows.iter().any(|row| row.app.key == old.app.key) {
+                if !unmatched.contains_key(old.app.key.as_str()) {
                     continue;
                 }
                 let mut presence = old.presence.clone();
