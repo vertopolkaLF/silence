@@ -595,13 +595,12 @@ pub fn list_selectable_apps() -> Vec<SelectableApp> {
         });
     }
 
-    apps.sort_by(|a, b| {
-        (!a.has_audio_session)
-            .cmp(&(!b.has_audio_session))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.key.cmp(&b.key))
-    });
+    sort_selectable_apps(&mut apps);
     apps
+}
+
+fn sort_selectable_apps(apps: &mut [SelectableApp]) {
+    apps.sort_by_cached_key(|a| (!a.has_audio_session, a.name.to_lowercase(), a.key.clone()));
 }
 
 fn is_ignored_shell_exe(file_name: &str) -> bool {
@@ -1008,8 +1007,8 @@ fn snap_step(current: i32, steps: i32, step: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        RenderDefaults, apply_delta_level, select_target_session_indices, snap_step,
-        step_level_and_mute, target_endpoint_groups,
+        RenderDefaults, SelectableApp, apply_delta_level, select_target_session_indices, snap_step,
+        sort_selectable_apps, step_level_and_mute, target_endpoint_groups,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1017,6 +1016,36 @@ mod tests {
         id: &'static str,
         endpoint: &'static str,
         active: bool,
+    }
+
+    #[test]
+    fn selectable_apps_sort_stably_by_session_lowercase_name_and_exact_key() {
+        let app = |name: &str, key: &str, has_audio_session| SelectableApp {
+            key: key.into(),
+            name: name.into(),
+            path: None,
+            has_audio_session,
+        };
+        let mut apps = [
+            app("Alpha", "0", false),
+            app("İ", "a", true),
+            app("Zulu", "1", true),
+            app("i\u{307}", "Z", true),
+            app("İ", "Z", true),
+        ];
+
+        sort_selectable_apps(&mut apps);
+
+        assert_eq!(
+            apps,
+            [
+                app("i\u{307}", "Z", true),
+                app("İ", "Z", true),
+                app("İ", "a", true),
+                app("Zulu", "1", true),
+                app("Alpha", "0", false),
+            ]
+        );
     }
 
     #[test]
