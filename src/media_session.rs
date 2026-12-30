@@ -1371,11 +1371,35 @@ fn read_cover(
     let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()?;
     let mut bytes = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut bytes).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let png = cover_png(&bytes)?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+}
+
+fn cover_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::DynamicImage;
+
+    let square = match image::load_from_memory(bytes).ok()? {
+        // RGB8 only needs an opaque alpha channel. Add it at thumbnail size.
+        DynamicImage::ImageRgb8(rgb) => DynamicImage::ImageRgb8(cover_square(rgb)?).into_rgba8(),
+        decoded => cover_square(decoded.into_rgba8())?,
+    };
+    let mut png = Vec::new();
+    DynamicImage::ImageRgba8(square)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+fn cover_square<P: image::Pixel<Subpixel = u8> + 'static>(
+    decoded: image::ImageBuffer<P, Vec<u8>>,
+) -> Option<image::ImageBuffer<P, Vec<u8>>> {
     let (width, height) = decoded.dimensions();
     let edge = width.min(height);
     if edge == 0 {
         return None;
+    }
+    if width == height && edge <= COVER_PX {
+        return Some(decoded);
     }
     // Video players hand out 16:9 frames; the widget's cover is square.
     let square = image::imageops::crop_imm(
@@ -1384,19 +1408,18 @@ fn read_cover(
         (height - edge) / 2,
         edge,
         edge,
-    )
-    .to_image();
-    let target = COVER_PX.min(edge);
-    let square = if target == edge {
-        square
+    );
+    // Resize the borrowed crop directly to avoid another full-size pixel buffer.
+    Some(if edge <= COVER_PX {
+        square.to_image()
     } else {
-        image::imageops::resize(&square, target, target, image::imageops::FilterType::CatmullRom)
-    };
-    let mut png = Vec::new();
-    image::DynamicImage::ImageRgba8(square)
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+        image::imageops::resize(
+            &*square,
+            COVER_PX,
+            COVER_PX,
+            image::imageops::FilterType::CatmullRom,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1404,6 +1427,57 @@ mod tests {
     use super::*;
 
     const SEC: i64 = 10_000_000;
+
+    #[test]
+    fn cover_matches_owned_center_crop_byte_for_byte() {
+        use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage, imageops};
+
+        fn png(image: &DynamicImage) -> Vec<u8> {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        }
+
+        for (w, h) in [
+            (1, 1),
+            (17, 8),
+            (8, 17),
+            (192, 192),
+            (193, 193),
+            (405, 224),
+            (224, 405),
+        ] {
+            let rgba = DynamicImage::ImageRgba8(RgbaImage::from_fn(w, h, |x, y| {
+                Rgba([x as u8, y as u8, (x ^ y) as u8, (3 * x + 7 * y) as u8])
+            }));
+            for source in [DynamicImage::ImageRgb8(rgba.to_rgb8()), rgba] {
+                let edge = w.min(h);
+                let mut expected = source
+                    .to_rgba8()
+                    .view((w - edge) / 2, (h - edge) / 2, edge, edge)
+                    .to_image();
+                if edge > COVER_PX {
+                    expected = imageops::resize(
+                        &expected,
+                        COVER_PX,
+                        COVER_PX,
+                        imageops::FilterType::CatmullRom,
+                    );
+                }
+                let actual = cover_png(&png(&source)).unwrap();
+                assert!(
+                    actual == png(&DynamicImage::ImageRgba8(expected)),
+                    "{w}x{h} {:?}",
+                    source.color()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cover_rejects_truncated_png() {
+        assert!(cover_png(b"\x89PNG\r\n\x1a\n").is_none());
+    }
 
     fn snap(
         app: &str,
