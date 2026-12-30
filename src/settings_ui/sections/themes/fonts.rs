@@ -3,6 +3,7 @@ use super::{SettingsApp, Target, controls, form};
 use crate::gpui_overlay::{fonts::FAMILIES, theme::THEMES};
 use controls::{SelectOption, SelectOptions};
 use gpui::{prelude::*, *};
+use std::rc::Rc;
 
 fn option(name: &str) -> SelectOption {
     let family = SharedString::from(name.to_owned());
@@ -11,7 +12,7 @@ fn option(name: &str) -> SelectOption {
     item
 }
 
-fn catalogue(names: Vec<String>) -> Vec<SelectOption> {
+fn catalogue(names: Vec<String>) -> Rc<Vec<SelectOption>> {
     let mut options = vec![SelectOption::new("", "Theme default")];
     options.extend(FAMILIES.iter().map(|name| option(name).group("Bundled")));
     // GPUI includes our private settings subsets in all_font_names too.
@@ -29,7 +30,19 @@ fn catalogue(names: Vec<String>) -> Vec<SelectOption> {
         }
         options.push(option(&name).group("Windows"));
     }
-    options
+    Rc::new(options)
+}
+
+fn picker_options(catalogue: &Rc<Vec<SelectOption>>, value: &str) -> Rc<Vec<SelectOption>> {
+    let mut items = Rc::clone(catalogue);
+    if !items.iter().any(|item| item.value.as_ref() == value) {
+        // A missing family belongs only to this picker, never to the cached catalogue.
+        Rc::make_mut(&mut items).push(
+            SelectOption::new(value.to_owned(), format!("{value} (unavailable)"))
+                .group("Unavailable"),
+        );
+    }
+    items
 }
 
 #[derive(Clone, Copy)]
@@ -91,26 +104,19 @@ impl Role {
             .current(&app.snapshot.config)
             .unwrap_or_default()
             .to_owned();
-        let items = if app.open_select.as_deref() == Some(id) {
-            let mut items = app
+        let mut options = if app.open_select.as_deref() == Some(id) {
+            let catalogue_items = app
                 .sections
                 .themes
                 .font_options
-                .get_or_insert_with(|| catalogue(cx.text_system().all_font_names()))
-                .clone();
-            if !items.iter().any(|item| item.value.as_ref() == value) {
-                items.push(
-                    SelectOption::new(value.clone(), format!("{value} (unavailable)"))
-                        .group("Unavailable"),
-                );
-            }
-            items
+                .get_or_insert_with(|| catalogue(cx.text_system().all_font_names()));
+            SelectOptions::shared(picker_options(catalogue_items, &value))
         } else if value.is_empty() {
-            vec![SelectOption::new("", "Theme default")]
+            SelectOptions::new(vec![SelectOption::new("", "Theme default")])
         } else {
-            vec![option(&value)]
-        };
-        let mut options = SelectOptions::new(items).row(label);
+            SelectOptions::new(vec![option(&value)])
+        }
+        .row(label);
         options.searchable = true;
         controls::select(
             id,
@@ -181,7 +187,26 @@ pub(super) fn rows(
 
 #[cfg(test)]
 mod tests {
-    use super::{FAMILIES, Role, catalogue};
+    use super::{FAMILIES, Rc, Role, catalogue, picker_options};
+
+    #[test]
+    fn picker_options_keep_unavailable_families_out_of_the_shared_catalogue() {
+        let items = catalogue(vec!["Georgia".into()]);
+        let len = items.len();
+        for value in ["", FAMILIES[0], "Georgia"] {
+            assert!(Rc::ptr_eq(&items, &picker_options(&items, value)));
+        }
+        for value in ["Missing", "Another"] {
+            let options = picker_options(&items, value);
+            assert_eq!(options.len(), len + 1);
+            assert_eq!(&options[..len], items.as_slice());
+            let missing = &options[len];
+            assert_eq!(missing.value.as_ref(), value);
+            assert_eq!(missing.label.as_ref(), format!("{value} (unavailable)"));
+            assert_eq!(missing.group_label.as_deref(), Some("Unavailable"));
+        }
+        assert_eq!(items.len(), len);
+    }
 
     #[test]
     fn overlay_font_catalogue_excludes_private_subsets_and_duplicate_names() {
