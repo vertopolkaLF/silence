@@ -33,25 +33,13 @@ const VOICE_PITCH_MIN_HZ: f64 = 60.0;
 const VOICE_PITCH_MAX_HZ: f64 = 400.0;
 const VOICE_AUTOCORR_MIN: f64 = 0.50;
 const VOICE_HF_RATIO_MAX: f64 = 0.40;
+const VOICE_NARROWBAND_RATIO: f64 = 0.98;
 const VOICE_ABS_MIN_DB: f64 = -45.0;
 const VOICE_ABOVE_FLOOR_DB: f64 = 12.0;
 const VOICE_WINDOW_FRAMES: usize = 8; // 8 x 25 ms = 200 ms
 const VOICE_CONFIRM_FRAMES: usize = 5;
 
-#[derive(Clone, Copy, Debug)]
-struct VoiceFrameFeatures {
-    rms_db: f64,
-    autocorr: f64,
-    hf_ratio: f64,
-    narrowband: bool,
-}
-
-#[cfg(test)]
-fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
-    voice_frame_features_above(samples, VOICE_ABS_MIN_DB)
-}
-
-fn voice_frame_features_above(samples: &[f32], gate_db: f64) -> VoiceFrameFeatures {
+fn classify_voice_frame(samples: &[f32], gate_db: f64) -> (f64, bool) {
     let mut buf = [0f64; VOICE_FRAME_SAMPLES];
     let take = samples.len().min(VOICE_FRAME_SAMPLES);
     for (dst, src) in buf.iter_mut().zip(&samples[..take]) {
@@ -64,25 +52,24 @@ fn voice_frame_features_above(samples: &[f32], gate_db: f64) -> VoiceFrameFeatur
     let rms = (buf.iter().map(|v| v * v).sum::<f64>() / VOICE_FRAME_SAMPLES as f64).sqrt();
     let rms_db = 20.0 * (rms + 1e-12).log10();
 
-    // Keep the RMS for floor adaptation, but skip Pearson and DFT when
-    // this frame cannot be voiced. It still advances the confirmation window.
-    if rms_db <= gate_db {
-        return VoiceFrameFeatures {
-            rms_db,
-            autocorr: 0.0,
-            hf_ratio: 0.0,
-            narrowband: false,
-        };
-    }
+    // Even rejected frames contribute to the noise floor and confirmation window.
+    let voiced = rms_db > gate_db && voice_has_pitch(&buf) && voice_has_speech_spectrum(&mut buf);
+    (rms_db, voiced)
+}
 
+fn voice_has_pitch(buf: &[f64; VOICE_FRAME_SAMPLES]) -> bool {
     // Pearson correlation with a pitch-shifted copy, per lag:
     // cov(a, b) / sqrt(var(a) * var(b)) over the overlapping segment.
     // (A plain biased autocorrelation inflates large lags and lets
     // silence/edges look periodic; per-segment Pearson does not.)
     let lag_min = (VOICE_SAMPLE_RATE as f64 / VOICE_PITCH_MAX_HZ) as usize;
     let lag_max = (VOICE_SAMPLE_RATE as f64 / VOICE_PITCH_MIN_HZ) as usize;
-    let mut autocorr_peak = 0f64;
-    for lag in lag_min..lag_max {
+    // Only one lag needs to pass. Probe across the pitch range first, then
+    // check every remaining lag so even a one-sample-wide peak counts.
+    const STRIDE: usize = 8;
+    let lags = lag_min..lag_max;
+    let probes = lags.clone().step_by(STRIDE);
+    for lag in probes.chain(lags.filter(|lag| (lag - lag_min) % STRIDE != 0)) {
         let n = (VOICE_FRAME_SAMPLES - lag) as f64;
         let (mut sum_a, mut sum_b) = (0f64, 0f64);
         let (mut sq_a, mut sq_b, mut cross) = (0f64, 0f64, 0f64);
@@ -101,11 +88,14 @@ fn voice_frame_features_above(samples: &[f32], gate_db: f64) -> VoiceFrameFeatur
         let var_a = (sq_a - n * mean_a * mean_a).max(0.0);
         let var_b = (sq_b - n * mean_b * mean_b).max(0.0);
         let denom = (var_a * var_b).sqrt();
-        if denom > 1e-18 {
-            autocorr_peak = autocorr_peak.max(cov / denom);
+        if denom > 1e-18 && cov / denom >= VOICE_AUTOCORR_MIN {
+            return true;
         }
     }
+    false
+}
 
+fn voice_has_speech_spectrum(buf: &mut [f64; VOICE_FRAME_SAMPLES]) -> bool {
     // One period covers every DFT bin. Window each sample just once per frame.
     static HANN: std::sync::LazyLock<[f64; VOICE_FRAME_SAMPLES]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|i| {
@@ -118,11 +108,22 @@ fn voice_frame_features_above(samples: &[f32], gate_db: f64) -> VoiceFrameFeatur
                 (std::f64::consts::TAU * i as f64 / VOICE_FRAME_SAMPLES as f64).sin_cos()
             })
         });
+    let mut energy = 0.0;
     for (value, window) in buf.iter_mut().zip(HANN.iter()) {
         *value *= window;
+        energy += *value * *value;
     }
+    // Parseval for the unnormalized DFT of a real frame: bins 2..198
+    // have disjoint conjugate partners, so their sum is at most N*energy/2.
+    // Include the same denominator bias and leave 0.1% of this bound for
+    // roundoff. Ambiguous cases use the original full sums and comparisons.
+    const BIAS: f64 = 1e-18;
+    const MARGIN: f64 = 0.001;
+    let bound = (VOICE_FRAME_SAMPLES as f64 / 2.0) * energy + BIAS;
+    let required_low = (1.0 - VOICE_HF_RATIO_MAX + MARGIN) * bound;
+    let required_outside = (1.0 - VOICE_NARROWBAND_RATIO + MARGIN) * bound;
     let roots = &*ROOTS;
-    let mut total_power = 1e-18f64;
+    let mut total_power = BIAS;
     let mut hf_power = 0f64;
     // A Hann-windowed sinusoid spreads across adjacent bins, especially
     // between bin centers. Track the strongest three-bin band in one pass.
@@ -141,15 +142,15 @@ fn voice_frame_features_above(samples: &[f32], gate_db: f64) -> VoiceFrameFeatur
         total_power += power;
         if bin * 40 > 5000 {
             hf_power += power;
+        } else if total_power > required_low && total_power - peak_band > required_outside {
+            // This low-frequency prefix already covers enough of the final
+            // total. No three-bin band (even across the prefix boundary)
+            // can take more than peak_band from it.
+            return true;
         }
     }
 
-    VoiceFrameFeatures {
-        rms_db,
-        autocorr: autocorr_peak,
-        hf_ratio: hf_power / total_power,
-        narrowband: peak_band >= 0.98 * total_power,
-    }
+    peak_band < VOICE_NARROWBAND_RATIO * total_power && hf_power / total_power <= VOICE_HF_RATIO_MAX
 }
 
 struct SpeechDetector {
@@ -178,16 +179,12 @@ impl SpeechDetector {
 
     fn process_frame(&mut self, samples: &[f32], now_ms: u64) -> bool {
         let gate_db = VOICE_ABS_MIN_DB.max(self.floor_db + VOICE_ABOVE_FLOOR_DB);
-        let features = voice_frame_features_above(samples, gate_db);
-        let voiced = features.rms_db > gate_db
-            && !features.narrowband
-            && features.autocorr >= VOICE_AUTOCORR_MIN
-            && features.hf_ratio <= VOICE_HF_RATIO_MAX;
-        if features.rms_db < self.floor_db {
-            self.floor_db += 0.20 * (features.rms_db - self.floor_db);
+        let (rms_db, voiced) = classify_voice_frame(samples, gate_db);
+        if rms_db < self.floor_db {
+            self.floor_db += 0.20 * (rms_db - self.floor_db);
         } else if !voiced {
             // A long conversation is not a progressively louder room.
-            self.floor_db += 0.002 * (features.rms_db - self.floor_db);
+            self.floor_db += 0.002 * (rms_db - self.floor_db);
         }
         self.floor_db = self.floor_db.clamp(-70.0, -30.0);
 
@@ -722,20 +719,14 @@ mod voice_activity_tests {
     }
 
     #[test]
-    fn adaptive_gate_skips_features_at_and_below_threshold() {
+    fn adaptive_gate_rejects_frames_at_and_below_threshold() {
         let frame: Vec<_> = voiced_speech(1).iter().map(|s| s * 0.125).collect();
-        let raw = voice_frame_features(&frame);
-        assert!(raw.rms_db > VOICE_ABS_MIN_DB);
-        assert!(raw.autocorr >= VOICE_AUTOCORR_MIN);
-        assert!(!raw.narrowband && raw.hf_ratio <= VOICE_HF_RATIO_MAX);
+        let (rms_db, voiced) = classify_voice_frame(&frame, VOICE_ABS_MIN_DB);
+        assert!(rms_db > VOICE_ABS_MIN_DB && voiced);
 
-        for gate in [raw.rms_db.next_down(), raw.rms_db, raw.rms_db.next_up()] {
-            let features = voice_frame_features_above(&frame, gate);
-            let passes = raw.rms_db > gate;
-            assert_eq!(features.rms_db, raw.rms_db);
-            assert_eq!(features.autocorr, if passes { raw.autocorr } else { 0.0 });
-            assert_eq!(features.hf_ratio, if passes { raw.hf_ratio } else { 0.0 });
-            assert!(!features.narrowband);
+        for gate in [rms_db.next_down(), rms_db, rms_db.next_up()] {
+            let passes = rms_db > gate;
+            assert_eq!(classify_voice_frame(&frame, gate), (rms_db, passes));
 
             let mut detector = SpeechDetector::new();
             detector.floor_db = gate - VOICE_ABOVE_FLOOR_DB;
@@ -746,12 +737,50 @@ mod voice_activity_tests {
     }
 
     #[test]
+    fn pitch_accepts_threshold_at_last_lag_after_final_probe() {
+        // Only lag 265 aligns the first pair. At unit amplitude both
+        // segments have zero mean and Pearson is 2 / sqrt(2 * 8) = 0.5.
+        for amplitude in [1.0 - 1e-12, 1.0, 1.0 + 1e-12] {
+            let mut frame = [0.0; VOICE_FRAME_SAMPLES];
+            frame[..2].copy_from_slice(&[1.0, -1.0]);
+            frame[265..273]
+                .copy_from_slice(&[amplitude, -amplitude, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
+            assert_eq!(voice_has_pitch(&frame), amplitude >= 1.0);
+        }
+    }
+
+    #[test]
+    fn speech_spectrum_resolves_both_sides_of_power_thresholds() {
+        // Bin-centered tones have nearly all their Hann power in three bins.
+        // In the last two cases the low bins alone look like speech, but
+        // only the full spectrum resolves which side of 40% we're on.
+        for (second, high, expected) in [
+            (0.0199_f64, 0.0_f64, false),
+            (0.0201, 0.0, true),
+            (0.2, 0.3999, true),
+            (0.2, 0.4001, false),
+        ] {
+            let frame: [f32; VOICE_FRAME_SAMPLES] = std::array::from_fn(|i| {
+                let t = std::f64::consts::TAU * i as f64 / VOICE_SAMPLE_RATE as f64;
+                ((1.0 - second - high).sqrt() * (400.0 * t).sin()
+                    + second.sqrt() * (1200.0 * t).sin()
+                    + high.sqrt() * (6000.0 * t).sin()) as f32
+            });
+            assert_eq!(
+                classify_voice_frame(&frame, VOICE_ABS_MIN_DB).1,
+                expected,
+                "1200 Hz share {second}, 6000 Hz share {high}"
+            );
+        }
+    }
+
+    #[test]
     fn gated_frames_still_adapt_floor_and_advance_confirmation_window() {
         let mut detector = SpeechDetector::new();
         detector.floor_db = -40.0;
         let speech = voiced_speech(1);
         let quiet: Vec<_> = speech.iter().map(|s| s * 0.125).collect();
-        let rms = voice_frame_features(&quiet).rms_db;
+        let (rms, _) = classify_voice_frame(&quiet, VOICE_ABS_MIN_DB);
         assert!(rms > detector.floor_db && rms < detector.floor_db + VOICE_ABOVE_FLOOR_DB);
         let now = feed(&mut detector, &speech.repeat(VOICE_WINDOW_FRAMES), 0);
         assert_eq!(detector.voiced_frames, VOICE_WINDOW_FRAMES as u64);
