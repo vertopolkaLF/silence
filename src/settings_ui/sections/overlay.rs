@@ -1056,48 +1056,12 @@ pub(crate) fn action_options() -> Vec<SelectOption> {
         .collect()
 }
 
-pub(crate) fn target_options(
+pub(crate) fn device_target_options(
     action: crate::HotkeyAction,
     devices: Vec<crate::MicDevice>,
     output_devices: Vec<crate::AudioDevice>,
-    audio_apps: &[crate::volume_sessions::SelectableApp],
-    current_target: Option<&str>,
     name_display: &str,
 ) -> Vec<SelectOption> {
-    if action.uses_app_target() {
-        let mut options = vec![
-            SelectOption::new("", "Active app")
-                .detail("Currently focused window")
-                .icon("window-frame-linear"),
-        ];
-        for app in audio_apps {
-            let (group, ic, detail) = if app.has_audio_session {
-                ("Playing audio", "volume-loud-linear", "Audio session active")
-            } else {
-                ("Open apps", "window-frame-linear", "Visible window")
-            };
-            options.push(
-                SelectOption::new(app.key.clone(), app.name.clone())
-                    .group(group)
-                    .detail(detail)
-                    .icon(ic),
-            );
-        }
-        if let Some(target) = current_target.filter(|t| !t.trim().is_empty())
-            && !audio_apps.iter().any(|app| app.key == target)
-        {
-            let label =
-                crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target));
-            options.push(
-                SelectOption::new(target.to_string(), label)
-                    .group("Saved app")
-                    .detail("Not currently running")
-                    .icon("window-frame-linear"),
-            );
-        }
-        return options;
-    }
-
     match action {
         crate::HotkeyAction::SetDefaultInputDevice
         | crate::HotkeyAction::ToggleDefaultInputDevice => devices
@@ -1731,18 +1695,11 @@ fn editor(
                 },
             ));
         } else if action.uses_app_target() {
-            let mut opts = SelectOptions::new(target_options(
-                action,
-                app.snapshot.devices.clone(),
-                app.snapshot.output_devices.clone(),
-                &app.snapshot.audio_apps,
-                binding.target.as_deref(),
-                &app.snapshot.config.advanced.audio_device_name_display,
-            ));
-            opts.searchable = true;
+            let current = SharedString::from(binding.target.unwrap_or_default());
+            let opts = super::app_target::options(&current, None);
             let select = controls::select(
                 "overlay-action-target",
-                binding.target.clone().unwrap_or_default(),
+                current,
                 opts,
                 app,
                 window,
@@ -1832,12 +1789,10 @@ fn editor(
                     binding.target.clone()
                 }
                 .unwrap_or_default();
-                let opts = target_options(
+                let opts = device_target_options(
                     action,
                     app.snapshot.devices.clone(),
                     app.snapshot.output_choices(),
-                    &app.snapshot.audio_apps,
-                    Some(&value),
                     &app.snapshot.config.advanced.audio_device_name_display,
                 );
                 body = body.child(field(
@@ -1983,7 +1938,7 @@ fn editor(
             anchored()
                 .position(point(px(0.), px(0.)))
                 .child(backdrop)
-                .children(picker(app, slot, &binding, window, cx)),
+                .children(picker(app, slot, binding.action, window, cx)),
         )
         .with_priority(10)
         .into_any_element(),
@@ -1992,7 +1947,7 @@ fn editor(
 fn picker(
     app: &mut SettingsApp,
     slot: OverlayActionSlot,
-    binding: &crate::OverlayActionBinding,
+    current_action: Option<crate::HotkeyAction>,
     window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> Option<AnyElement> {
@@ -2054,9 +2009,9 @@ fn picker(
                 let id = SharedString::from(format!("overlay-pick-{}", option.value));
                 let value = option.value.clone();
                 let selected = if value.is_empty() {
-                    binding.action.is_none()
+                    current_action.is_none()
                 } else {
-                    binding.action == Some(crate::HotkeyAction::from_id(value.as_ref()))
+                    current_action == Some(crate::HotkeyAction::from_id(value.as_ref()))
                 };
                 let (pointer, h, _) = controls::hover_tween(id.clone(), window, cx);
                 let active = anim::tween(

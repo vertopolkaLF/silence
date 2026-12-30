@@ -764,53 +764,12 @@ pub(crate) fn render(
     ]
 }
 
-fn target_options(
+fn device_target_options(
     action: crate::HotkeyAction,
     devices: Vec<crate::MicDevice>,
     output_devices: Vec<crate::AudioDevice>,
-    audio_apps: &[crate::volume_sessions::SelectableApp],
-    current_target: Option<&str>,
-    current_target_name: Option<&str>,
     name_display: &str,
 ) -> Vec<SelectOption> {
-    if action.uses_app_target() {
-        let mut options = vec![
-            SelectOption::new("", "Active app")
-                .detail("Currently focused window")
-                .icon("window-frame-linear"),
-        ];
-        for app in audio_apps {
-            let (group, ic, detail) = if app.has_audio_session {
-                ("Playing audio", "volume-loud-linear", "Audio session active")
-            } else {
-                ("Open apps", "window-frame-linear", "Visible window")
-            };
-            options.push(
-                SelectOption::new(app.key.clone(), app.name.clone())
-                    .group(group)
-                    .detail(detail)
-                    .icon(ic),
-            );
-        }
-        if let Some(target) = current_target.filter(|t| !t.trim().is_empty())
-            && !audio_apps.iter().any(|app| app.key == target)
-        {
-            let label = current_target_name
-                .filter(|name| !name.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    crate::volume_sessions::app_display_name_for_path(std::path::Path::new(target))
-                });
-            options.push(
-                SelectOption::new(target.to_string(), label)
-                    .group("Saved app")
-                    .detail("Not currently running")
-                    .icon("window-frame-linear"),
-            );
-        }
-        return options;
-    }
-
     match action {
         crate::HotkeyAction::SetDefaultInputDevice
         | crate::HotkeyAction::ToggleDefaultInputDevice => devices
@@ -2448,20 +2407,12 @@ pub(crate) fn modal_host(
                 },
             ));
         } else if draft.action.uses_app_target() {
-            let mut options = SelectOptions::new(target_options(
-                draft.action,
-                app.snapshot.devices.clone(),
-                app.snapshot.output_devices.clone(),
-                &app.snapshot.audio_apps,
-                draft.target.as_deref(),
-                draft.target_name.as_deref(),
-                &app.snapshot.config.advanced.audio_device_name_display,
-            ));
-            options.searchable = true;
+            let current = SharedString::from(draft.target.unwrap_or_default());
+            let mut options = super::app_target::options(&current, draft.target_name);
             options.trigger_height = Some(48.);
             let select = controls::select(
                 "hotkey-target",
-                draft.target.clone().unwrap_or_default(),
+                current,
                 options,
                 app,
                 window,
@@ -2561,17 +2512,10 @@ pub(crate) fn modal_host(
                 } else {
                     &draft.target
                 };
-                let mut options = SelectOptions::new(target_options(
+                let mut options = SelectOptions::new(device_target_options(
                     draft.action,
                     app.snapshot.devices.clone(),
                     app.snapshot.output_choices(),
-                    &app.snapshot.audio_apps,
-                    target.as_deref(),
-                    if second {
-                        draft.target_2_name.as_deref()
-                    } else {
-                        draft.target_name.as_deref()
-                    },
                     &app.snapshot.config.advanced.audio_device_name_display,
                 ));
                 options.trigger_height = Some(48.);

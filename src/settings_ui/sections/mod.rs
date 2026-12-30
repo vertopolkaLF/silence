@@ -8,6 +8,7 @@ use super::{
 };
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 pub(crate) mod about;
+mod app_target;
 pub(crate) mod auto_mute;
 pub(crate) mod devices;
 pub(crate) mod devices_properties;
