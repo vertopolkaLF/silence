@@ -540,23 +540,46 @@ fn remove_sound(app: &mut SettingsApp, id: &str, cx: &mut Context<SettingsApp>) 
     });
 }
 
-fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<SettingsApp>) -> Div {
-    let sounds = &app.snapshot.config.sound_settings.custom_sounds;
-    let state = &mut app.sections.sounds;
+const LIBRARY_TRANSITION_MS: u64 = 220;
+
+fn sync_rows(sounds: &[crate::CustomSound], state: &mut State, now: Instant) -> Vec<LibraryRow> {
+    use std::collections::HashMap;
+
+    // Most frames only redraw an unchanged library. Compare paths verbatim:
+    // Path equality would hide changes to separators and "." components.
+    if state.library_initialized
+        && state.library.len() == sounds.len()
+        && state.library.iter().zip(sounds).all(|(row, sound)| {
+            row.removing.is_none()
+                && row.sound.id == sound.id
+                && row.sound.original_file_name == sound.original_file_name
+                && row.sound.path.as_os_str() == sound.path.as_os_str()
+        })
+    {
+        return state.library.clone();
+    }
+
     state.library.retain(|row| {
-        !row.removing
-            .is_some_and(|started| started.elapsed() >= Duration::from_millis(220))
+        !row.removing.is_some_and(|started| {
+            now.duration_since(started) >= Duration::from_millis(LIBRARY_TRANSITION_MS)
+        })
     });
+    // Each ID has one row. The first occurrence wins, including on updates.
+    let mut pending = HashMap::with_capacity(sounds.len());
+    for sound in sounds {
+        pending.entry(sound.id.as_str()).or_insert(sound);
+    }
     for row in &mut state.library {
-        if let Some(sound) = sounds.iter().find(|sound| sound.id == row.sound.id) {
+        if let Some(sound) = pending.remove(row.sound.id.as_str()) {
             row.sound = sound.clone();
             row.removing = None;
         } else if row.removing.is_none() {
-            row.removing = Some(Instant::now());
+            row.removing = Some(now);
         }
     }
+    // Keep existing rows in place and append new IDs in configuration order.
     for sound in sounds {
-        if !state.library.iter().any(|row| row.sound.id == sound.id) {
+        if pending.remove(sound.id.as_str()).is_some() {
             state.library.push(LibraryRow {
                 sound: sound.clone(),
                 entering: state.library_initialized,
@@ -565,7 +588,12 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         }
     }
     state.library_initialized = true;
-    let rows = state.library.clone();
+    state.library.clone()
+}
+
+fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<SettingsApp>) -> Div {
+    let sounds = &app.snapshot.config.sound_settings.custom_sounds;
+    let rows = sync_rows(sounds, &mut app.sections.sounds, Instant::now());
     let count = rows.len();
     // One card, like the hotkey list; with no files there is no card at all.
     let mut library = div()
@@ -610,7 +638,7 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
             SharedString::from(format!("{id}-presence")),
             if row.entering { 0. } else { 1. },
             if row.removing.is_some() { 0. } else { 1. },
-            Transition::new(220, Easing::Ease),
+            Transition::new(LIBRARY_TRANSITION_MS, Easing::Ease),
         );
         let preview = preview_button(
             format!("{id}-preview"),
@@ -703,4 +731,93 @@ fn library(app: &mut SettingsApp, window: &mut Window, cx: &mut Context<Settings
         );
     }
     library
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Instant, State, sync_rows};
+    use crate::CustomSound;
+
+    fn sound(id: &str, file: &str) -> CustomSound {
+        CustomSound {
+            id: id.into(),
+            path: file.into(),
+            original_file_name: file.into(),
+        }
+    }
+
+    #[test]
+    fn keeps_row_order_and_uses_the_first_sound_per_id() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let initial = [sound("a", "a"), sound("a", "ignored"), sound("b", "b")];
+        let rows = sync_rows(&initial, &mut state, now);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].sound, initial[0]);
+        assert!(rows.iter().all(|row| !row.entering));
+
+        let next = [
+            sound("c", "c"),
+            sound("b", "b"),
+            sound("a", "updated"),
+            sound("a", "ignored"),
+            sound("d", "d"),
+            sound("c", "ignored"),
+        ];
+        let rows = sync_rows(&next, &mut state, now);
+        assert_eq!(rows.len(), 4);
+        for (row, index) in rows.iter().zip([2, 1, 0, 4]) {
+            assert_eq!(row.sound, next[index]);
+            assert!(row.removing.is_none());
+        }
+        assert!(!rows[0].entering && !rows[1].entering);
+        assert!(rows[2].entering && rows[3].entering);
+    }
+
+    #[test]
+    fn empty_first_render_still_animates_additions_and_refreshes_metadata() {
+        let mut state = State::default();
+        let now = Instant::now();
+        assert!(sync_rows(&[], &mut state, now).is_empty());
+        let sounds = [sound("a", "a")];
+        assert!(sync_rows(&sounds, &mut state, now)[0].entering);
+        let mut changed = [sound("a", "renamed")];
+        for _ in 0..2 {
+            let rows = sync_rows(&changed, &mut state, now);
+            assert_eq!(rows[0].sound, changed[0]);
+            assert!(rows[0].entering);
+        }
+        changed[0].path = "./renamed".into();
+        let rows = sync_rows(&changed, &mut state, now);
+        assert_eq!(rows[0].sound.path.as_os_str(), "./renamed");
+    }
+
+    #[test]
+    fn return_cancels_removal_until_expiry_then_appends_as_new() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let sounds = [sound("a", "a"), sound("b", "b")];
+        sync_rows(&sounds, &mut state, now);
+        let rows = sync_rows(&sounds[1..], &mut state, now);
+        assert_eq!(rows[0].removing, Some(now));
+        let before = now + Duration::from_millis(219);
+        let rows = sync_rows(&sounds[1..], &mut state, before);
+        assert_eq!(rows[0].removing, Some(now));
+        let rows = sync_rows(&sounds, &mut state, before);
+        assert_eq!(rows[0].sound, sounds[0]);
+        assert!(rows[0].removing.is_none());
+        assert!(!rows[0].entering);
+
+        sync_rows(&sounds[1..], &mut state, before);
+        let rows = sync_rows(&sounds, &mut state, before + Duration::from_millis(220));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].sound, sounds[1]);
+        assert_eq!(rows[1].sound, sounds[0]);
+        assert!(rows[1].entering);
+        assert!(rows[1].removing.is_none());
+
+        let later = now + Duration::from_secs(1);
+        assert_eq!(sync_rows(&[], &mut state, later).len(), 2);
+        assert!(sync_rows(&[], &mut state, later + Duration::from_millis(220)).is_empty());
+    }
 }
