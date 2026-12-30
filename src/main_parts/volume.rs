@@ -726,23 +726,31 @@ fn volume_osd_style(config: &VolumeConfig) -> volume_osd::VolumeOsdStyle {
     }
 }
 
+fn volume_osd_enabled(app: &AppState) -> bool {
+    app.modules.volume && app.volume.osd.enabled
+}
+
 fn show_volume_osd(content: volume_osd::VolumeOsdContent) {
-    let (enabled, style) = {
+    let style = {
         let app = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            app.modules.volume && app.volume.osd.enabled,
-            volume_osd_style(&app.volume),
-        )
+        if !volume_osd_enabled(&app) {
+            return;
+        }
+        volume_osd_style(&app.volume)
     };
-    if !enabled {
-        return;
-    }
     volume_osd::volume_osd_show(content, &style);
 }
 
 /// The wheel moved one app's volume (over its taskbar button). Any thread.
 /// `preview` is where the taskbar's window preview probably is.
 pub(crate) fn show_app_volume_osd(app: volume_sessions::AppVolume, preview: Option<RECT>) {
+    // Skip icon I/O when disabled. show_volume_osd rechecks after extraction.
+    if app.icon_path.is_some() {
+        let state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !volume_osd_enabled(&state) {
+            return;
+        }
+    }
     let icon = app
         .icon_path
         .as_deref()
