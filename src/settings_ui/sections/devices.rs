@@ -19,7 +19,7 @@ use crate::settings_ui::{
 };
 use gpui::{prelude::*, *};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -283,6 +283,22 @@ struct Rename {
     generation: u64,
 }
 
+fn retain_device_rows(
+    rows: &mut HashMap<String, Rename>,
+    outputs: &[DeviceEntry],
+    inputs: &[DeviceEntry],
+) {
+    // Avoid allocating an index for small snapshots or just a few cached rows.
+    const SCAN_LIMIT: usize = 32;
+    let devices = outputs.iter().chain(inputs);
+    if rows.len() <= SCAN_LIMIT || outputs.len() + inputs.len() <= SCAN_LIMIT {
+        rows.retain(|id, _| devices.clone().any(|device| &device.id == id));
+    } else {
+        let ids: HashSet<&str> = devices.map(|device| device.id.as_str()).collect();
+        rows.retain(|id, _| ids.contains(id.as_str()));
+    }
+}
+
 pub(crate) fn render(
     app: &mut SettingsApp,
     window: &mut Window,
@@ -459,14 +475,12 @@ fn render_list_view(
         None
     };
 
-    // Unplugged/hidden rows lose their inline rename editor.
-    app.sections.devices.rows.retain(|id, _| {
-        app.snapshot
-            .all_output_devices
-            .iter()
-            .chain(&app.snapshot.all_input_devices)
-            .any(|d| &d.id == id)
-    });
+    // Unplugged/hidden rows keep their editors while present in either tab's snapshot.
+    retain_device_rows(
+        &mut app.sections.devices.rows,
+        &app.snapshot.all_output_devices,
+        &app.snapshot.all_input_devices,
+    );
 
     let tab_switch = controls::segmented_toggle(
         "devices-flow-tabs",
@@ -2067,4 +2081,55 @@ pub(crate) fn indicator_device_options(
         SelectOption::new(device.id.clone(), device.display_name(name_display)).icon(mic)
     }));
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retains_rename_drafts_on_both_tabs_until_devices_disappear() {
+        for count in [2, 128] {
+            let (inputs, outputs): (Vec<_>, Vec<_>) = (0..count)
+                .map(|i| DeviceEntry {
+                    id: i.to_string(),
+                    name: String::new(),
+                    system_name: String::new(),
+                    input: i % 2 == 1,
+                    state: audio_devices::DeviceState::Unplugged,
+                    is_default: false,
+                    is_default_comm: false,
+                    is_bluetooth_handsfree: false,
+                    form_factor: audio_devices::EndpointFormFactorKind::Other,
+                })
+                .partition(|device| device.input);
+            let mut rows = HashMap::new();
+            for i in 0..count {
+                rows.insert(
+                    i.to_string(),
+                    Rename {
+                        editing: true,
+                        draft: format!("draft {i}"),
+                        ..Rename::default()
+                    },
+                );
+            }
+            rows.insert("gone".into(), Rename::default());
+
+            retain_device_rows(&mut rows, &outputs, &inputs);
+            assert_eq!(rows.len(), count);
+            assert!(!rows.contains_key("gone"));
+            for (id, row) in &rows {
+                assert!(row.editing);
+                assert_eq!(row.draft, format!("draft {id}"));
+            }
+
+            rows.retain(|id, _| id == "1");
+            retain_device_rows(&mut rows, &outputs, &inputs);
+            assert_eq!(rows["1"].draft, "draft 1");
+
+            retain_device_rows(&mut rows, &[], &[]);
+            assert!(rows.is_empty());
+        }
+    }
 }
