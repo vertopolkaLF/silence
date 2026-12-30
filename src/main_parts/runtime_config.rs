@@ -1012,14 +1012,23 @@ fn normalize_volume_config(volume: &mut VolumeConfig) {
 /// Custom files live in one library, `sound_settings.custom_sounds`. Files
 /// added on the old Volume → Sounds page move there.
 pub(crate) fn merge_volume_custom_sounds(config: &mut Config) {
-    for sound in std::mem::take(&mut config.volume.sound.custom_sounds) {
-        if !config
-            .sound_settings
-            .custom_sounds
-            .iter()
-            .any(|existing| existing.id == sound.id)
-        {
-            config.sound_settings.custom_sounds.push(sound);
+    if config.volume.sound.custom_sounds.is_empty() {
+        return;
+    }
+
+    let volume = std::mem::take(&mut config.volume.sound.custom_sounds);
+    let shared = &mut config.sound_settings.custom_sounds;
+    let mut seen = HashSet::with_capacity(shared.len() + volume.len());
+    seen.extend(shared.iter().map(|sound| sound.id.as_str()));
+
+    // Decide before moving the sounds so the set can borrow IDs from both lists.
+    let keep: Vec<_> = volume
+        .iter()
+        .map(|sound| seen.insert(sound.id.as_str()))
+        .collect();
+    for (sound, keep) in volume.into_iter().zip(keep) {
+        if keep {
+            shared.push(sound);
         }
     }
 }
@@ -1142,6 +1151,66 @@ fn app_config_dir() -> Result<PathBuf> {
 
 fn config_modified_time() -> Option<SystemTime> {
     config_path().ok()?.metadata().ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod merge_volume_custom_sounds_tests {
+    use super::*;
+
+    fn sound(id: &str, file: &str) -> CustomSound {
+        CustomSound {
+            id: id.into(),
+            path: file.into(),
+            original_file_name: file.into(),
+        }
+    }
+
+    #[test]
+    fn preserves_shared_duplicates_and_appends_first_volume_entries_in_order() {
+        let mut config = Config::default();
+        config.sound_settings.custom_sounds = vec![sound("a", "one"), sound("a", "two")];
+        config.volume.sound.custom_sounds = vec![
+            sound("c", "first"),
+            sound("a", "shadowed"),
+            sound("b", "second"),
+            sound("c", "duplicate"),
+            sound("A", "case-sensitive"),
+        ];
+
+        merge_volume_custom_sounds(&mut config);
+        assert!(config.volume.sound.custom_sounds.is_empty());
+        assert_eq!(
+            config.sound_settings.custom_sounds,
+            [
+                sound("a", "one"),
+                sound("a", "two"),
+                sound("c", "first"),
+                sound("b", "second"),
+                sound("A", "case-sensitive"),
+            ]
+        );
+        let merged = config.clone();
+        merge_volume_custom_sounds(&mut config);
+        assert_eq!(config, merged);
+    }
+
+    #[test]
+    fn empty_ids_collide_but_an_omitted_id_gets_its_default() {
+        let config = parse_config_content(
+            r#"{"volume":{"sound":{"custom_sounds":[
+                {"id":"","path":"one","original_file_name":"one"},
+                {"path":"two","original_file_name":"two"},
+                {"id":"","path":"three","original_file_name":"three"}
+            ]}}}"#,
+        )
+        .unwrap();
+        assert!(config.volume.sound.custom_sounds.is_empty());
+        let shared = &config.sound_settings.custom_sounds;
+        assert_eq!(shared.len(), 2);
+        assert_eq!(shared[0], sound("", "one"));
+        assert!(shared[1].id.starts_with("custom-"));
+        assert_eq!(shared[1].original_file_name, "two");
+    }
 }
 
 #[cfg(test)]
