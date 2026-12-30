@@ -16,19 +16,24 @@ struct Key {
     icon_pair: String,
     icon: bool,
     text: bool,
-    width: u32,
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Artwork {
     paper: Vec<u8>,
     ink: Vec<u8>,
     fold: Vec<u8>,
 }
 
+struct CachedArtwork {
+    key: Key,
+    width: u32,
+    art: Rc<Artwork>,
+}
+
 thread_local! {
-    // Slider changes and frame ticks reuse paths; bound memory for edited labels.
-    static ART: RefCell<VecDeque<(Key, Rc<Artwork>)>> = const { RefCell::new(VecDeque::new()) };
+    // One entry per crossfade layer, even while the width animates.
+    static ART: RefCell<VecDeque<CachedArtwork>> = const { RefCell::new(VecDeque::new()) };
 }
 
 pub(super) fn clear_cache() {
@@ -57,32 +62,83 @@ fn artwork(look: &Look, logical_width: f32) -> Rc<Artwork> {
             .to_string(),
         icon: look.has_icon,
         text: look.has_text,
-        width: logical_width.ceil() as u32,
     };
+    cached_artwork(key, logical_width.ceil() as u32)
+}
+
+fn cached_artwork(key: Key, width: u32) -> Rc<Artwork> {
     ART.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((_, art)) = cache.iter().find(|(cached, _)| *cached == key) {
-            return art.clone();
+        // Only the combined layout has a fixed origin. Single elements are centered.
+        let cached = cache
+            .iter_mut()
+            .find(|entry| entry.key == key && (entry.width == width || (key.icon && key.text)));
+        if let Some(entry) = cached {
+            if entry.width == width {
+                return entry.art.clone();
+            }
+            let art = entry
+                .resized(width)
+                .unwrap_or_else(|| build_artwork(&key, width));
+            entry.width = width;
+            entry.art = Rc::new(art);
+            return entry.art.clone();
         }
-        // The font database is needed only while converting this caption to paths.
-        // Keep it out of a process-lifetime OnceLock and share it for both masks.
-        let options = options(key.text);
-        let art = Rc::new(Artwork {
-            paper: mask(&key, true, &options),
-            ink: mask(&key, false, &options),
-            fold: fold(&key),
-        });
+        let art = Rc::new(build_artwork(&key, width));
         if cache.len() == 2 {
             cache.pop_front();
         }
-        cache.push_back((key, art.clone()));
+        cache.push_back(CachedArtwork {
+            key,
+            width,
+            art: art.clone(),
+        });
         art
     })
 }
 
-fn fold(key: &Key) -> Vec<u8> {
-    let width = key.width as f32;
-    let height = 146. + (width - 132.).max(0.) * 0.18;
+fn build_artwork(key: &Key, width: u32) -> Artwork {
+    // Share the font database between masks, then release it with the usvg trees.
+    let options = options(key.text);
+    Artwork {
+        paper: mask(key, width, true, &options),
+        ink: mask(key, width, false, &options),
+        fold: fold(key, width),
+    }
+}
+
+fn mask_height(width: f32) -> f32 {
+    146. + (width - 132.).max(0.) * 0.18
+}
+
+impl CachedArtwork {
+    fn resized(&self, width: u32) -> Option<Artwork> {
+        if width == 0 {
+            return None;
+        }
+        // usvg emits an identity viewport without a viewBox. Validate the entire
+        // opening tag on both masks so parse errors or writer changes rebuild safely.
+        let root = |width: f32| {
+            let height = mask_height(width);
+            format!(r#"<svg width="{width}" height="{height}" xmlns="http://www.w3.org/2000/svg">"#)
+        };
+        let old = root(self.width as f32);
+        let new = root(width as f32);
+        let resize = |svg: &[u8]| {
+            let paths = svg.strip_prefix(old.as_bytes())?;
+            Some([new.as_bytes(), paths].concat())
+        };
+        Some(Artwork {
+            paper: resize(&self.art.paper)?,
+            ink: resize(&self.art.ink)?,
+            fold: fold(&self.key, width),
+        })
+    }
+}
+
+fn fold(key: &Key, width: u32) -> Vec<u8> {
+    let width = width as f32;
+    let height = mask_height(width);
     let y = if key.text && key.icon {
         CAPTION_BASELINE - (width - 90.).max(0.) * 0.14
     } else if key.text {
@@ -103,8 +159,8 @@ fn fold(key: &Key) -> Vec<u8> {
     format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {width} {height}'><g transform='translate({} {})'><path d='M2 29 Q9 6 29 2 Q30 18 2 29Z' fill='black'/></g></svg>", x - 20., y - 28.).into_bytes()
 }
 
-fn mask(key: &Key, paper: bool, options: &usvg::Options<'_>) -> Vec<u8> {
-    let width = key.width as f32;
+fn mask(key: &Key, width: u32, paper: bool, options: &usvg::Options<'_>) -> Vec<u8> {
+    let width = width as f32;
     // Caption origin is fixed relative to the mic, independent of label width.
     let center = if key.icon && key.text {
         MIC_CENTER_X
@@ -179,7 +235,7 @@ fn mask(key: &Key, paper: bool, options: &usvg::Options<'_>) -> Vec<u8> {
         let outline = if paper { 10. } else { 0. };
         body.push_str(&format!("<text x=\"{center}\" y=\"{baseline}\" text-anchor=\"{anchor}\" font-family=\"Nunito\" font-weight=\"900\" font-size=\"26\" fill=\"#000\" stroke=\"#000\" stroke-width=\"{outline}\" stroke-linejoin=\"round\" paint-order=\"stroke fill\" transform=\"rotate(-8 {center} {baseline})\">{label}</text>"));
     }
-    let height = 146. + (width - 132.).max(0.) * 0.18;
+    let height = mask_height(width);
     let source = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">{body}</svg>"
     );
@@ -258,4 +314,100 @@ pub(super) fn render(
         );
     }
     sticker
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(label: &str) -> Key {
+        Key {
+            label: label.into(),
+            muted: false,
+            icon_pair: "fluent".into(),
+            icon: true,
+            text: true,
+        }
+    }
+
+    #[test]
+    fn resized_masks_match_fresh_outlines_for_every_icon() {
+        let pairs = crate::overlay_icons::featured_overlay_icon_pairs()
+            .iter()
+            .chain(crate::overlay_icons::extra_overlay_icon_pairs());
+        for pair in pairs {
+            for muted in [false, true] {
+                let key = Key {
+                    muted,
+                    icon_pair: pair.id.into(),
+                    ..key("Тише <&> \"'!")
+                };
+                let entry = CachedArtwork {
+                    art: Rc::new(build_artwork(&key, 184)),
+                    key,
+                    width: 184,
+                };
+                for width in [118, 132, 165, 276] {
+                    assert_eq!(
+                        entry.resized(width).unwrap(),
+                        build_artwork(&entry.key, width),
+                        "{} muted={muted} width={width}",
+                        pair.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn centered_layouts_follow_width() {
+        clear_cache();
+        for (icon, text) in [(false, true), (true, false), (false, false)] {
+            let key = Key {
+                icon,
+                text,
+                ..key("on air!")
+            };
+            cached_artwork(key.clone(), 180);
+            assert_eq!(*cached_artwork(key.clone(), 164), build_artwork(&key, 164));
+        }
+    }
+
+    #[test]
+    fn invalid_size_or_unexpected_svg_falls_back_to_full_build() {
+        clear_cache();
+        let key = key("silence!");
+        cached_artwork(key.clone(), 180);
+        ART.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = &mut cache[0];
+            assert!(entry.resized(0).is_none());
+            Rc::get_mut(&mut entry.art).unwrap().ink = b"<svg/>".to_vec();
+            assert!(entry.resized(164).is_none());
+        });
+        assert_eq!(*cached_artwork(key.clone(), 164), build_artwork(&key, 164));
+    }
+
+    #[test]
+    fn two_layers_survive_resizing_and_clear_releases_both() {
+        clear_cache();
+        let muted = Key {
+            muted: true,
+            ..key("silence!")
+        };
+        let live = key("on air!");
+        for width in [180, 170, 164, 180] {
+            let a = cached_artwork(muted.clone(), width);
+            let b = cached_artwork(live.clone(), width);
+            assert!(Rc::ptr_eq(&a, &cached_artwork(muted.clone(), width)));
+            assert!(Rc::ptr_eq(&b, &cached_artwork(live.clone(), width)));
+        }
+        let last = cached_artwork(live, 180);
+        cached_artwork(key("custom"), 200);
+        ART.with(|cache| assert_eq!(cache.borrow().len(), 2));
+        assert_eq!(Rc::strong_count(&last), 2);
+        clear_cache();
+        ART.with(|cache| assert!(cache.borrow().is_empty()));
+        assert_eq!(Rc::strong_count(&last), 1);
+    }
 }
