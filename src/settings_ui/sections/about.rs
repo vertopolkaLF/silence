@@ -14,7 +14,10 @@ use gpui::{
     ParentElement, Stateful, Styled, Transformation, Window, div, img, point, prelude::*, px,
     radians, relative, svg,
 };
-use std::time::Instant;
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use windows::{
     Win32::Globalization::{GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_NOSECONDS},
     core::PCWSTR,
@@ -235,18 +238,19 @@ fn start_package_install<S: Clone + Send + 'static>(
     apply: impl Fn(&mut SettingsApp, S) + 'static,
 ) {
     apply(app, initial);
-    let (sender, receiver) = flume::unbounded();
+    // Keep only the latest state. An occupied slot already has a wakeup pending.
+    let latest = Arc::new(Mutex::new(None));
+    let pending = latest.clone();
+    let (wake, receiver) = flume::bounded(1);
     live::runtime().spawn(async move {
-        let progress_sender = sender.clone();
-        // The shared helper stages the update and requests a graceful shutdown.
-        let install_sender = sender.clone();
+        let publish = |state| {
+            if pending.lock().unwrap().replace(state).is_none() {
+                let _ = wake.try_send(());
+            }
+        };
+        let on_progress = |progress| publish(downloading(progress));
         let installing_callback = installing.clone();
-        let on_progress = move |progress| {
-            let _ = progress_sender.send(downloading(progress));
-        };
-        let on_installing = move || {
-            let _ = install_sender.send(installing_callback);
-        };
+        let on_installing = || publish(installing_callback);
         let result = if rollback_to_stable {
             crate::download_and_install_stable_rollback_with_status(
                 update,
@@ -262,12 +266,15 @@ fn start_package_install<S: Clone + Send + 'static>(
             Ok(()) => installing,
             Err(error) => failed(failure_text(&error)),
         };
-        let _ = sender.send(state);
+        publish(state);
     });
     cx.spawn(async move |this, cx| {
-        while let Ok(first) = receiver.recv_async().await {
-            // Chunk callbacks can be much faster than the render loop.
-            let state = receiver.try_iter().last().unwrap_or(first);
+        while receiver.recv_async().await.is_ok() {
+            let state = latest
+                .lock()
+                .unwrap()
+                .take()
+                .expect("pending package state");
             if this
                 .update(cx, |app, cx| {
                     apply(app, state);
