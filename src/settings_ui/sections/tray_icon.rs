@@ -187,14 +187,15 @@ pub(crate) fn render(
     let apps = app.snapshot.mic_using_apps.clone().unwrap_or_default();
     let mut current_rows = Vec::new();
     let mut ignored_rows = Vec::new();
-    let mut mounted = Vec::new();
+    let mut mounted =
+        std::collections::HashSet::with_capacity(apps.len() + config.mic_in_use_ignored_apps.len());
     for mic_app in apps {
         let ignored = config
             .mic_in_use_ignored_apps
             .iter()
             .any(|exe| exe.eq_ignore_ascii_case(&mic_app.exe_name));
         let key = format!("tray-current-{}", mic_app.pid);
-        mounted.push(key.clone());
+        mounted.insert(key.clone());
         current_rows.push(app_row(
             app,
             key,
@@ -208,7 +209,7 @@ pub(crate) fn render(
     }
     for exe in &config.mic_in_use_ignored_apps {
         let key = format!("tray-ignored-{exe}");
-        mounted.push(key.clone());
+        mounted.insert(key.clone());
         ignored_rows.push(app_row(
             app,
             key,
@@ -220,10 +221,11 @@ pub(crate) fn render(
             cx,
         ));
     }
-    app.sections
-        .tray_icon
-        .row_mounts
-        .retain(|key, _| mounted.contains(key));
+    // app_row inserts every mounted key, so equal counts rule out stale rows.
+    let row_mounts = &mut app.sections.tray_icon.row_mounts;
+    if row_mounts.len() != mounted.len() {
+        row_mounts.retain(|key, _| mounted.contains(key));
+    }
     let current = app_group(
         "tray-current-group",
         "Currently using mic",
