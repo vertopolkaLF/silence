@@ -230,9 +230,17 @@ pub fn app_volumes(endpoint_id: Option<&str>) -> Vec<AppVolume> {
 
 fn group_apps(endpoint_id: String, mut sessions: Vec<Session>) -> Vec<AppVolume> {
     sessions.sort_by_key(|session| !session.active);
-    let mut apps: Vec<AppVolume> = Vec::new();
-    for session in sessions {
-        if apps.iter().any(|app| app.key == session.key) {
+    // Collapse runs of sessions from the same app before hashing their paths.
+    sessions.dedup_by(|a, b| a.key == b.key);
+    // Mark the first session per key while we can borrow the keys, then move them into apps.
+    let mut seen = HashSet::with_capacity(sessions.len());
+    let first: Vec<_> = sessions
+        .iter()
+        .map(|session| seen.insert(session.key.as_str()))
+        .collect();
+    let mut apps = Vec::with_capacity(seen.len());
+    for (session, is_first) in sessions.into_iter().zip(first) {
+        if !is_first {
             continue;
         }
         let level = unsafe { session.volume.GetMasterVolume() }.unwrap_or(1.0);
@@ -248,12 +256,94 @@ fn group_apps(endpoint_id: String, mut sessions: Vec<Session>) -> Vec<AppVolume>
             system: session.system,
         });
     }
-    apps.sort_by(|a, b| {
-        b.system
-            .cmp(&a.system)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    apps.sort_by_cached_key(|app| (!app.system, app.name.to_lowercase()));
     apps
+}
+
+#[cfg(test)]
+mod group_apps_tests {
+    use super::{BOOL, ISimpleAudioVolume, SYSTEM_KEY, Session, group_apps};
+    use std::cell::Cell;
+    use windows::Win32::Media::Audio::ISimpleAudioVolume_Impl;
+    use windows_core::{ComObject, GUID, Result, implement};
+
+    #[implement(ISimpleAudioVolume)]
+    #[derive(Default)]
+    struct StubVolume {
+        levels: Cell<usize>,
+        mutes: Cell<usize>,
+    }
+
+    impl ISimpleAudioVolume_Impl for StubVolume_Impl {
+        fn GetMasterVolume(&self) -> Result<f32> {
+            self.levels.set(self.levels.get() + 1);
+            Ok(0.42)
+        }
+
+        fn GetMute(&self) -> Result<BOOL> {
+            self.mutes.set(self.mutes.get() + 1);
+            Ok(true.into())
+        }
+
+        fn SetMasterVolume(&self, _: f32, _: *const GUID) -> Result<()> {
+            Err(windows::Win32::Foundation::E_NOTIMPL.into())
+        }
+
+        fn SetMute(&self, _: BOOL, _: *const GUID) -> Result<()> {
+            Err(windows::Win32::Foundation::E_NOTIMPL.into())
+        }
+    }
+
+    fn session(key: &str, name: &str, active: bool, volume: &ComObject<StubVolume>) -> Session {
+        Session {
+            instance: None,
+            key: key.into(),
+            endpoint_id: "out".into(),
+            pid: 0,
+            path: None,
+            display_name: name.into(),
+            system: key == SYSTEM_KEY,
+            active,
+            volume: volume.to_interface(),
+        }
+    }
+
+    #[test]
+    fn reads_only_the_first_active_or_first_inactive_session_per_key() {
+        let active = ComObject::new(StubVolume::default());
+        let idle = ComObject::new(StubVolume::default());
+        let skipped = ComObject::new(StubVolume::default());
+        let rows = vec![
+            session("b", "Idle", false, &idle),
+            session("a", "Paused", false, &skipped),
+            session("a", "Active", true, &active),
+            session("a", "Later", true, &skipped),
+            session("b", "Later", false, &skipped),
+        ];
+        let apps = group_apps("out".into(), rows);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "Active");
+        assert_eq!(apps[1].name, "Idle");
+        assert!(apps.iter().all(|app| app.percent == 42 && app.muted));
+        assert_eq!((active.levels.get(), active.mutes.get()), (1, 1));
+        assert_eq!((idle.levels.get(), idle.mutes.get()), (1, 1));
+        assert_eq!((skipped.levels.get(), skipped.mutes.get()), (0, 0));
+    }
+
+    #[test]
+    fn system_first_then_stable_unicode_lowercase_order() {
+        let volume = ComObject::new(StubVolume::default());
+        let rows = vec![
+            session("idle", "Ёж", false, &volume),
+            session("first", "ёж", true, &volume),
+            session("second", "ЁЖ", true, &volume),
+            session("alpha", "Alpha", false, &volume),
+            session(SYSTEM_KEY, "", false, &volume),
+        ];
+        let apps = group_apps("out".into(), rows);
+        let keys: Vec<_> = apps.iter().map(|app| app.key.as_str()).collect();
+        assert_eq!(keys, [SYSTEM_KEY, "alpha", "first", "second", "idle"]);
+    }
 }
 
 /// Keys and display names of non-system apps with a live session on any active output device.
