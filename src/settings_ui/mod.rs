@@ -40,7 +40,7 @@ pub(crate) struct SettingsSnapshot {
     pub output_devices: Vec<crate::AudioDevice>,
     pub all_input_devices: Vec<crate::audio_devices::DeviceEntry>,
     pub all_output_devices: Vec<crate::audio_devices::DeviceEntry>,
-    pub mic_using_apps: Vec<crate::MicUsingApp>,
+    pub mic_using_apps: Option<Vec<crate::MicUsingApp>>,
     pub audio_apps: Vec<crate::volume_sessions::SelectableApp>,
     pub overlay_displays: Vec<crate::OverlayDisplay>,
     pub muted: Option<bool>,
@@ -110,8 +110,8 @@ impl SettingsSnapshot {
             output_devices,
             all_input_devices,
             all_output_devices,
-            mic_using_apps: crate::current_mic_using_apps(),
-            audio_apps: crate::volume_sessions::list_selectable_apps(),
+            mic_using_apps: None,
+            audio_apps: Vec::new(),
             overlay_displays: crate::overlay_displays(),
             muted: snapshot_mute(&config),
             config,
@@ -149,6 +149,7 @@ pub(crate) struct SettingsApp {
     config_error: Option<String>,
     pending_config_save: Option<crate::Config>,
     config_save_task: Option<gpui::Task<()>>,
+    app_scans: live::AppScans,
     _tasks: Vec<gpui::Task<()>>,
 }
 
@@ -184,9 +185,11 @@ impl SettingsApp {
             config_error: None,
             pending_config_save: None,
             config_save_task: None,
+            app_scans: live::AppScans::default(),
             _tasks: Vec::new(),
         };
         app._tasks.extend(live::start(window, cx));
+        app.refresh_audio_apps(cx);
         if debug_arg("--hotkey-picker").is_some() {
             app.hotkey_modal_request = Some(HotkeyModalRequest::Add {
                 preset_action: None,
@@ -333,22 +336,6 @@ impl SettingsApp {
         }
     }
 
-    pub fn refresh_audio_apps(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async move { crate::volume_sessions::list_selectable_apps() })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if apps != app.snapshot.audio_apps {
-                    app.snapshot.audio_apps = apps;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         let show_disabled = self.snapshot.config.advanced.show_disabled_devices;
         let show_disconnected = self.snapshot.config.advanced.show_disconnected_devices;
@@ -387,6 +374,7 @@ impl SettingsApp {
             return;
         }
         self.closing = true;
+        self.app_scans = live::AppScans::default();
         if self.snapshot.config.welcome_completed && self.snapshot.config.hotkeys_paused {
             self.update_config(cx, |config| config.hotkeys_paused = false);
         } else if !self.snapshot.config.welcome_completed
@@ -435,6 +423,8 @@ impl Render for SettingsApp {
         } else {
             welcome::render(self, window, cx).into_any_element()
         };
+        // The content renderer advances queued transitions before we check the destination.
+        self.sync_mic_apps(cx);
 
         div()
             .id("settings-window")

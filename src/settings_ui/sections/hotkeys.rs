@@ -1133,6 +1133,38 @@ fn target_label(
     )
 }
 
+#[cfg(test)]
+mod pending_app_tests {
+    use super::{app_target_label, device_name_for_action, draft_target_name_for};
+
+    #[test]
+    fn pending_audio_apps_preserve_saved_hotkey_name() {
+        let action = crate::HotkeyAction::ToggleAppMute;
+        let target = "player.exe";
+        let saved = "Saved player";
+        assert_eq!(app_target_label(Some(target), Some(saved), &[]), saved);
+        // Rendering must not write a fallback over the cached name.
+        assert_eq!(
+            device_name_for_action(action, target, &[], &[], &[], ""),
+            None
+        );
+        assert_eq!(
+            draft_target_name_for(
+                action,
+                target,
+                Some(target),
+                Some(saved.into()),
+                &[],
+                &[],
+                &[],
+                "",
+            )
+            .as_deref(),
+            Some(saved)
+        );
+    }
+}
+
 fn app_target_label(
     target: Option<&str>,
     saved_name: Option<&str>,

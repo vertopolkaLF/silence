@@ -184,7 +184,7 @@ pub(crate) fn render(
         },
     );
 
-    let apps = app.snapshot.mic_using_apps.clone();
+    let apps = app.snapshot.mic_using_apps.clone().unwrap_or_default();
     let mut current_rows = Vec::new();
     let mut ignored_rows = Vec::new();
     let mut mounted = Vec::new();
@@ -229,7 +229,11 @@ pub(crate) fn render(
         "Currently using mic",
         EmptyState {
             icon: "microphone-3-linear",
-            title: "Nothing is using the mic",
+            title: if app.snapshot.mic_using_apps.is_some() {
+                "Nothing is using the mic"
+            } else {
+                "Checking microphone usage…"
+            },
             hint: "Apps show up here while they record.",
         },
         current_rows,
