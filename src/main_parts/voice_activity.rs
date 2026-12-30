@@ -1,8 +1,8 @@
 // Speech-vs-keyboard detection for auto-mute after a pause in speech.
 //
 // A volume gate cannot do this job: keyboard clicks are loud, but
-// they are not speech. Each 25 ms frame is therefore checked for the
-// things voiced speech has and clicks do not:
+// they are not speech. Each 25 ms frame above the adaptive gate is
+// therefore checked for the things voiced speech has and clicks do not:
 //
 // 1. Periodicity -- voiced speech repeats at the pitch rate
 //    (60-400 Hz), measured with Pearson autocorrelation between the
@@ -46,7 +46,12 @@ struct VoiceFrameFeatures {
     narrowband: bool,
 }
 
+#[cfg(test)]
 fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
+    voice_frame_features_above(samples, VOICE_ABS_MIN_DB)
+}
+
+fn voice_frame_features_above(samples: &[f32], gate_db: f64) -> VoiceFrameFeatures {
     let mut buf = [0f64; VOICE_FRAME_SAMPLES];
     let take = samples.len().min(VOICE_FRAME_SAMPLES);
     for (dst, src) in buf.iter_mut().zip(&samples[..take]) {
@@ -59,8 +64,9 @@ fn voice_frame_features(samples: &[f32]) -> VoiceFrameFeatures {
     let rms = (buf.iter().map(|v| v * v).sum::<f64>() / VOICE_FRAME_SAMPLES as f64).sqrt();
     let rms_db = 20.0 * (rms + 1e-12).log10();
 
-    // Frames below the absolute gate only contribute to the adaptive noise floor.
-    if rms_db <= VOICE_ABS_MIN_DB {
+    // Keep the RMS for floor adaptation, but skip Pearson and DFT when
+    // this frame cannot be voiced. It still advances the confirmation window.
+    if rms_db <= gate_db {
         return VoiceFrameFeatures {
             rms_db,
             autocorr: 0.0,
@@ -171,8 +177,8 @@ impl SpeechDetector {
     }
 
     fn process_frame(&mut self, samples: &[f32], now_ms: u64) -> bool {
-        let features = voice_frame_features(samples);
         let gate_db = VOICE_ABS_MIN_DB.max(self.floor_db + VOICE_ABOVE_FLOOR_DB);
+        let features = voice_frame_features_above(samples, gate_db);
         let voiced = features.rms_db > gate_db
             && !features.narrowband
             && features.autocorr >= VOICE_AUTOCORR_MIN
@@ -713,6 +719,113 @@ mod voice_activity_tests {
             now += 25;
         }
         now
+    }
+
+    #[test]
+    fn adaptive_gate_skips_features_at_and_below_threshold() {
+        let frame: Vec<_> = voiced_speech(1).iter().map(|s| s * 0.125).collect();
+        let raw = voice_frame_features(&frame);
+        assert!(raw.rms_db > VOICE_ABS_MIN_DB);
+        assert!(raw.autocorr >= VOICE_AUTOCORR_MIN);
+        assert!(!raw.narrowband && raw.hf_ratio <= VOICE_HF_RATIO_MAX);
+
+        for gate in [raw.rms_db.next_down(), raw.rms_db, raw.rms_db.next_up()] {
+            let features = voice_frame_features_above(&frame, gate);
+            let passes = raw.rms_db > gate;
+            assert_eq!(features.rms_db, raw.rms_db);
+            assert_eq!(features.autocorr, if passes { raw.autocorr } else { 0.0 });
+            assert_eq!(features.hf_ratio, if passes { raw.hf_ratio } else { 0.0 });
+            assert!(!features.narrowband);
+
+            let mut detector = SpeechDetector::new();
+            detector.floor_db = gate - VOICE_ABOVE_FLOOR_DB;
+            assert_eq!(detector.floor_db + VOICE_ABOVE_FLOOR_DB, gate);
+            detector.process_frame(&frame, 0);
+            assert_eq!(detector.recent.back(), Some(&passes));
+        }
+    }
+
+    #[test]
+    fn gated_frames_still_adapt_floor_and_advance_confirmation_window() {
+        let mut detector = SpeechDetector::new();
+        detector.floor_db = -40.0;
+        let speech = voiced_speech(1);
+        let quiet: Vec<_> = speech.iter().map(|s| s * 0.125).collect();
+        let rms = voice_frame_features(&quiet).rms_db;
+        assert!(rms > detector.floor_db && rms < detector.floor_db + VOICE_ABOVE_FLOOR_DB);
+        let now = feed(&mut detector, &speech.repeat(VOICE_WINDOW_FRAMES), 0);
+        assert_eq!(detector.voiced_frames, VOICE_WINDOW_FRAMES as u64);
+
+        let mut floor = detector.floor_db;
+        for i in 1..=VOICE_WINDOW_FRAMES {
+            let confirmed = detector.process_frame(&quiet, now + (i as u64 - 1) * 25);
+            assert_eq!(confirmed, VOICE_WINDOW_FRAMES - i >= VOICE_CONFIRM_FRAMES);
+            floor += 0.002 * (rms - floor);
+            assert_eq!(detector.floor_db, floor);
+        }
+        assert_eq!(detector.voiced_frames, VOICE_WINDOW_FRAMES as u64);
+        assert!(detector.recent.iter().all(|v| !v));
+        let tail = (VOICE_WINDOW_FRAMES - VOICE_CONFIRM_FRAMES) as u64;
+        assert_eq!(detector.last_speech_ms, Some(now + (tail - 1) * 25));
+        detector.reset(1000);
+        assert_eq!(detector.floor_db, floor);
+        assert!(detector.recent.is_empty());
+        assert_eq!(detector.last_speech_ms, Some(1000));
+    }
+
+    // cargo test --release --bin silence bench_steady_voice_gate -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic timing benchmark, run with optimizations"]
+    fn bench_steady_voice_gate() {
+        use std::hint::black_box;
+
+        for kind in ["zero", "voice", "hum", "noise", "conference"] {
+            let mut rng = 1_234_567u32;
+            let frames: Vec<[f32; VOICE_FRAME_SAMPLES]> = (0..80)
+                .map(|n| {
+                    std::array::from_fn(|i| {
+                        let t = (n * VOICE_FRAME_SAMPLES + i) as f32 * std::f32::consts::TAU
+                            / VOICE_SAMPLE_RATE as f32;
+                        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let noise = (rng as f32 / u32::MAX as f32 - 0.5) * 0.25;
+                        match kind {
+                            "zero" => 0.0,
+                            "voice" => {
+                                0.25 * (t * 130.0).sin()
+                                    + 0.08 * (t * 260.0).cos()
+                                    + 0.06 * (t * 390.0).sin()
+                                    + noise * 0.1
+                            }
+                            "hum" => 0.025 * (t * 120.0).sin(),
+                            "noise" => noise,
+                            "conference" => noise * 0.19,
+                            _ => unreachable!(),
+                        }
+                    })
+                })
+                .collect();
+            let mut detector = SpeechDetector::new();
+            let mut now = 0;
+            let mut run = |count| {
+                for frame in frames.iter().cycle().take(count) {
+                    black_box(detector.process_frame(black_box(frame), now));
+                    now += 25;
+                }
+            };
+            run(2400); // Let the floor settle for 60 seconds of audio.
+            let mut times = [0.0; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                run(800);
+                *time = start.elapsed().as_secs_f64() * 1e6 / 800.0;
+            }
+            times.sort_by(f64::total_cmp);
+            let gate_db = VOICE_ABS_MIN_DB.max(detector.floor_db + VOICE_ABOVE_FLOOR_DB);
+            println!(
+                "{kind}: median {:.3} us/frame, gate {gate_db:.1} dB, confirmed {}",
+                times[3], detector.confirmed_frames
+            );
+        }
     }
 
     #[test]
