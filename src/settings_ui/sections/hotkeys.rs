@@ -488,40 +488,21 @@ pub(crate) fn render(
     cx: &mut Context<SettingsApp>,
 ) -> Vec<AnyElement> {
     // Keep cached device names current, including disconnected-device fallback.
-    let mut updates = Vec::new();
-    for b in &app.snapshot.config.hotkeys {
-        for (second, target, saved) in [
-            (false, &b.target, &b.target_name),
-            (true, &b.target_2, &b.target_2_name),
-        ] {
-            if second && !b.action.needs_second_device_target() {
-                continue;
-            }
-            if let Some(name) = target.as_deref().and_then(|t| {
-                device_name_for_action(
-                    b.action,
-                    t,
-                    &app.snapshot.devices,
-                    &app.snapshot.output_devices,
-                    &app.snapshot.audio_apps,
-                    &app.snapshot.config.advanced.audio_device_name_display,
-                )
-            }) {
-                if saved.as_ref() != Some(&name) {
-                    updates.push((b.id.clone(), second, name));
-                }
-            }
-        }
-    }
+    let updates = target_name_updates(
+        &app.snapshot.config.hotkeys,
+        &app.snapshot.devices,
+        &app.snapshot.output_devices,
+        &app.snapshot.audio_apps,
+        &app.snapshot.config.advanced.audio_device_name_display,
+    );
     if !updates.is_empty() {
         app.update_config(cx, |c| {
-            for (id, second, name) in updates {
-                if let Some(b) = c.hotkeys.iter_mut().find(|b| b.id == id) {
-                    if second {
-                        b.target_2_name = Some(name);
-                    } else {
-                        b.target_name = Some(name);
-                    }
+            for (index, second, name) in updates {
+                let b = &mut c.hotkeys[index];
+                if second {
+                    b.target_2_name = Some(name);
+                } else {
+                    b.target_name = Some(name);
                 }
             }
         });
@@ -1298,6 +1279,53 @@ fn device_name_for_action(
         .iter()
         .find(|device| device.id == target)
         .map(|device| device.display_name(name_display))
+}
+
+fn target_name_updates(
+    hotkeys: &[crate::HotkeyBinding],
+    devices: &[crate::MicDevice],
+    output_devices: &[crate::AudioDevice],
+    audio_apps: &[crate::volume_sessions::SelectableApp],
+    name_display: &str,
+) -> Vec<(usize, bool, String)> {
+    let mut updates = Vec::new();
+    let mut first_by_id = None;
+    for b in hotkeys {
+        for (second, target, saved) in [
+            (false, &b.target, &b.target_name),
+            (true, &b.target_2, &b.target_2_name),
+        ] {
+            if second && !b.action.needs_second_device_target() {
+                continue;
+            }
+            let Some(name) = target.as_deref().and_then(|t| {
+                device_name_for_action(
+                    b.action,
+                    t,
+                    devices,
+                    output_devices,
+                    audio_apps,
+                    name_display,
+                )
+            }) else {
+                continue;
+            };
+            if saved.as_ref() == Some(&name) {
+                continue;
+            }
+            // Only index changed frames. As with find(), duplicate IDs update the
+            // first binding, in encounter order. update_config clones this list.
+            let indices = first_by_id.get_or_insert_with(|| {
+                let mut indices = std::collections::HashMap::with_capacity(hotkeys.len());
+                for (i, binding) in hotkeys.iter().enumerate() {
+                    indices.entry(binding.id.as_str()).or_insert(i);
+                }
+                indices
+            });
+            updates.push((indices[b.id.as_str()], second, name));
+        }
+    }
+    updates
 }
 
 fn target_is_valid_for_action(
@@ -2846,4 +2874,89 @@ fn record_panes(
                 .child(if gamepad { "Hold one control to bind it, or press a second while the first is still held" } else { "Hold to bind only modifier keys" })));
     }
     div().h(px(height)).w_full().overflow_hidden().child(track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_name_updates;
+    use crate::{AUDIO_DEVICE_NAME_SYSTEM, HotkeyAction, HotkeyBinding, MicDevice};
+
+    fn mic(id: &str) -> MicDevice {
+        MicDevice {
+            id: id.into(),
+            name: format!("Mic {id}"),
+            system_name: format!("USB {id}"),
+            is_default: false,
+        }
+    }
+
+    fn toggle(id: &str, first: &str, second: &str) -> HotkeyBinding {
+        HotkeyBinding {
+            id: id.into(),
+            action: HotkeyAction::ToggleDefaultInputDevice,
+            target: Some(first.into()),
+            target_2: Some(second.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_update_first_binding_in_encounter_order() {
+        let bindings = [
+            toggle("shared", "a", "b"),
+            toggle("other", "b", "a"),
+            toggle("shared", "b", "a"),
+        ];
+        assert_eq!(
+            target_name_updates(
+                &bindings,
+                &[mic("a"), mic("b")],
+                &[],
+                &[],
+                AUDIO_DEVICE_NAME_SYSTEM,
+            ),
+            vec![
+                (0, false, "USB a".into()),
+                (0, true, "USB b".into()),
+                (1, false, "USB b".into()),
+                (1, true, "USB a".into()),
+                (0, false, "USB b".into()),
+                (0, true, "USB a".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_duplicate_updates_even_an_unchanged_first_binding() {
+        let mut first = toggle("shared", "a", "b");
+        first.target_name = Some("USB a".into());
+        first.target_2_name = Some("Saved offline name".into());
+        let bindings = [first, toggle("shared", "a", "b")];
+        assert_eq!(
+            target_name_updates(&bindings, &[mic("a")], &[], &[], AUDIO_DEVICE_NAME_SYSTEM),
+            vec![(0, false, "USB a".into())]
+        );
+    }
+
+    #[test]
+    fn only_stale_connected_device_names_are_updated() {
+        let mut b = toggle("switch", "a", "b");
+        b.target_name = Some("Mic a".into());
+        b.target_2_name = Some("Mic b".into());
+        let updates = |binding: &HotkeyBinding| {
+            target_name_updates(
+                std::slice::from_ref(binding),
+                &[mic("b")],
+                &[],
+                &[],
+                AUDIO_DEVICE_NAME_SYSTEM,
+            )
+        };
+        assert_eq!(updates(&b), vec![(0, true, "USB b".into())]);
+        b.target_2_name = Some("USB b".into());
+        assert!(updates(&b).is_empty());
+        b.action = HotkeyAction::SetDefaultInputDevice;
+        b.target_2_name = None;
+        assert!(updates(&b).is_empty());
+    }
 }
