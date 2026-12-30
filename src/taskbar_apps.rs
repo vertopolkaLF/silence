@@ -395,6 +395,7 @@ fn scan(scanner: &mut Option<ButtonScanner>) {
     let Some(ButtonScanner { automation, condition, cache }) = scanner.as_ref() else {
         return;
     };
+    let mut live = LiveApps::new(live);
     let mut windows = None;
     let mut buttons = Vec::new();
     for taskbar in taskbar_windows() {
@@ -428,7 +429,7 @@ fn scan(scanner: &mut Option<ButtonScanner>) {
             let name = unsafe { element.CachedName().or_else(|_| element.CurrentName()) }
                 .map(|name| name.to_string())
                 .unwrap_or_default();
-            let keys = button_keys(&id, &name, &live, &mut windows);
+            let keys = button_keys(&id, &name, &mut live, &mut windows);
             let previews = running_windows(&name).clamp(1, 8);
             buttons.push(Button {
                 rect,
@@ -448,7 +449,7 @@ fn scan(scanner: &mut Option<ButtonScanner>) {
 fn button_keys(
     id: &str,
     name: &str,
-    live: &[(String, String)],
+    live: &mut LiveApps,
     windows: &mut Option<Windows>,
 ) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
@@ -474,34 +475,68 @@ fn button_keys(
     } else {
         return Vec::new();
     };
-    match_live_keys(&paths, name, by_id, live)
+    live.match_live_keys(&paths, name, by_id)
 }
 
-fn match_live_keys(
-    paths: &[String],
-    name: &str,
-    by_id: bool,
-    live: &[(String, String)],
-) -> Vec<String> {
-    let mut keys: Vec<String> = live
-        .iter()
-        .filter(|(key, _)| paths.iter().any(|path| path == key))
-        .map(|(key, _)| key.clone())
-        .collect();
-    // An app that sets its ID per process (Electron apps such as Discord)
-    // cannot be read from outside. Its grouped or pinned button still carries
-    // the app's name: "Discord - 1 running window", "Discord pinned".
-    if keys.is_empty() && !by_id {
-        let label = button_app_name(name).to_lowercase();
-        keys.extend(
-            live.iter()
-                .filter(|(_, app)| app.to_lowercase() == label)
-                .map(|(key, _)| key.clone()),
-        );
+/// One scan owns the session list, so the first name lookup can normalize it in place.
+struct LiveApps {
+    entries: Vec<(String, String)>,
+    names_lowercased: bool,
+}
+
+impl LiveApps {
+    fn new(entries: Vec<(String, String)>) -> Self {
+        Self {
+            entries,
+            names_lowercased: false,
+        }
     }
-    keys.sort();
-    keys.dedup();
-    keys
+
+    fn lowercased_entries(&mut self) -> &[(String, String)] {
+        if !self.names_lowercased {
+            for (_, app) in &mut self.entries {
+                if app.is_ascii() {
+                    app.make_ascii_lowercase();
+                } else {
+                    *app = app.to_lowercase();
+                }
+            }
+            self.names_lowercased = true;
+        }
+        &self.entries
+    }
+
+    fn match_live_keys(&mut self, paths: &[String], name: &str, by_id: bool) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let [path] = paths {
+            // Multiple endpoints can only repeat this same key.
+            if self.entries.iter().any(|(key, _)| key == path) {
+                return vec![path.clone()];
+            }
+        } else if !paths.is_empty() {
+            keys.extend(
+                self.entries
+                    .iter()
+                    .filter(|(key, _)| paths.contains(key))
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+        // An app that sets its ID per process (Electron apps such as Discord)
+        // cannot be read from outside. Its grouped or pinned button still carries
+        // the app's name: "Discord - 1 running window", "Discord pinned".
+        if keys.is_empty() && !by_id {
+            let label = button_app_name(name).to_lowercase();
+            keys.extend(
+                self.lowercased_entries()
+                    .iter()
+                    .filter(|(_, app)| *app == label)
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
 }
 
 /// "Discord - 3 running windows" -> 3; a single window's button says 1.
@@ -668,7 +703,7 @@ fn package_app_id(pid: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{button_app_name, match_live_keys, running_windows};
+    use super::{LiveApps, button_app_name, running_windows};
 
     #[test]
     fn background_cost_window_ids_override_packages_and_cache_misses() {
@@ -735,8 +770,50 @@ mod tests {
     }
 
     #[test]
+    fn match_live_keys_only_uses_names_for_unresolved_app_ids() {
+        let mut live = LiveApps::new(vec![
+            ("a".into(), "Player".into()),
+            ("a".into(), "Player Voice".into()),
+            ("b".into(), "Other".into()),
+        ]);
+        assert_eq!(live.match_live_keys(&["a".into()], "Other", false), ["a"]);
+        assert!(
+            live.match_live_keys(&["missing".into()], "Other", true)
+                .is_empty()
+        );
+        assert!(!live.names_lowercased);
+        assert_eq!(
+            live.match_live_keys(&["missing".into()], "Other", false),
+            ["b"]
+        );
+        assert!(live.names_lowercased);
+        assert_eq!(live.match_live_keys(&["a".into()], "Other", false), ["a"]);
+        assert!(live.match_live_keys(&[], "Other", true).is_empty());
+    }
+
+    #[test]
+    fn match_live_keys_reuses_unicode_lowercase_across_buttons() {
+        let mut live = LiveApps::new(vec![
+            ("b".into(), "İSTANBUL".into()),
+            ("a".into(), "i\u{307}stanbul".into()),
+            ("a".into(), "İstanbul".into()),
+            ("c".into(), "ΟΣ".into()),
+        ]);
+        assert_eq!(
+            live.match_live_keys(&[], "İstanbul pinned", false),
+            ["a", "b"]
+        );
+        assert_eq!(
+            live.match_live_keys(&[], "ος - 2 running windows", false),
+            ["c"]
+        );
+        assert!(live.match_live_keys(&[], "οσ", false).is_empty());
+        assert!(live.match_live_keys(&[], "istanbul", false).is_empty());
+    }
+
+    #[test]
     fn match_live_keys_deduplicates_and_sorts_across_endpoints() {
-        let live = vec![
+        let mut live = LiveApps::new(vec![
             (
                 "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
                 "Discord".to_string(),
@@ -753,17 +830,16 @@ mod tests {
                 "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
                 "Discord".to_string(),
             ),
-        ];
+        ]);
 
         assert_eq!(
-            match_live_keys(
+            live.match_live_keys(
                 &[
                     "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
                     "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
                 ],
                 "Discord",
                 true,
-                &live,
             ),
             vec![
                 "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
@@ -772,7 +848,7 @@ mod tests {
         );
 
         assert_eq!(
-            match_live_keys(&[], "Discord - 1 running window", false, &live),
+            live.match_live_keys(&[], "Discord - 1 running window", false),
             vec![
                 "c:\\apps\\discord\\app-1\\discord.exe".to_string(),
                 "c:\\apps\\discord\\app-2\\discord.exe".to_string(),
