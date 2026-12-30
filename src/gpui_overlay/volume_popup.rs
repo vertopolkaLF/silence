@@ -527,6 +527,8 @@ struct PopupView {
     /// Device level while dragging, ahead of the tray's confirmation.
     local_percent: Option<u8>,
     apps: Vec<AppRow>,
+    /// All rows are fully present and stationary. Invalidate on list or presence changes.
+    rows_settled: bool,
     ducking: Option<volume_sessions::ducking::Indicator>,
     meter_reader: Option<meters::Reader>,
     meter_task: Option<Task<()>>,
@@ -596,6 +598,7 @@ impl PopupView {
             state,
             local_percent: None,
             apps: Vec::new(),
+            rows_settled: false,
             ducking: None,
             meter_reader: None,
             meter_task: None,
@@ -894,6 +897,8 @@ impl PopupView {
                     || a.leaving != b.leaving
             });
         self.apps = rows;
+        // Even an unchanged snapshot can replace the rows' presence motions.
+        self.rows_settled = false;
         if self.live_apps() != live_before {
             self.resize(cx);
         }
@@ -1034,6 +1039,7 @@ impl PopupView {
         self.meter_task = None;
         self.meter_reader = None;
         // Don't replay collapses on the next open.
+        self.rows_settled = false;
         self.apps.retain(|row| !row.leaving);
         popup::finish(self.generation, false);
         self.timeout = None;
@@ -2051,9 +2057,13 @@ impl Render for PopupView {
             crate::volume_popup::CardAlign::Center => 8.0,
         } * (1.0 - t);
         let card_y = crate::volume_popup::card_top(align, self.window_card_h, height) + slide;
-        self.apps
-            .retain(|row| !(row.leaving && !row.presence.active(now)));
-        let rows_moving = self.apps.iter().any(|row| row.presence.active(now));
+        let rows_moving = if self.rows_settled {
+            false
+        } else {
+            self.apps
+                .retain(|row| !(row.leaving && !row.presence.active(now)));
+            self.apps.iter().any(|row| row.presence.active(now))
+        };
         let switcher_open = self.switcher.value(now).clamp(0.0, 1.0);
         if self.appear.active(now)
             || self.card_h.active(now)
@@ -2113,11 +2123,20 @@ impl Render for PopupView {
         };
         let layout = self.layout;
         let vertical = layout.vertical;
-        let count: f32 = self
-            .apps
-            .iter()
-            .map(|row| row.presence.value(now).clamp(0., 1.))
-            .sum();
+        let count = if self.rows_settled {
+            self.apps.len() as f32
+        } else {
+            // Motion::active ignores tiny deltas. Only skip exact full-size rows.
+            let mut full = !rows_moving;
+            let mut count = 0.;
+            for row in &self.apps {
+                let presence = row.presence.value(now).clamp(0., 1.);
+                full &= presence == 1.;
+                count += presence;
+            }
+            self.rows_settled = full;
+            count
+        };
         let channel_w = layout.channel_w(count);
         let stride = if vertical {
             channel_w
@@ -2154,10 +2173,17 @@ impl Render for PopupView {
         };
         let mut offset = -scroll;
         for row in &self.apps {
-            let presence = row.presence.value(now).clamp(0., 1.);
+            if offset >= view {
+                break;
+            }
+            let presence = if self.rows_settled {
+                1.
+            } else {
+                row.presence.value(now).clamp(0., 1.)
+            };
             let pos = offset;
             offset += stride * presence;
-            if pos >= view || offset <= 0. || presence == 0. {
+            if offset <= 0. || presence == 0. {
                 continue;
             }
             let slot = div()
