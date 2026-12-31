@@ -403,9 +403,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if event == WM_MOUSEMOVE {
         taskbar_app_hover(lparam);
     }
-    if event == WM_MOUSEWHEEL
-        && (taskbar_app_wheel(event, lparam) || volume_wheel_should_swallow(event, lparam))
-    {
+    if event == WM_MOUSEWHEEL && volume_wheel_should_swallow(event, lparam) {
         return LRESULT(1);
     }
 

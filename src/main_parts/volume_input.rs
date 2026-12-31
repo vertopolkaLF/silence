@@ -18,6 +18,7 @@ static MEDIA_KEY_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// Buttons whose press on the OSD was swallowed, indexed by virtual key.
 static OSD_CLICKS_HELD: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_APP_WHEEL: AtomicBool = AtomicBool::new(false);
+static WHEEL_ALLOW_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static WHEEL_FULLSCREEN: RwLock<Option<wheel_volume::FullscreenSnapshot>> = RwLock::new(None);
 static WHEEL_ZONE: AtomicU8 = AtomicU8::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -99,15 +100,13 @@ fn sync_volume_input_runtime() {
     if !TRAY_VOLUME_HOOKS.load(Ordering::Relaxed) {
         return;
     }
-    let (hwnd, module_on, osd_enabled, zone, app_buttons, step, volume_sound, music) = {
+    let (hwnd, module_on, osd_enabled, wheel, volume_sound, music) = {
         let state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         (
             state.hwnd,
             state.modules.volume,
             state.volume.osd.enabled,
-            state.volume.wheel.zone,
-            state.volume.wheel.app_buttons,
-            state.volume.wheel.step_percent,
+            state.volume.wheel.clone(),
             SoundCue::volume_tick(
                 state.modules.volume,
                 &state.volume.sound,
@@ -118,8 +117,9 @@ fn sync_volume_input_runtime() {
     };
     volume_sessions::ducking::sync();
     let was_refreshing = wheel_targets_refresh_wanted();
-    TASKBAR_APP_WHEEL.store(module_on && app_buttons, Ordering::Relaxed);
-    taskbar_apps::configure(module_on && app_buttons, step);
+    WHEEL_ALLOW_FULLSCREEN.store(wheel.allow_fullscreen, Ordering::Relaxed);
+    TASKBAR_APP_WHEEL.store(module_on && wheel.app_buttons, Ordering::Relaxed);
+    taskbar_apps::configure(module_on && wheel.app_buttons, wheel.step_percent);
     let music_on = module_on && music.enabled;
     MUSIC_KEYS_ON.store(
         music_on && (music.on_play_pause || music.on_skip),
@@ -129,7 +129,7 @@ fn sync_volume_input_runtime() {
         // Up next needs the track history, not just the moments after a key.
         media_session::start();
     }
-    let zone_code = wheel_zone_code(zone);
+    let zone_code = wheel_zone_code(wheel.zone);
     VOLUME_MODULE_ON.store(module_on, Ordering::Relaxed);
     VOLUME_OSD_ENABLED.store(osd_enabled, Ordering::Relaxed);
     WHEEL_ZONE.store(zone_code, Ordering::Relaxed);
@@ -157,7 +157,7 @@ fn sync_volume_input_runtime() {
 
     // `SetTimer` restarts the countdown, so leave a running timer alone when an
     // unrelated setting is saved. Rects still refresh on the 1s tick.
-    let refresh = module_on && (zone_code != 0 || app_buttons);
+    let refresh = module_on && (zone_code != 0 || wheel.app_buttons);
     unsafe {
         if refresh && !was_refreshing {
             let _ = SetTimer(hwnd, ID_WHEEL_REFRESH_TIMER, wheel_refresh_ms(), None);
@@ -215,39 +215,35 @@ fn taskbar_app_hover(lparam: LPARAM) {
     taskbar_apps::hover(mouse.pt);
 }
 
-/// `true` when the wheel is over the taskbar button of an app playing sound:
-/// that app's volume changes instead. Wins over the wheel zone. Never blocks.
-fn taskbar_app_wheel(message: u32, lparam: LPARAM) -> bool {
-    if !TRAY_VOLUME_HOOKS.load(Ordering::Relaxed) || !VOLUME_MODULE_ON.load(Ordering::Relaxed) {
-        return false;
-    }
-    match wheel_volume::decode_wheel(message, lparam) {
-        Some((pt, delta, false)) if !wheel_blocked_by_fullscreen(pt) => {
-            taskbar_apps::wheel(pt, delta)
-        }
-        _ => false,
-    }
-}
-
-/// `true` when this wheel event was posted to the tray.
+/// A visible app button wins over the output zone. Never target a button
+/// behind a fullscreen window, even when output scrolling is enabled.
 fn volume_wheel_should_swallow(message: u32, lparam: LPARAM) -> bool {
-    if !TRAY_VOLUME_HOOKS.load(Ordering::Relaxed) || !VOLUME_MODULE_ON.load(Ordering::Relaxed) {
+    use wheel_volume::WheelAccess;
+    if !wheel_targets_refresh_wanted() {
         return false;
+    }
+    let Some((pt, delta, false)) = wheel_volume::decode_wheel(message, lparam) else {
+        return false;
+    };
+    let snapshot = *WHEEL_FULLSCREEN.read().unwrap_or_else(|err| err.into_inner());
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let access = snapshot.access(pt, WHEEL_ALLOW_FULLSCREEN.load(Ordering::Relaxed));
+    if access == WheelAccess::Blocked {
+        return false;
+    }
+    if access == WheelAccess::Desktop && taskbar_apps::wheel(pt, delta) {
+        return true;
     }
     let zone = hook_wheel_zone();
     if zone == wheel_volume::WheelZone::Off {
         return false;
     }
-    let Some((pt, delta, injected)) = wheel_volume::decode_wheel(message, lparam) else {
-        return false;
-    };
-    if injected || wheel_blocked_by_fullscreen(pt) {
-        return false;
-    }
     let hit = WHEEL_TARGETS
         .read()
         .unwrap_or_else(|err| err.into_inner())
-        .hit(pt, zone);
+        .hit_output(pt, zone, access);
     if !hit {
         return false;
     }
@@ -262,13 +258,6 @@ fn volume_wheel_should_swallow(message: u32, lparam: LPARAM) -> bool {
             )
         }
         .is_ok()
-}
-
-fn wheel_blocked_by_fullscreen(point: POINT) -> bool {
-    let snapshot = *WHEEL_FULLSCREEN
-        .read()
-        .unwrap_or_else(|err| err.into_inner());
-    snapshot.is_none_or(|snapshot| snapshot.blocks(point))
 }
 
 fn handle_volume_wheel_message(delta: i16) {

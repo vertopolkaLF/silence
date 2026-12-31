@@ -1,9 +1,7 @@
 //! Hit-testing and notch accumulation for mouse-wheel output volume.
 //!
-//! The low-level mouse hook may call [`decode_wheel`] and [`WheelTargets::hit`]
-//! only. Everything else talks to the shell or to the window manager and has
-//! to run on the tray UI thread (the thread that owns the hook and the message
-//! loop). Do not call [`WheelTargets::refresh`] or [`fullscreen_blocks_wheel`]
+//! The low-level mouse hook decodes wheel events and checks cached targets
+//! and fullscreen state. Do not call [`WheelTargets::refresh`] or [`fullscreen_blocks_wheel`]
 //! from `mouse_proc`: `Shell_NotifyIconGetRect` and
 //! `SHQueryUserNotificationState` are synchronous cross-process calls.
 //!
@@ -81,8 +79,8 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
             Shell::{
-                NOTIFYICONIDENTIFIER, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-                SHQueryUserNotificationState,
+                NOTIFYICONIDENTIFIER, QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
+                QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
             },
             WindowsAndMessaging::{
                 EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect,
@@ -176,6 +174,8 @@ impl ScreenRect {
 #[derive(Clone, Debug, Default)]
 pub struct WheelTargets {
     taskbars: Vec<ScreenRect>,
+    /// Explorer can hide the bar while a fullscreen window covers it.
+    hidden_taskbars: Vec<ScreenRect>,
     notify_areas: Vec<ScreenRect>,
     /// Overflow flyout rects that are actually on screen right now.
     overflow_open: Vec<ScreenRect>,
@@ -217,6 +217,18 @@ impl WheelTargets {
         }
     }
 
+    pub(super) fn hit_output(&self, pt: POINT, zone: WheelZone, access: WheelAccess) -> bool {
+        match access {
+            WheelAccess::Blocked => false,
+            WheelAccess::Desktop => self.hit(pt, zone),
+            WheelAccess::OutputOnly => {
+                self.hit(pt, zone)
+                    || (zone == WheelZone::Taskbar
+                        && contains_any(&self.hidden_taskbars, pt.x, pt.y))
+            }
+        }
+    }
+
     /// The icon is not on the taskbar notification area.
     ///
     /// True both when the flyout is closed (`S_FALSE` or an empty rect) and
@@ -248,6 +260,9 @@ impl WheelTargets {
 
     fn push_taskbar(&mut self, hwnd: HWND) {
         if !is_visible(hwnd) {
+            if let Some(rect) = window_rect(hwnd) {
+                self.hidden_taskbars.push(rect);
+            }
             return;
         }
         if let Some(rect) = window_rect(hwnd) {
@@ -478,11 +493,18 @@ fn exclusive_fullscreen_or_presentation() -> bool {
     state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WheelAccess {
+    Blocked,
+    Desktop,
+    OutputOnly,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct FullscreenSnapshot {
     foreground: isize,
     window: Option<ScreenRect>,
-    exclusive: bool,
+    shell: Option<QUERY_USER_NOTIFICATION_STATE>,
 }
 
 impl FullscreenSnapshot {
@@ -491,18 +513,35 @@ impl FullscreenSnapshot {
         Self {
             foreground: foreground.0 as isize,
             window: fullscreen_foreground_rect(foreground),
-            exclusive: exclusive_fullscreen_or_presentation(),
+            shell: unsafe { SHQueryUserNotificationState() }.ok(),
         }
     }
 
-    pub(super) fn blocks(self, point: POINT) -> bool {
-        if self.exclusive || unsafe { GetForegroundWindow() }.0 as isize != self.foreground {
-            return true;
+    pub(super) fn access(self, point: POINT, allow_fullscreen: bool) -> WheelAccess {
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        self.access_for(foreground, allow_fullscreen, || monitor_rect(point))
+    }
+
+    fn access_for(
+        self,
+        foreground: isize,
+        allow_fullscreen: bool,
+        monitor: impl FnOnce() -> Option<ScreenRect>,
+    ) -> WheelAccess {
+        if foreground != self.foreground || self.shell == Some(QUNS_PRESENTATION_MODE) {
+            return WheelAccess::Blocked;
         }
-        self.window.is_some_and(|window| {
-            monitor_rect(point)
-                .is_some_and(|monitor| covers_monitor(window, monitor, FULLSCREEN_SLOP))
-        })
+        let fullscreen = self.shell == Some(QUNS_RUNNING_D3D_FULL_SCREEN)
+            || self.window.is_some_and(|window| {
+                monitor().is_some_and(|rect| covers_monitor(window, rect, FULLSCREEN_SLOP))
+            });
+        if !fullscreen {
+            WheelAccess::Desktop
+        } else if allow_fullscreen {
+            WheelAccess::OutputOnly
+        } else {
+            WheelAccess::Blocked
+        }
     }
 }
 
@@ -837,6 +876,74 @@ mod tests {
             Duration::from_secs(30),
             Duration::from_secs(40)
         ));
+    }
+
+    #[test]
+    fn fullscreen_scroll_is_opt_in_and_output_only() {
+        let monitor = rect(0, 0, 2560, 1440);
+        let snapshot = FullscreenSnapshot {
+            foreground: 42,
+            window: Some(monitor),
+            shell: None,
+        };
+        let here = || Some(monitor);
+        let other = || Some(rect(-1920, 0, 0, 1080));
+        assert_eq!(snapshot.access_for(42, false, here), WheelAccess::Blocked);
+        assert_eq!(snapshot.access_for(42, true, here), WheelAccess::OutputOnly);
+        assert_eq!(snapshot.access_for(42, true, other), WheelAccess::Desktop);
+        assert_eq!(snapshot.access_for(42, false, other), WheelAccess::Desktop);
+        assert_eq!(snapshot.access_for(43, true, here), WheelAccess::Blocked);
+
+        let exclusive = FullscreenSnapshot {
+            shell: Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+            window: None,
+            ..snapshot
+        };
+        assert_eq!(exclusive.access_for(42, false, here), WheelAccess::Blocked);
+        assert_eq!(
+            exclusive.access_for(42, true, here),
+            WheelAccess::OutputOnly
+        );
+        let presentation = FullscreenSnapshot {
+            shell: Some(QUNS_PRESENTATION_MODE),
+            ..snapshot
+        };
+        assert_eq!(
+            presentation.access_for(42, true, here),
+            WheelAccess::Blocked
+        );
+    }
+
+    #[test]
+    fn fullscreen_scroll_stays_inside_the_selected_zone() {
+        let mut targets = observed_desktop();
+        let button = pt(400, 1410);
+        let output = WheelAccess::OutputOnly;
+        assert!(targets.hit_output(button, WheelZone::Taskbar, output));
+        assert!(!targets.hit_output(button, WheelZone::NotificationArea, output));
+        assert!(!targets.hit_output(button, WheelZone::TrayIcon, output));
+        assert!(!targets.hit_output(button, WheelZone::Off, output));
+        assert!(!targets.hit_output(pt(400, 1386), WheelZone::Taskbar, output));
+        targets.hidden_taskbars.append(&mut targets.taskbars);
+        assert!(targets.hit_output(button, WheelZone::Taskbar, output));
+        assert!(!targets.hit_output(button, WheelZone::Taskbar, WheelAccess::Desktop));
+        assert!(!targets.hit_output(button, WheelZone::Taskbar, WheelAccess::Blocked));
+    }
+
+    #[test]
+    fn fullscreen_scroll_defaults_off_for_new_and_existing_configs() {
+        use crate::VolumeWheelConfig;
+        assert!(!VolumeWheelConfig::default().allow_fullscreen);
+        let mut wheel: VolumeWheelConfig =
+            serde_json::from_str(r#"{"zone":"Taskbar","step_percent":3}"#).unwrap();
+        assert!(!wheel.allow_fullscreen);
+        assert!(wheel.app_buttons);
+        wheel.allow_fullscreen = true;
+        let json = serde_json::to_string(&wheel).unwrap();
+        assert_eq!(
+            serde_json::from_str::<VolumeWheelConfig>(&json).unwrap(),
+            wheel
+        );
     }
 
     #[test]

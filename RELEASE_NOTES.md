@@ -1,3 +1,21 @@
+# silence! v3.1.2
+
+## Volume control in fullscreen
+
+Watching a movie and the explosions are louder than the dialogue again? Move the pointer to where the taskbar normally sits and scroll.
+
+Open **Volume > Scroll wheel**, set **Scroll zone** to **Whole taskbar**, and turn on **Allow scrolling in fullscreen**.
+
+The wheel adjusts system volume there, even if an app button sits underneath. Outside the selected zone, the fullscreen app keeps the wheel. The option is off by default, so scrolling to switch weapons still switches weapons.
+
+Thanks to @mudnug for the suggestion in [#126](https://github.com/vertopolkaLF/silence/issues/126).
+
+## Downloads
+
+Most Windows PCs use **x64**. Pick **setup.exe** to install or **portable.zip** to run without installing. ARM64 and 32-bit x86 builds are also available.
+
+[Full changelog](https://github.com/vertopolkaLF/silence/compare/v3.1.1...v3.1.2)
+
 # silence! v3.1.1
 
 The quietest person in Discord always seems to start talking just as something explodes in the game. Now the game can turn itself down for a second.

@@ -1974,6 +1974,9 @@ pub struct VolumeWheelConfig {
     /// The wheel over an app's taskbar button changes that app's volume.
     #[serde(default = "default_true")]
     pub app_buttons: bool,
+    /// Only the output volume can be adjusted over a covered taskbar.
+    #[serde(default)]
+    pub allow_fullscreen: bool,
 }
 
 impl Default for VolumeWheelConfig {
@@ -1982,6 +1985,7 @@ impl Default for VolumeWheelConfig {
             zone: WheelZone::default(),
             step_percent: default_volume_wheel_step(),
             app_buttons: true,
+            allow_fullscreen: false,
         }
     }
 }

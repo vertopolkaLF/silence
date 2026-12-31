@@ -124,6 +124,15 @@ pub(crate) fn render(
             app.update_config(cx, |config| config.volume.wheel.step_percent = value);
         },
     );
+    let fullscreen = controls::toggle(
+        "volume-wheel-fullscreen",
+        wheel.allow_fullscreen,
+        window,
+        cx,
+        |app, checked, _, cx| {
+            app.update_config(cx, |config| config.volume.wheel.allow_fullscreen = checked);
+        },
+    );
     let app_buttons = controls::toggle(
         "volume-wheel-app-buttons",
         wheel.app_buttons,
@@ -167,13 +176,25 @@ pub(crate) fn render(
         .child(
             form::block()
                 .child(form::section_heading("Scroll wheel", cx))
-                .child(form::card(cx).row(zone).row(step).row(form::setting_row(
-                    "Per-app volume on the taskbar",
-                    Some("Scroll over an app's taskbar button to change only that app's volume."),
-                    app_buttons,
-                    window,
-                    cx,
-                ))),
+                .child(
+                    form::card(cx)
+                        .row(zone)
+                        .row(step)
+                        .row(form::setting_row(
+                            "Allow scrolling in fullscreen",
+                            Some("Adjust system volume in the selected zone, even over app buttons."),
+                            fullscreen,
+                            window,
+                            cx,
+                        ))
+                        .row(form::setting_row(
+                            "Per-app volume on the taskbar",
+                            Some("Scroll over an app's taskbar button to change only that app's volume."),
+                            app_buttons,
+                            window,
+                            cx,
+                        )),
+                ),
         )
         .into_any_element();
     let clicks_block = column()
