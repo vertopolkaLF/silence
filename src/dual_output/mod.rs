@@ -826,14 +826,15 @@ mod tests {
             assert_eq!(cycle.len(), expected);
             assert_eq!(cycle.iter().any(|d| d.id == pair.source), enabled);
             let menu = unsafe { CreatePopupMenu()? };
-            crate::append_dual_output_toggle(menu);
+            let mut commands = std::collections::HashMap::new();
+            crate::append_dual_output_toggle(menu, &mut commands);
             let id = crate::ID_MENU_DUAL_OUTPUT;
             let flags = unsafe { GetMenuState(menu, id as u32, MF_BYCOMMAND) };
             unsafe { DestroyMenu(menu)? };
             assert_ne!(flags, u32::MAX);
             assert_eq!(flags & MF_CHECKED.0 != 0, enabled);
             assert!(matches!(
-                crate::TRAY_DEVICE_COMMANDS.lock().unwrap().remove(&id),
+                commands.remove(&id),
                 Some(crate::TrayDeviceCommand::DualOutput(next)) if next != enabled
             ));
         }

@@ -28,8 +28,6 @@ static SETTINGS_GAMEPAD_HELD: Lazy<Mutex<HashSet<GamepadInput>>> =
 static SETTINGS_MOUSE_HELD: Lazy<Mutex<Vec<u32>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static SETTINGS_MOUSE_PRESSED_SHORTCUT: Lazy<Mutex<Option<Shortcut>>> =
     Lazy::new(|| Mutex::new(None));
-static TRAY_DEVICE_COMMANDS: Lazy<Mutex<HashMap<usize, TrayDeviceCommand>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
 static CAPTURE_PREMUTE_VOLUMES: Lazy<Mutex<HashMap<String, f32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static ENDPOINT_MUTE_GENERATIONS: Lazy<Mutex<HashMap<String, u64>>> =

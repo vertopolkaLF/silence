@@ -364,7 +364,7 @@ fn handle_volume_tray_message(hwnd: HWND, event: u32) {
             let action = STATE.lock().unwrap().volume.clicks.middle;
             run_volume_click_action(action);
         }
-        WM_RBUTTONUP => show_volume_tray_menu(hwnd),
+        WM_RBUTTONUP => start_tray_menu(hwnd, TrayMenu::Volume),
         _ => {}
     }
 }
@@ -636,7 +636,8 @@ fn open_volume_settings_window() {
     launch_settings_window(Some("--volume"));
 }
 
-fn show_volume_tray_menu(hwnd: HWND) {
+fn show_volume_tray_menu(point: POINT) -> Option<TraySelection> {
+    let mut commands = HashMap::new();
     let (name_display, muted, ungroup_devices) = {
         let state = STATE.lock().unwrap();
         (
@@ -672,14 +673,10 @@ fn show_volume_tray_menu(hwnd: HWND) {
         append_device_menu_item(menu, ID_MENU_VOLUME_MUTE, "Mute output", muted);
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0x0000_0800), 0, PCWSTR(null()));
         if ungroup_devices {
-            let mut commands = TRAY_DEVICE_COMMANDS.lock().unwrap();
-            commands.clear();
             append_output_device_menu(menu, &output_devices, &name_display, &mut commands);
         } else {
             let output_menu = CreatePopupMenu().unwrap_or_default();
             {
-                let mut commands = TRAY_DEVICE_COMMANDS.lock().unwrap();
-                commands.clear();
                 append_output_device_menu(
                     output_menu,
                     &output_devices,
@@ -708,7 +705,7 @@ fn show_volume_tray_menu(hwnd: HWND) {
             }
         }
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0x0000_0800), 0, PCWSTR(null()));
-        append_dual_output_toggle(menu);
+        append_dual_output_toggle(menu, &mut commands);
         let _ = AppendMenuW(
             menu,
             MENU_ITEM_FLAGS(0),
@@ -789,26 +786,14 @@ fn show_volume_tray_menu(hwnd: HWND) {
             }
         }
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let command_id = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        if command_id.0 != 0 {
-            handle_volume_tray_menu_command(command_id.0 as usize);
-        }
+        let id = track_tray_menu(menu, point);
         let _ = DestroyMenu(menu);
-        TRAY_DEVICE_COMMANDS.lock().unwrap().clear();
         for bitmap in bitmaps {
             let _ = DeleteObject(bitmap);
         }
+        (id != 0).then(|| {
+            commands.remove(&id).map_or(TraySelection::Volume(id), TraySelection::Device)
+        })
     }
 }
 
@@ -824,7 +809,7 @@ fn handle_volume_tray_menu_command(command_id: usize) {
         ID_MENU_VOLUME_SOUND => open_sound_settings(),
         ID_MENU_VOLUME_SETTINGS => open_volume_settings_window(),
         ID_MENU_VOLUME_EXIT => exit_all_processes(),
-        command_id => handle_tray_device_command(command_id),
+        _ => {}
     }
 }
 

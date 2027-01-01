@@ -681,7 +681,7 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_TRAY => {
             match lparam.0 as u32 {
-                WM_RBUTTONUP => show_tray_menu(hwnd),
+                WM_RBUTTONUP => start_tray_menu(hwnd, TrayMenu::Microphone),
                 WM_LBUTTONUP => handle_tray_left_click(hwnd),
                 WM_LBUTTONDBLCLK => handle_tray_double_click(hwnd),
                 _ => {}
@@ -705,8 +705,15 @@ unsafe extern "system" fn main_wnd_proc(
             handle_volume_popup_request(wparam.0, lparam.0);
             LRESULT(0)
         }
-        WM_COMMAND => {
-            handle_tray_menu_command(wparam.0 & 0xffff);
+        WM_TRAY_SELECTION => {
+            let selection = TRAY_MENU.lock().unwrap().take_selection();
+            match selection {
+                Some(TraySelection::Mute(id, muted)) => set_mute_target(Some(&id), muted),
+                Some(TraySelection::Device(command)) => handle_tray_device_command(command),
+                Some(TraySelection::Microphone(id)) => handle_tray_menu_command(id),
+                Some(TraySelection::Volume(id)) => handle_volume_tray_menu_command(id),
+                None => {}
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -903,7 +910,127 @@ unsafe extern "system" fn main_wnd_proc(
     }
 }
 
-fn show_tray_menu(hwnd: HWND) {
+enum TrayMenu {
+    Microphone,
+    Volume,
+}
+
+enum TraySelection {
+    Mute(String, bool),
+    Device(TrayDeviceCommand),
+    Microphone(usize),
+    Volume(usize),
+}
+
+enum TrayMenuState {
+    Idle,
+    Open,
+    Selected(TraySelection),
+}
+
+impl TrayMenuState {
+    fn begin(&mut self) -> bool {
+        if !matches!(self, Self::Idle) {
+            return false;
+        }
+        *self = Self::Open;
+        true
+    }
+
+    fn finish(&mut self, selection: Option<TraySelection>, notify: impl FnOnce() -> bool) {
+        *self = match selection {
+            Some(command) if notify() => Self::Selected(command),
+            _ => Self::Idle,
+        };
+    }
+
+    fn take_selection(&mut self) -> Option<TraySelection> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Selected(command) => Some(command),
+            previous => {
+                *self = previous;
+                None
+            }
+        }
+    }
+}
+
+static TRAY_MENU: Mutex<TrayMenuState> = Mutex::new(TrayMenuState::Idle);
+
+// TrackPopupMenu pumps a nested message loop. Keep its window and queue separate
+// from the global input hooks, audio callbacks and Shell_NotifyIcon timers.
+fn start_tray_menu(hwnd: HWND, menu: TrayMenu) {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() || !TRAY_MENU.lock().unwrap().begin() {
+        return;
+    }
+    let target = hwnd.0 as usize;
+    let result = std::thread::Builder::new()
+        .name("tray-menu".into())
+        .spawn(move || {
+            let selection = ComApartment::join_mta().ok().and_then(|_com| match menu {
+                TrayMenu::Microphone => show_tray_menu(point),
+                TrayMenu::Volume => show_volume_tray_menu(point),
+            });
+            let hwnd = HWND(target as _);
+            TRAY_MENU.lock().unwrap().finish(selection, || unsafe {
+                PostMessageW(hwnd, WM_TRAY_SELECTION, WPARAM(0), LPARAM(0)).is_ok()
+            });
+        });
+    if let Err(err) = result {
+        *TRAY_MENU.lock().unwrap() = TrayMenuState::Idle;
+        eprintln!("failed to start tray menu: {err}");
+    }
+}
+
+// A fresh unowned top-level window keeps the input queues independent.
+fn create_tray_menu_owner(point: POINT) -> windows::core::Result<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOOLWINDOW, WS_POPUP};
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            point.x,
+            point.y,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+fn track_tray_menu(menu: HMENU, point: POINT) -> usize {
+    use windows::Win32::UI::WindowsAndMessaging::TPM_NONOTIFY;
+    let Ok(owner) = create_tray_menu_owner(point) else {
+        return 0;
+    };
+    unsafe {
+        let id = if SetForegroundWindow(owner).as_bool() {
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                point.x,
+                point.y,
+                0,
+                owner,
+                None,
+            )
+            .0 as usize
+        } else {
+            0
+        };
+        let _ = DestroyWindow(owner);
+        id
+    }
+}
+
+fn show_tray_menu(point: POINT) -> Option<TraySelection> {
+    let mut commands = HashMap::new();
     unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         let input_menu = CreatePopupMenu().unwrap_or_default();
@@ -973,8 +1100,6 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0x0000_0800), 0, PCWSTR(null()));
 
         {
-            let mut commands = TRAY_DEVICE_COMMANDS.lock().unwrap();
-            commands.clear();
             if ungroup_devices {
                 if show_output_devices {
                     append_output_device_menu(
@@ -1027,7 +1152,6 @@ fn show_tray_menu(hwnd: HWND) {
 
         if mic_apps_visible {
             {
-                let mut commands = TRAY_DEVICE_COMMANDS.lock().unwrap();
                 append_mic_apps_menu(
                     mic_apps_menu,
                     &mic_apps,
@@ -1051,7 +1175,7 @@ fn show_tray_menu(hwnd: HWND) {
             PCWSTR(status_w.as_ptr()),
         );
         if show_output_devices {
-            append_dual_output_toggle(menu);
+            append_dual_output_toggle(menu, &mut commands);
         }
         let devices_w = wide("Sound devices...");
         let _ = AppendMenuW(
@@ -1192,27 +1316,7 @@ fn show_tray_menu(hwnd: HWND) {
             bitmaps.push(TrayBitmap(bitmap));
         }
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let command_id = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        match command_id.0 as usize {
-            0 => {}
-            ID_MENU_TOGGLE => {
-                if let Some((id, muted)) = capture_action {
-                    set_mute_target(Some(&id), muted);
-                }
-            }
-            id => handle_tray_menu_command(id),
-        }
+        let id = track_tray_menu(menu, point);
         let _ = DestroyMenu(menu);
         if ungroup_devices {
             let _ = DestroyMenu(output_menu);
@@ -1223,8 +1327,13 @@ fn show_tray_menu(hwnd: HWND) {
         if !mic_apps_visible {
             let _ = DestroyMenu(mic_apps_menu);
         }
-        TRAY_DEVICE_COMMANDS.lock().unwrap().clear();
         drop(bitmaps);
+        match id {
+            0 => None,
+            ID_MENU_TOGGLE => capture_action.map(|(id, muted)| TraySelection::Mute(id, muted)),
+            _ => Some(commands.remove(&id)
+                .map_or(TraySelection::Microphone(id), TraySelection::Device)),
+        }
     }
 }
 
@@ -1345,7 +1454,7 @@ fn append_disabled_menu_item_with_id(menu: HMENU, command_id: usize, label: &str
     }
 }
 
-fn append_dual_output_toggle(menu: HMENU) {
+fn append_dual_output_toggle(menu: HMENU, commands: &mut HashMap<usize, TrayDeviceCommand>) {
     let (enabled, playing) = {
         let state = STATE.lock().unwrap();
         let pair = &state.volume.dual;
@@ -1360,7 +1469,7 @@ fn append_dual_output_toggle(menu: HMENU) {
         "Dual output"
     };
     // Keep the action tied to the checkmark the user actually saw.
-    TRAY_DEVICE_COMMANDS.lock().unwrap().insert(
+    commands.insert(
         ID_MENU_DUAL_OUTPUT,
         TrayDeviceCommand::DualOutput(!enabled),
     );
@@ -1382,34 +1491,28 @@ fn set_tray_dual_output(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn handle_tray_device_command(command_id: usize) {
-    let command = TRAY_DEVICE_COMMANDS
-        .lock()
-        .unwrap()
-        .get(&command_id)
-        .cloned();
+fn handle_tray_device_command(command: TrayDeviceCommand) {
     match command {
-        Some(TrayDeviceCommand::DualOutput(enabled)) => {
+        TrayDeviceCommand::DualOutput(enabled) => {
             if let Err(err) = set_tray_dual_output(enabled) {
                 eprintln!("failed to toggle dual output: {err:#}");
             }
         }
-        Some(TrayDeviceCommand::Input(device_id)) => {
+        TrayDeviceCommand::Input(device_id) => {
             if let Err(err) = set_default_capture_device(&device_id) {
                 eprintln!("failed to set default input device: {err:?}");
             }
         }
-        Some(TrayDeviceCommand::Output(device_id)) => {
+        TrayDeviceCommand::Output(device_id) => {
             if let Err(err) = set_default_render_device(&device_id) {
                 eprintln!("failed to set default output device: {err:?}");
             }
         }
-        Some(TrayDeviceCommand::MicApp(pid)) => {
+        TrayDeviceCommand::MicApp(pid) => {
             if !focus_process_window(pid) {
                 eprintln!("failed to focus microphone app process {pid}");
             }
         }
-        None => {}
     }
 }
 
@@ -1421,7 +1524,7 @@ fn handle_tray_menu_command(command_id: usize) {
         ID_MENU_EXIT => {
             exit_all_processes();
         }
-        command_id => handle_tray_device_command(command_id),
+        _ => {}
     }
 }
 
@@ -1579,6 +1682,48 @@ pub fn request_exit_all_processes() {
 #[cfg(test)]
 mod tray_resource_tests {
     use super::*;
+
+    #[test]
+    fn tray_menu_owner_is_hidden_and_belongs_to_worker() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let caller = unsafe { GetCurrentThreadId() };
+        std::thread::spawn(move || unsafe {
+            let owner = create_tray_menu_owner(POINT::default()).unwrap();
+            let thread = GetWindowThreadProcessId(owner, None);
+            assert_ne!(thread, caller);
+            assert_eq!(thread, GetCurrentThreadId());
+            assert!(!IsWindowVisible(owner).as_bool());
+            DestroyWindow(owner).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn tray_menu_rejects_overlap_until_selection_is_consumed_once() {
+        let mut state = TrayMenuState::Idle;
+        assert!(state.begin());
+        assert!(state.take_selection().is_none());
+        assert!(!state.begin());
+        state.finish(Some(TraySelection::Mute("mic".into(), true)), || true);
+        assert!(!state.begin());
+        assert!(
+            matches!(state.take_selection(), Some(TraySelection::Mute(id, true)) if id == "mic")
+        );
+        assert!(state.take_selection().is_none());
+        assert!(state.begin());
+    }
+
+    #[test]
+    fn tray_menu_reopens_after_cancel_or_failed_delivery() {
+        let mut state = TrayMenuState::Idle;
+        assert!(state.begin());
+        state.finish(None, || panic!("cancel must not post a command"));
+        assert!(state.begin());
+        state.finish(Some(TraySelection::Volume(ID_MENU_VOLUME_EXIT)), || false);
+        assert!(state.take_selection().is_none());
+        assert!(state.begin());
+    }
 
     #[test]
     fn status_mic_masks_match_uncached_rendering() {
