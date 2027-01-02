@@ -439,14 +439,119 @@ fn only_skip_sustained_zeros_and_never_skip_probes_or_faint_audio() {
     assert!(!idle.can_skip_dsp(IDLE_FRAMES, 0., true));
 }
 
+struct Output {
+    render: Render,
+    level: Option<super::levels::DeviceLevel>,
+}
+
+impl Output {
+    fn open(id: &str, event: &Event) -> Result<Self> {
+        let mut render = Render::open(&render_device(id)?, event)?;
+        render.write_source(None)?;
+        Ok(Self {
+            render,
+            level: None,
+        })
+    }
+
+    fn start(&self) -> Result<()> {
+        unsafe { self.render.stream.0.Start()? };
+        Ok(())
+    }
+}
+
+fn open_missing<T>(
+    outputs: &mut [Option<T>; 2],
+    available: [bool; 2],
+    mut open: impl FnMut(usize) -> Result<T>,
+) -> Result<()> {
+    let mut failure = None;
+    for (i, slot) in outputs.iter_mut().enumerate() {
+        if slot.is_none() && available[i] {
+            match open(i) {
+                Ok(output) => *slot = Some(output),
+                Err(error) => failure = Some(error),
+            }
+        }
+    }
+    require_output(outputs, failure)
+}
+
+fn require_output<T>(outputs: &[Option<T>; 2], failure: Option<anyhow::Error>) -> Result<()> {
+    if outputs.iter().all(Option::is_none) {
+        return Err(failure.unwrap_or_else(|| anyhow::anyhow!("No available speakers")));
+    }
+    Ok(())
+}
+
+// Never compact the slots. DSP, delay and volume all use the original index.
+fn update_outputs<T>(
+    outputs: &mut [Option<T>; 2],
+    mut update: impl FnMut(usize, &mut T) -> Result<()>,
+) -> Result<()> {
+    let mut failure = None;
+    for (index, slot) in outputs.iter_mut().enumerate() {
+        if let Some(output) = slot
+            && let Err(error) = update(index, output)
+        {
+            *slot = None;
+            failure = Some(error);
+        }
+    }
+    require_output(outputs, failure)
+}
+
+#[test]
+fn either_speaker_survives_failure_and_rejoin_without_reset() -> Result<()> {
+    for lost in 0..2 {
+        let live = 1 - lost;
+        let mut outputs = [Some(10), Some(20)];
+        update_outputs(&mut outputs, |i, count| {
+            ensure!(i != lost, "device invalidated");
+            *count += 1;
+            Ok(())
+        })?;
+        assert_eq!(outputs[lost], None);
+        let mut available = [true; 2];
+        available[lost] = false;
+        open_missing(&mut outputs, available, |_| panic!("unexpected open"))?;
+        open_missing(&mut outputs, [true; 2], |i| {
+            assert_eq!(i, lost);
+            anyhow::bail!("device still busy")
+        })?;
+        update_outputs(&mut outputs, |i, count| {
+            assert_eq!(i, live);
+            *count += 1;
+            Ok(())
+        })?;
+        open_missing(&mut outputs, [true; 2], |i| {
+            assert_eq!(i, lost);
+            Ok(0)
+        })?;
+        assert_eq!(outputs[live], Some([12, 22][live]));
+        assert_eq!(outputs[lost], Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn one_speaker_can_start_but_losing_the_last_one_fails() -> Result<()> {
+    let mut outputs = [None, None];
+    assert!(open_missing(&mut outputs, [false; 2], Ok).is_err());
+    open_missing(&mut outputs, [false, true], Ok)?;
+    assert_eq!(outputs, [None, Some(1)]);
+    assert!(update_outputs(&mut outputs, |_, _| anyhow::bail!("lost")).is_err());
+    assert_eq!(outputs, [None, None]);
+    Ok(())
+}
+
 pub(super) struct Graph {
     // Drop temporary test levels first, then restore pre-pair volumes.
     levels: Option<(super::levels::TestLevels, Instant)>,
-    playback: Option<super::levels::PlaybackLevels>,
     input: Capture,
     // Keep the Windows mix clock ticking even between tracks.
     keep_alive: Render,
-    outputs: [Render; 2],
+    outputs: [Option<Output>; 2],
     event: Event,
     history: History,
     last_packet: Instant,
@@ -459,7 +564,7 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    // Prove the bus clock and both render clients are alive before changing
+    // Prove the bus clock and available render clients are alive before changing
     // any Windows defaults. Discard any frames captured during the check.
     pub fn prime(&mut self, route: &Route) -> Result<()> {
         let mut silent = route.clone();
@@ -474,7 +579,8 @@ impl Graph {
             self.pump(&silent)?;
         }
         self.history = History::new();
-        for out in self.outputs.iter_mut() {
+        for output in self.outputs.iter_mut().flatten() {
+            let out = &mut output.render;
             out.clock = Clock::default();
             out.mix = Mix::default();
         }
@@ -492,26 +598,19 @@ impl Graph {
             "Cannot render into the mix source"
         );
         let mut keep_alive = Render::open(&source, &event)?;
-        let mut outputs = [
-            Render::open(&render_device(&config.speakers[0].id)?, &event)?,
-            Render::open(&render_device(&config.speakers[1].id)?, &event)?,
-        ];
+        let available = super::bridge::check(config)?;
+        let mut outputs = [None, None];
+        open_missing(&mut outputs, available, |i| {
+            Output::open(&config.speakers[i].id, &event)
+        })?;
         let input = Capture::open(&source, true).context("open system mix")?;
-        // Prime both before starting either so their first audio packet refers
-        // to the same instant, even if one driver takes a while to initialize.
-        for render in outputs.iter_mut().chain([&mut keep_alive]) {
-            render.write_source(None)?;
-        }
+        keep_alive.write_source(None)?;
         let priority =
             AudioPriority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut 0).ok() });
-        for render in outputs.iter().chain([&keep_alive]) {
-            unsafe {
-                render.stream.0.Start()?;
-            }
-        }
+        update_outputs(&mut outputs, |_, output| output.start())?;
+        unsafe { keep_alive.stream.0.Start()? };
         Ok(Self {
             levels: None,
-            playback: None,
             input,
             keep_alive,
             outputs,
@@ -528,11 +627,29 @@ impl Graph {
     }
 
     pub fn bind_levels(&mut self, config: &super::Config) -> Result<()> {
-        self.playback = Some(super::levels::PlaybackLevels::open(config)?);
-        Ok(())
+        update_outputs(&mut self.outputs, |i, output| {
+            output.level = Some(super::levels::DeviceLevel::bind(config, i)?);
+            Ok(())
+        })
+    }
+
+    pub fn complete(&self) -> bool {
+        self.outputs.iter().all(Option::is_some)
+    }
+
+    pub fn reconnect(&mut self, config: &super::Config, devices: &[crate::AudioDevice]) {
+        let available = super::bridge::available(config, devices);
+        // The live output stays bound even if the returning driver is still busy.
+        let _ = open_missing(&mut self.outputs, available, |i| {
+            let mut output = Output::open(&config.speakers[i].id, &self.event)?;
+            output.start()?;
+            output.level = Some(super::levels::DeviceLevel::bind(config, i)?);
+            Ok(output)
+        });
     }
 
     pub fn probe(&mut self, config: &super::Config) -> Result<()> {
+        ensure!(self.complete(), "Calibration requires both speakers");
         ensure!(self.levels.is_none(), "Calibration already running");
         // Check again on the rendering thread before touching physical
         // volumes. New playback can start while the microphone opens.
@@ -560,11 +677,6 @@ impl Graph {
             unsafe { WaitForSingleObject(self.event.0, 100) } == WAIT_OBJECT_0,
             "output clock stalled"
         );
-        if self.probe.is_none()
-            && let Some(levels) = &mut self.playback
-        {
-            levels.apply(&route.config)?;
-        }
         self.keep_alive.write_source(None)?;
         let before = self.history.end;
         let mut peak = 0.0_f32;
@@ -619,15 +731,24 @@ impl Graph {
         let idle = self
             .idle
             .can_skip_dsp(self.history.end - before, peak, self.probe.is_some());
-        for (i, output) in self.outputs.iter_mut().enumerate() {
-            output.fill(
+        update_outputs(&mut self.outputs, |i, output| {
+            if self.probe.is_none()
+                && let Some(level) = &mut output.level
+            {
+                level.apply(route.config.speakers[i].level)?;
+            }
+            output.render.fill(
                 i,
                 &self.history,
                 self.input.end_time.get(),
                 route,
                 if idle { 0. } else { route.master },
                 self.probe.as_ref(),
-            )?;
+            )
+        })?;
+        if !self.complete() && self.probing() {
+            self.levels = None;
+            self.probe = None;
         }
         Ok(())
     }
@@ -656,7 +777,6 @@ fn silent_pair_clock() -> Result<()> {
     config.speakers[1].id = ids[2].clone();
     config.enabled = true;
     config.managed = true;
-    super::bridge::check(&config)?;
     ensure!(!super::bridge::mixer_running(), "Mixer is running");
     let route = Route {
         config,
@@ -715,7 +835,6 @@ fn silent_pair_clock() -> Result<()> {
 fn alignment_after_render_stall() -> Result<()> {
     let _com = crate::ComApartment::join_mta()?;
     let config = crate::load_config()?.volume.dual;
-    super::bridge::check(&config)?;
     let route = Route {
         config,
         current: String::new(),
@@ -733,6 +852,7 @@ fn alignment_after_render_stall() -> Result<()> {
                 continue;
             }
             let [a, b] = graph.outputs.each_ref().map(|out| {
+                let out = &out.as_ref()?.render;
                 out.timeline
                     .as_ref()?
                     .presentation(out.submitted)
@@ -759,7 +879,6 @@ fn alignment_after_render_stall() -> Result<()> {
 fn restart_alignment() -> Result<()> {
     let _com = crate::ComApartment::join_mta()?;
     let config = crate::load_config()?.volume.dual;
-    super::bridge::check(&config)?;
     let route = Route {
         config,
         current: String::new(),
@@ -780,6 +899,7 @@ fn restart_alignment() -> Result<()> {
             };
             let mut origins = [0.; 2];
             for (i, out) in graph.outputs.iter().enumerate() {
+                let out = &out.as_ref().context("Missing speaker")?.render;
                 let next = out
                     .timeline
                     .as_ref()

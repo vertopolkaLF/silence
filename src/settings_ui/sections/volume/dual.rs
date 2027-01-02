@@ -683,12 +683,6 @@ pub(crate) fn render(
         "Turn on Dual output to play through both speakers."
     } else if setup_needed {
         "Connect your speakers through Voicemeeter Input."
-    } else if config
-        .speakers
-        .iter()
-        .any(|s| !s.id.is_empty() && !app.snapshot.output_devices.iter().any(|d| d.id == s.id))
-    {
-        "A speaker is disconnected. Playback will resume when it returns."
     } else if !connected {
         if let Some(label) = config.pair_label(
             &app.snapshot.output_devices,
@@ -703,6 +697,7 @@ pub(crate) fn render(
         match status {
             Status::NoTray => "Start the silence! tray app to play audio.",
             Status::Starting | Status::Playing => "",
+            Status::Partial => "Playing on one speaker. Reconnecting the other?",
             Status::Failed => {
                 "Cannot open the audio streams. Check your devices. Retrying automatically."
             }

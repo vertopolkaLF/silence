@@ -241,6 +241,7 @@ enum Command {
     Set(Option<Route>),
     Probe(usize, calibration::Pass),
     MixerStarted,
+    Devices(Vec<crate::AudioDevice>),
     Stop(flume::Sender<()>),
 }
 
@@ -248,6 +249,7 @@ static WORKER: OnceLock<flume::Sender<Command>> = OnceLock::new();
 static PLAYING: AtomicUsize = AtomicUsize::new(0);
 static FAILED: AtomicUsize = AtomicUsize::new(0);
 static WATCH_VM: AtomicBool = AtomicBool::new(false);
+static PARTIAL: AtomicBool = AtomicBool::new(false);
 static MIXER: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 // The settings process only requests a pass for the already active pair.
@@ -297,10 +299,16 @@ pub(crate) fn sync() {
         let (tx, rx) = flume::unbounded();
         let monitor = tx.clone();
         std::thread::spawn(move || {
+            let _com = crate::ComApartment::join_mta();
             while !monitor.is_disconnected() {
                 std::thread::sleep(Duration::from_secs(2));
                 if WATCH_VM.load(Ordering::Acquire) && bridge::mixer_running() {
                     let _ = monitor.send(Command::MixerStarted);
+                } else if WATCH_VM.load(Ordering::Acquire)
+                    && PARTIAL.load(Ordering::Acquire)
+                    && let Ok(devices) = crate::render_devices()
+                {
+                    let _ = monitor.send(Command::Devices(devices));
                 }
             }
         });
@@ -335,6 +343,11 @@ fn worker(rx: flume::Receiver<Command>) {
                     drop(bridge);
                     let _ = done.send(());
                     return;
+                }
+                Command::Devices(devices) => {
+                    if let (Some(graph), Some(route)) = (&mut graph, &current) {
+                        graph.reconnect(&route.config, &devices);
+                    }
                 }
                 Command::MixerStarted => {
                     if WATCH_VM.swap(false, Ordering::AcqRel) {
@@ -410,7 +423,6 @@ fn worker(rx: flume::Receiver<Command>) {
         let result = (|| -> anyhow::Result<()> {
             if graph.is_none() {
                 MIXER.store(false, Ordering::Release);
-                bridge::check(&route.config)?;
                 if bridge::mixer_running() {
                     MIXER.store(true, Ordering::Release);
                     anyhow::bail!("Close the Voicemeeter mixer to avoid duplicate output");
@@ -446,6 +458,10 @@ fn worker(rx: flume::Receiver<Command>) {
             }
         } else {
             FAILED.store(0, Ordering::Relaxed);
+            PARTIAL.store(
+                graph.as_ref().is_some_and(|g| !g.complete()),
+                Ordering::Release,
+            );
             PLAYING.store(key, Ordering::Release);
         }
     }
@@ -457,6 +473,9 @@ pub(crate) fn message(key: usize, probe: isize) -> isize {
         return PASS.load(Ordering::Acquire) as isize;
     }
     if key != 0 && PLAYING.load(Ordering::Acquire) == key {
+        if PARTIAL.load(Ordering::Acquire) {
+            return 6;
+        }
         if let Some(pass) = calibration::Pass::decode(probe) {
             let Some(tx) = WORKER.get() else { return 0 };
             if PASS
@@ -492,6 +511,7 @@ pub(crate) enum Status {
     #[default]
     Starting,
     Playing,
+    Partial,
     Failed,
     Busy,
     MixerRunning,
@@ -502,6 +522,7 @@ pub(crate) fn status(config: &Config) -> Status {
     match query(config.key(), 0) {
         None => Status::NoTray,
         Some(1) => Status::Playing,
+        Some(6) => Status::Partial,
         Some(2) => Status::Failed,
         Some(3) => Status::Busy,
         Some(4) => Status::MixerRunning,

@@ -74,20 +74,25 @@ fn default_id(role: ERole) -> Result<String> {
     }
 }
 
-pub(super) fn check(config: &super::Config) -> Result<()> {
-    let devices = crate::render_devices()?;
-    devices
-        .iter()
-        .find(|d| d.id == config.source && is_bridge(d))
-        .ok_or_else(|| anyhow::anyhow!("Virtual playback device unavailable"))?;
-    ensure!(
-        config
-            .speakers
+pub(super) fn available(config: &super::Config, devices: &[crate::AudioDevice]) -> [bool; 2] {
+    config.speakers.each_ref().map(|speaker| {
+        devices
             .iter()
-            .all(|s| devices.iter().any(|d| d.id == s.id && is_speaker(d))),
-        "Select two available speakers"
+            .any(|d| d.id.eq_ignore_ascii_case(&speaker.id) && is_speaker(d))
+    })
+}
+
+pub(super) fn check(config: &super::Config) -> Result<[bool; 2]> {
+    let devices = crate::render_devices()?;
+    ensure!(
+        devices
+            .iter()
+            .any(|d| d.id == config.source && is_bridge(d)),
+        "Virtual playback device unavailable"
     );
-    Ok(())
+    let available = available(config, &devices);
+    ensure!(available.contains(&true), "No available speakers");
+    Ok(available)
 }
 
 pub(super) struct Bridge {

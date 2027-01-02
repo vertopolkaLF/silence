@@ -70,7 +70,7 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeSink_Impl {
     }
 }
 
-struct DeviceLevel {
+pub(super) struct DeviceLevel {
     endpoint: IAudioEndpointVolume,
     before: f32,
     requested: u8,
@@ -101,7 +101,7 @@ impl DeviceLevel {
         })
     }
 
-    fn apply(&mut self, requested: u8) -> Result<()> {
+    pub fn apply(&mut self, requested: u8) -> Result<()> {
         if self.requested == requested {
             return Ok(());
         }
@@ -138,26 +138,13 @@ impl Drop for DeviceLevel {
     }
 }
 
-pub(super) struct PlaybackLevels {
-    devices: [DeviceLevel; 2],
-}
-
-impl PlaybackLevels {
-    pub fn open(config: &Config) -> Result<Self> {
+impl DeviceLevel {
+    pub fn bind(config: &Config, index: usize) -> Result<Self> {
         let (wake, events) = flume::bounded(1);
-        // Snapshot both devices before changing either. Partial startup
-        // failure unwinds the successfully applied endpoint as well.
-        let mut levels = Self {
-            devices: [
-                DeviceLevel::open(&config.speakers[0].id, wake.clone())?,
-                DeviceLevel::open(&config.speakers[1].id, wake)?,
-            ],
-        };
-        levels.apply(config)?;
-        let feedback = levels
-            .devices
-            .each_ref()
-            .map(|device| device.feedback.clone());
+        let speaker = &config.speakers[index];
+        let mut device = Self::open(&speaker.id, wake)?;
+        device.apply(speaker.level)?;
+        let feedback = device.feedback.clone();
         let pair = config.clone();
         std::thread::Builder::new()
             .name("speaker levels".into())
@@ -168,10 +155,8 @@ impl PlaybackLevels {
                     if events.is_disconnected() {
                         break;
                     }
-                    let changes = feedback
-                        .each_ref()
-                        .map(|f| f.pending.swap(UNSET, Ordering::AcqRel));
-                    if changes == [UNSET; 2] {
+                    let value = feedback.pending.swap(UNSET, Ordering::AcqRel);
+                    if value == UNSET {
                         continue;
                     }
                     let _ = crate::config_transaction(|config| {
@@ -183,23 +168,12 @@ impl PlaybackLevels {
                                 && saved.same_devices(&pair),
                             "Pair has changed"
                         );
-                        for (speaker, value) in saved.speakers.iter_mut().zip(changes) {
-                            if value != UNSET {
-                                speaker.level = value;
-                            }
-                        }
+                        saved.speakers[index].level = value;
                         Ok(())
                     });
                 }
             })?;
-        Ok(levels)
-    }
-
-    pub fn apply(&mut self, config: &Config) -> Result<()> {
-        for (device, speaker) in self.devices.iter_mut().zip(&config.speakers) {
-            device.apply(speaker.level)?;
-        }
-        Ok(())
+        Ok(device)
     }
 }
 
